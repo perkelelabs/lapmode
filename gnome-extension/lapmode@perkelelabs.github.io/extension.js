@@ -5,6 +5,7 @@ import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const SOCKET_PATH = '/run/lapmode/control.sock';
+const INPUT_IDLE_MS = 10000;
 
 function sanitizeToken(raw) {
     if (!raw)
@@ -79,9 +80,31 @@ export default class LapmodeFocusBridge extends Extension {
     enable() {
         this._cancellable = new Gio.Cancellable();
         this._lastPayload = null;
+        this._isIdle = false;
+        this._idleMonitor = null;
+        this._idleWatchId = 0;
+        this._activeWatchId = 0;
+
         this._focusSignalId = global.display.connect('notify::focus-window', () => {
+            this._isIdle = false;
             this._reportFocus(false);
         });
+
+        // Event-driven keyboard/mouse idle detection (zero polling):
+        // After INPUT_IDLE_MS without input -> INPUT IDLE (daemon drops quiet focused apps to LP-E).
+        // On the very first keystroke or mouse move -> INPUT ACTIVE (<1ms snap back to P-cores).
+        try {
+            this._idleMonitor = global.backend.get_core_idle_monitor();
+            if (this._idleMonitor) {
+                this._idleWatchId = this._idleMonitor.add_idle_watch(INPUT_IDLE_MS, () => {
+                    this._isIdle = true;
+                    sendFocusAsync('INPUT IDLE', this._cancellable);
+                    this._armActiveWatch();
+                });
+            }
+        } catch (_err) {
+            this._idleMonitor = null;
+        }
 
         // Re-sync current focused window automatically whenever lapmode.service restarts
         // and recreates /run/lapmode/control.sock (pure inotify via monitor_file).
@@ -119,7 +142,34 @@ export default class LapmodeFocusBridge extends Extension {
         this._reportFocus(true);
     }
 
+    _armActiveWatch() {
+        if (!this._idleMonitor || this._activeWatchId)
+            return;
+        try {
+            this._activeWatchId = this._idleMonitor.add_user_active_watch(() => {
+                this._activeWatchId = 0;
+                if (this._isIdle) {
+                    this._isIdle = false;
+                    sendFocusAsync('INPUT ACTIVE', this._cancellable);
+                }
+            });
+        } catch (_err) {
+            this._activeWatchId = 0;
+        }
+    }
+
     disable() {
+        if (this._idleMonitor) {
+            if (this._idleWatchId) {
+                this._idleMonitor.remove_watch(this._idleWatchId);
+                this._idleWatchId = 0;
+            }
+            if (this._activeWatchId) {
+                this._idleMonitor.remove_watch(this._activeWatchId);
+                this._activeWatchId = 0;
+            }
+            this._idleMonitor = null;
+        }
         if (this._runMonitor && this._runMonitorId) {
             this._runMonitor.disconnect(this._runMonitorId);
             this._runMonitorId = null;

@@ -74,6 +74,11 @@ pub struct RuntimeOverlays {
     pub session_vip_removed: HashSet<String>,
     /// True once a compositor focus bridge has reported at least one focused window.
     pub focus_active: bool,
+    /// True when the user has not touched keyboard/mouse for `input_idle_ms` (e.g. 10s).
+    pub user_input_idle: bool,
+    /// True when the user is idle BUT the focused app is doing sustained media/GPU rendering
+    /// (generic consumption + GPU/audio heuristic), so it stays on P-cores.
+    pub idle_media_keep: bool,
     /// Currently focused window (automatically boosted to P-cores).
     pub current_focus: Option<FocusTarget>,
     /// Previously focused window kept boosted during the short grace period to avoid thrash.
@@ -90,9 +95,16 @@ pub struct RuntimeOverlays {
 }
 
 impl RuntimeOverlays {
+    pub fn is_focus_boost_active(&self) -> bool {
+        !self.user_input_idle || self.idle_media_keep
+    }
+
     /// Update the currently focused window, moving the prior window into the grace window.
     pub fn set_focus(&mut self, target: FocusTarget, now: Instant, grace: Duration) {
         self.focus_active = true;
+        // Switching windows implies active human interaction
+        self.user_input_idle = false;
+        self.idle_media_keep = false;
         if self.current_focus.as_ref() == Some(&target) {
             return;
         }
@@ -103,6 +115,13 @@ impl RuntimeOverlays {
         }
         if target.pid.is_some() || !target.tokens.is_empty() {
             self.current_focus = Some(target);
+        }
+    }
+
+    pub fn set_input_idle(&mut self, idle: bool) {
+        self.user_input_idle = idle;
+        if !idle {
+            self.idle_media_keep = false;
         }
     }
 
@@ -140,14 +159,16 @@ impl RuntimeOverlays {
         let mut set: BTreeSet<String> = self.always_vip_patterns(cfg).into_iter().collect();
 
         if self.focus_active {
-            if let Some(cur) = &self.current_focus {
-                for t in &cur.tokens {
-                    set.insert(t.clone());
+            if self.is_focus_boost_active() {
+                if let Some(cur) = &self.current_focus {
+                    for t in &cur.tokens {
+                        set.insert(t.clone());
+                    }
                 }
-            }
-            if let Some((prev, _)) = &self.previous_focus {
-                for t in &prev.tokens {
-                    set.insert(t.clone());
+                if let Some((prev, _)) = &self.previous_focus {
+                    for t in &prev.tokens {
+                        set.insert(t.clone());
+                    }
                 }
             }
         } else {
@@ -166,6 +187,9 @@ impl RuntimeOverlays {
 
     pub fn focused_pids(&self) -> HashSet<i32> {
         let mut pids = HashSet::new();
+        if !self.is_focus_boost_active() {
+            return pids;
+        }
         if let Some(cur) = &self.current_focus
             && let Some(pid) = cur.pid
             && pid > 2
@@ -258,6 +282,34 @@ pub fn tty_pts_minor(tty_nr: i32) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// Generic consumption heuristic: while the user is not touching keyboard/mouse,
+/// keep the focused app on P-cores ONLY if it is doing sustained rendering/decoding
+/// (>= 25% of a CPU core) AND the GPU or audio playback is active (e.g. 4K video,
+/// WebGL animation, or video call). Idle/reading apps (even browsers or terminals)
+/// drop to LP-E so P-cores and L3 sleep at 0W.
+pub fn should_keep_focused_while_idle(
+    focused_cpu_pct: f64,
+    gpu_active: bool,
+    audio_playing: bool,
+) -> bool {
+    focused_cpu_pct >= 25.0 && (gpu_active || audio_playing)
+}
+
+/// Check if a process belongs to the currently focused window (used for computing
+/// focused-app CPU consumption even while the app is demoted on idle).
+pub fn process_matches_current_focus(p: &ProcessSnapshot, overlays: &RuntimeOverlays) -> bool {
+    let Some(cur) = &overlays.current_focus else {
+        return false;
+    };
+    if is_isolated_bg_cgroup(&p.cgroup) {
+        return false;
+    }
+    if cur.pid.is_some_and(|pid| pid > 2 && p.pid == pid) {
+        return true;
+    }
+    matches_vip(p, &cur.tokens)
 }
 
 pub fn is_focused_terminal(overlays: &RuntimeOverlays) -> bool {
@@ -392,7 +444,7 @@ pub fn classify_processes(
     let mut no_inherit_vip: HashSet<i32> = HashSet::new();
     let mut exempt: HashSet<i32> = HashSet::new();
 
-    let terminal_focused = is_focused_terminal(overlays);
+    let terminal_focused = is_focused_terminal(overlays) && overlays.is_focus_boost_active();
 
     for p in procs {
         if p.pid <= 2 || p.ppid == 2 || p.is_kernel_thread {
@@ -885,6 +937,56 @@ mod tests {
         assert_eq!(map[&1294291], ProcessClass::Other); // podman -> LP-E
         assert_eq!(map[&1300271], ProcessClass::Other); // container rustc -> LP-E
         assert_eq!(map[&1267999], ProcessClass::Other); // idle child zsh -> LP-E
+    }
+
+    #[test]
+    fn idle_user_demotes_quiet_focused_app_but_keeps_heavy_media_render() {
+        let cfg = Config::default();
+        let mut ov = RuntimeOverlays::default();
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(100),
+                tokens: vec!["firefox".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(3),
+        );
+
+        let procs = vec![
+            mk_proc(100, 1, "firefox", Some("firefox"), "0::/user.slice/ff.scope"),
+            mk_proc(101, 100, "Isolated Web Co", Some("firefox"), "0::/user.slice/ff.scope"),
+        ];
+
+        // Active user -> VIP on P-cores
+        let m_active = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(m_active[&100], ProcessClass::Vip);
+        assert_eq!(m_active[&101], ProcessClass::Vip);
+
+        // User stops touching keyboard/mouse while reading a static page (3% CPU, GPU idle)
+        ov.set_input_idle(true);
+        ov.idle_media_keep = should_keep_focused_while_idle(3.0, false, false);
+        assert!(!ov.idle_media_keep);
+        let m_idle_read = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(m_idle_read[&100], ProcessClass::Other);
+        assert_eq!(m_idle_read[&101], ProcessClass::Other);
+
+        // User idle while watching heavy 4K video (38% CPU + GPU active + audio playing) -> kept on P-cores!
+        ov.idle_media_keep = should_keep_focused_while_idle(38.0, true, true);
+        assert!(ov.idle_media_keep);
+        let m_idle_video = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(m_idle_video[&100], ProcessClass::Vip);
+        assert_eq!(m_idle_video[&101], ProcessClass::Vip);
+
+        // Hardware-decoded light video (10% CPU) -> LP-E handles it easily!
+        assert!(!should_keep_focused_while_idle(10.0, true, true));
+
+        // Background JS spin with no GPU/audio -> demoted to LP-E!
+        assert!(!should_keep_focused_while_idle(80.0, false, false));
+
+        // User touches a key -> instant wake back to VIP!
+        ov.set_input_idle(false);
+        let m_wake = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(m_wake[&100], ProcessClass::Vip);
     }
 
     #[test]

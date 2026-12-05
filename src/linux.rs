@@ -312,6 +312,75 @@ pub fn read_rapl_sample() -> RaplSample {
     sample
 }
 
+/// Returns true if an integrated/discrete GPU is actively clocking frames (not in RC6 sleep).
+/// Supports Intel `xe`, Intel `i915`, and AMD `amdgpu` sysfs paths.
+pub fn is_gpu_active() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("card") || name_str.contains('-') {
+            continue;
+        }
+        let base = entry.path();
+        // Intel xe (Core Ultra / Panther Lake / Lunar Lake / Meteor Lake)
+        if let Ok(s) = fs::read_to_string(base.join("device/tile0/gt0/freq0/act_freq"))
+            && s.trim().parse::<u64>().unwrap_or(0) > 0
+        {
+            return true;
+        }
+        // Intel i915
+        if let Ok(s) = fs::read_to_string(base.join("gt/gt0/rps_act_freq_mhz"))
+            && s.trim().parse::<u64>().unwrap_or(0) > 0
+        {
+            return true;
+        }
+        // AMD amdgpu
+        if let Ok(s) = fs::read_to_string(base.join("device/gpu_busy_percent"))
+            && s.trim().parse::<u64>().unwrap_or(0) > 5
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true if any ALSA playback PCM substream is currently `RUNNING`.
+pub fn is_audio_playing() -> bool {
+    let Ok(cards) = fs::read_dir("/proc/asound") else {
+        return false;
+    };
+    for card in cards.flatten() {
+        let cname = card.file_name();
+        if !cname.to_str().is_some_and(|s| s.starts_with("card")) {
+            continue;
+        }
+        let Ok(pcms) = fs::read_dir(card.path()) else {
+            continue;
+        };
+        for pcm in pcms.flatten() {
+            let pname = pcm.file_name();
+            let Some(pstr) = pname.to_str() else {
+                continue;
+            };
+            // Only playback streams (`pcm*p`), not capture (`pcm*c`)
+            if !pstr.starts_with("pcm") || !pstr.ends_with('p') {
+                continue;
+            }
+            if let Ok(status) = fs::read_to_string(pcm.path().join("sub0/status"))
+                && status.contains("RUNNING")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Return `/dev/pts/<minor>` numbers that received keyboard input (`atime`) within `max_age_secs`.
 /// Only returns the most recently typed-in PTY (plus any tied within 1 second) so background tabs
 /// that only emit output (`mtime`) are excluded.

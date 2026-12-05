@@ -517,6 +517,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
     let mut events: VecDeque<String> = VecDeque::with_capacity(14);
     let mut prev_focus: Option<String> = None;
     let mut prev_profile: Option<String> = None;
+    let mut prev_idle: Option<(bool, bool)> = None;
     let mut prev_boosted: BTreeSet<String> = BTreeSet::new();
     let mut prev_turbo: u64 = 0;
     let mut power_hist: VecDeque<f64> = VecDeque::with_capacity(40);
@@ -541,6 +542,12 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         let focus_active = live_json
             .as_deref()
             .is_some_and(|j| j.contains("\"focus_active\":true"));
+        let input_idle = live_json
+            .as_deref()
+            .is_some_and(|j| j.contains("\"input_idle\":true"));
+        let idle_media_keep = live_json
+            .as_deref()
+            .is_some_and(|j| j.contains("\"idle_media_keep\":true"));
         let focused = live_json
             .as_deref()
             .and_then(|j| extract_str(j, "focused"))
@@ -565,11 +572,13 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         };
         if focus_active {
             ov.focus_active = true;
+            ov.user_input_idle = input_idle;
+            ov.idle_media_keep = idle_media_keep;
             if let Some(tokens) = live_json.as_deref().and_then(|j| extract_arr(j, "vip_patterns"))
             {
                 ov.current_focus = Some(FocusTarget { pid: None, tokens });
             }
-            if crate::policy::is_focused_terminal(&ov) {
+            if crate::policy::is_focused_terminal(&ov) && ov.is_focus_boost_active() {
                 ov.active_pty_minors = linux::scan_recently_typed_ptys(12);
             }
         }
@@ -624,6 +633,20 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             );
         }
         prev_focus = Some(focused.clone());
+
+        if let Some(pi) = prev_idle
+            && pi != (input_idle, idle_media_keep)
+        {
+            let msg = if input_idle && idle_media_keep {
+                format!("\x1b[2m{ts}\x1b[0m  \x1b[1;33m▶ MEDIA  \x1b[0m  input idle, but {focused} active (GPU/audio) -> kept on P-cores")
+            } else if input_idle {
+                format!("\x1b[2m{ts}\x1b[0m  \x1b[1;32m☾ IDLE   \x1b[0m  no input for 10s -> demoted {focused} to LP-E")
+            } else {
+                format!("\x1b[2m{ts}\x1b[0m  \x1b[1;31m☀ ACTIVE \x1b[0m  input detected -> snapped {focused} back to P-cores")
+            };
+            push_event(&mut events, msg);
+        }
+        prev_idle = Some((input_idle, idle_media_keep));
 
         if !prev_boosted.is_empty() {
             for added in cur_boosted_set.difference(&prev_boosted) {

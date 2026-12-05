@@ -471,19 +471,29 @@ fn run_status(config_path: &str) {
         .as_deref()
         .map(|j| j.contains("\"focus_active\":true"))
         .unwrap_or(false);
+    let input_idle = live_info
+        .as_deref()
+        .map(|j| j.contains("\"input_idle\":true"))
+        .unwrap_or(false);
+    let idle_media_keep = live_info
+        .as_deref()
+        .map(|j| j.contains("\"idle_media_keep\":true"))
+        .unwrap_or(false);
     let focused = live_info
         .as_deref()
         .and_then(|j| extract_json_string(j, "focused"));
 
     if focus_active {
         ov.focus_active = true;
+        ov.user_input_idle = input_idle;
+        ov.idle_media_keep = idle_media_keep;
         if let Some(tokens) = live_info
             .as_deref()
             .and_then(|j| extract_json_string_array(j, "vip_patterns"))
         {
             ov.current_focus = Some(FocusTarget { pid: None, tokens });
         }
-        if policy::is_focused_terminal(&ov) {
+        if policy::is_focused_terminal(&ov) && ov.is_focus_boost_active() {
             ov.active_pty_minors = linux::scan_recently_typed_ptys(12);
         }
     }
@@ -512,7 +522,17 @@ fn run_status(config_path: &str) {
     println!(
         "Focus tracking : {}",
         if focus_active {
-            format!("active (focused: {})", focused.as_deref().unwrap_or("none"))
+            let suffix = if input_idle && idle_media_keep {
+                " [input idle -> media kept on P]"
+            } else if input_idle {
+                " [input idle -> demoted to LP-E]"
+            } else {
+                ""
+            };
+            format!(
+                "active (focused: {}){suffix}",
+                focused.as_deref().unwrap_or("none")
+            )
         } else {
             "fallback list (enable GNOME focus bridge for automatic focus-follows-power)".to_string()
         }
@@ -775,6 +795,8 @@ struct AppliedPidStamp {
 struct DaemonCtx {
     proc_cache: ProcScanCache,
     applied_pids: HashMap<i32, AppliedPidStamp>,
+    last_focus_ticks: HashMap<(i32, u64), u64>,
+    last_focus_ticks_ts: Option<Instant>,
     state: PolicyState,
     energy: EnergyTracker,
     last_effective: Option<PowerProfile>,
@@ -824,6 +846,8 @@ fn run_daemon(config_path: &str) {
     let mut ctx = DaemonCtx {
         proc_cache: ProcScanCache::default(),
         applied_pids: HashMap::with_capacity(512),
+        last_focus_ticks: HashMap::with_capacity(256),
+        last_focus_ticks_ts: None,
         state: PolicyState::default(),
         energy,
         last_effective: None,
@@ -953,10 +977,12 @@ fn handle_client(
             let (avg5_w, _, _, _, _) = ctx.energy.avg_5m_watts();
             let avg5_mw = (avg5_w * 1000.0).round().max(0.0) as u64;
             let resp = format!(
-                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"focus_active\":{},\"focused\":{},\"avg5_mw\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
                 eff.as_str(),
                 overlays.focus_active,
+                overlays.user_input_idle,
+                overlays.idle_media_keep,
                 focused_json,
                 avg5_mw,
                 overlays.turbo_remaining_secs(now),
@@ -966,6 +992,13 @@ fn handle_client(
                 vip_json.join(","),
             );
             let _ = writeln!(stream, "{resp}");
+        }
+        "INPUT" => {
+            let state_str = parts.get(1).copied().unwrap_or("ACTIVE");
+            let idle = state_str.eq_ignore_ascii_case("IDLE");
+            overlays.set_input_idle(idle);
+            reconcile_once(cfg, overlays, topo, ctx, false);
+            let _ = writeln!(stream, "OK");
         }
         "ENERGY" => {
             let report = ctx.energy.format_report(linux::unix_now_secs());
@@ -1123,9 +1156,45 @@ fn reconcile_once(
     let live_pids: HashSet<i32> = procs.iter().map(|p| p.pid).collect();
     overlays.prune(now, &live_pids);
 
-    // When a terminal window is focused, refresh recently-typed PTYs (~0.04 ms stat sweep)
-    // so only the exact interactive pane you're typing in gets P-cores.
-    if policy::is_focused_terminal(overlays) {
+    // Generic idle-demote heuristic: when user has not touched keyboard/mouse,
+    // drop focused app to LP-E UNLESS it is actively rendering media (>=25% CPU + GPU/audio).
+    let dt_focus = ctx
+        .last_focus_ticks_ts
+        .map(|prev| now.duration_since(prev).as_secs_f64())
+        .unwrap_or(0.0);
+    if dt_focus >= 0.8 || ctx.last_focus_ticks_ts.is_none() {
+        let mut focused_delta_ticks = 0u64;
+        let mut next_ticks: HashMap<(i32, u64), u64> = HashMap::with_capacity(procs.len());
+        for p in &procs {
+            if p.is_kernel_thread {
+                continue;
+            }
+            let key = (p.pid, p.starttime);
+            next_ticks.insert(key, p.cpu_ticks);
+            if dt_focus >= 0.8
+                && overlays.user_input_idle
+                && policy::process_matches_current_focus(p, overlays)
+                && let Some(&prev) = ctx.last_focus_ticks.get(&key)
+                && p.cpu_ticks > prev
+            {
+                focused_delta_ticks += p.cpu_ticks - prev;
+            }
+        }
+        ctx.last_focus_ticks = next_ticks;
+        ctx.last_focus_ticks_ts = Some(now);
+
+        if overlays.user_input_idle && dt_focus >= 0.8 {
+            // 100 ticks/sec = 100% of one CPU core
+            let focused_cpu_pct = (focused_delta_ticks as f64) / dt_focus;
+            let gpu_active = linux::is_gpu_active();
+            let audio_playing = linux::is_audio_playing();
+            overlays.idle_media_keep =
+                policy::should_keep_focused_while_idle(focused_cpu_pct, gpu_active, audio_playing);
+        }
+    }
+
+    // When a terminal window is focused AND active (not demoted on idle), refresh recently-typed PTYs.
+    if policy::is_focused_terminal(overlays) && overlays.is_focus_boost_active() {
         overlays.active_pty_minors = linux::scan_recently_typed_ptys(12);
     } else if !overlays.active_pty_minors.is_empty() {
         overlays.active_pty_minors.clear();
