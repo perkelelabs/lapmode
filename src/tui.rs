@@ -667,12 +667,17 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         prev_idle = Some((input_idle, idle_media_keep));
 
         if initialized_boosted {
+            let prof_enum = PowerProfile::parse_any(&eff_prof).unwrap_or(PowerProfile::Balanced);
+            let ps = cfg.profile_settings(prof_enum);
+            let vip_cpus_str = crate::topology::format_cpu_list(topo.cpus_for_pool(ps.vip_cpus));
+            let bg_cpus_str = crate::topology::format_cpu_list(topo.cpus_for_pool(ps.other_cpus));
             for added in cur_boosted_set.difference(&prev_boosted) {
                 let n = boosted_apps.get(added).copied().unwrap_or(1);
                 push_event(
                     &mut events,
                     format!(
-                        "\x1b[2m{ts}\x1b[0m  \x1b[1;31m▲ P-CORE \x1b[0m  \x1b[1m{added}\x1b[0m ({n}p) -> 0-7, uclamp 768..1024"
+                        "\x1b[2m{ts}\x1b[0m  \x1b[1;31m▲ P-CORE \x1b[0m  \x1b[1m{added}\x1b[0m ({n}p) -> {vip_cpus_str}, uclamp {}..{}",
+                        ps.vip_uclamp_min, ps.vip_uclamp_max
                     ),
                 );
             }
@@ -680,7 +685,8 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                 push_event(
                     &mut events,
                     format!(
-                        "\x1b[2m{ts}\x1b[0m  \x1b[1;32m▼ LP-E   \x1b[0m  {dropped} -> 4-7, uclamp 0..384"
+                        "\x1b[2m{ts}\x1b[0m  \x1b[1;32m▼ LP-E   \x1b[0m  {dropped} -> {bg_cpus_str}, uclamp {}..{}",
+                        ps.other_uclamp_min, ps.other_uclamp_max
                     ),
                 );
             }

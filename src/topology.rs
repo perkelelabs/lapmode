@@ -18,6 +18,10 @@ pub enum CpuPool {
     All,
     Perf,
     Eff,
+    /// Half of the efficiency/LP-E cores (at least 1) for cool sustained background work.
+    EffHalf,
+    /// Single efficiency/LP-E core for ultra-eco background throttling.
+    EffSingle,
 }
 
 impl CpuPool {
@@ -26,7 +30,11 @@ impl CpuPool {
             "all" => Ok(Self::All),
             "p" | "perf" | "performance" => Ok(Self::Perf),
             "e" | "eff" | "lpe" | "efficiency" => Ok(Self::Eff),
-            other => Err(format!("invalid cpu pool '{other}' (expected all, p, or e)")),
+            "e-half" | "eff-half" | "lpe-half" => Ok(Self::EffHalf),
+            "e-1" | "e-single" | "eff-single" | "lpe-1" => Ok(Self::EffSingle),
+            other => Err(format!(
+                "invalid cpu pool '{other}' (expected all, p, e, e-half, or e-1)"
+            )),
         }
     }
 
@@ -35,6 +43,8 @@ impl CpuPool {
             Self::All => "all",
             Self::Perf => "p",
             Self::Eff => "e",
+            Self::EffHalf => "e-half",
+            Self::EffSingle => "e-1",
         }
     }
 }
@@ -123,6 +133,21 @@ impl CpuTopology {
             CpuPool::All => &self.all_cpus,
             CpuPool::Perf => &self.perf_cpus,
             CpuPool::Eff => &self.eff_cpus,
+            CpuPool::EffHalf => {
+                if !self.is_hybrid {
+                    &self.all_cpus
+                } else {
+                    let count = (self.eff_cpus.len() / 2).max(1);
+                    &self.eff_cpus[..count]
+                }
+            }
+            CpuPool::EffSingle => {
+                if !self.is_hybrid || self.eff_cpus.is_empty() {
+                    &self.all_cpus
+                } else {
+                    &self.eff_cpus[..1]
+                }
+            }
         }
     }
 }
@@ -177,6 +202,8 @@ mod tests {
         assert_eq!(topo.eff_cpus, vec![4, 5, 6, 7]);
         assert_eq!(format_cpu_list(&topo.perf_cpus), "0-3");
         assert_eq!(format_cpu_list(&topo.eff_cpus), "4-7");
+        assert_eq!(topo.cpus_for_pool(CpuPool::EffHalf), &[4, 5]);
+        assert_eq!(topo.cpus_for_pool(CpuPool::EffSingle), &[4]);
     }
 
     #[test]

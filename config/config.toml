@@ -79,41 +79,45 @@ managed_system_bg = [
 ]
 
 [profiles.power-saver]
-# Ultra Eco (GNOME leaf icon): turbo OFF for maximum battery on flights or low charge.
-# Focused app still stays responsive on P-cores (non-turbo); background locked to E/LP-E cores.
+# Ultra Eco (GNOME leaf icon): turbo OFF everywhere for flights, trains, and cold/silent lap.
+# Focused app stays smooth on non-turbo P-cores; background throttled to 1 LP-E core at <=1.0 GHz.
 turbo = false
 p_core_epp = "balance_power"
 e_core_epp = "power"
+e_core_max_freq_mhz = 1000
 vip_cpus = "all"
 vip_uclamp_min = 512
 vip_uclamp_max = 1024
 vip_nice = -5
-other_cpus = "e"
+other_cpus = "e-1"
 other_uclamp_min = 0
-other_uclamp_max = 256
-other_nice = 15
+other_uclamp_max = 128
+other_nice = 19
 
 [profiles.balanced]
 # Daily Driver (default, clean GNOME top bar with no icon):
-# Focused window gets P-cores + full turbo; everything in the background is pinned to E/LP-E
-# so P-cores sleep and your laptop stays cool in your lap.
+# Focused window gets full P-core turbo; background builds/VMs/tabs are capped to half the
+# E/LP-E island (e.g. 2 cores on 4P+4E) at <=1.6 GHz so your laptop stays cool in your lap.
+# Use `lapmode -- <cmd>` or `lapmode turbo 5m` whenever you want a build to go full speed.
 turbo = true
 p_core_epp = "balance_performance"
 e_core_epp = "power"
+e_core_max_freq_mhz = 1600
 vip_cpus = "all"
 vip_uclamp_min = 768
 vip_uclamp_max = 1024
 vip_nice = -5
-other_cpus = "e"
+other_cpus = "e-half"
 other_uclamp_min = 0
-other_uclamp_max = 384
-other_nice = 10
+other_uclamp_max = 256
+other_nice = 15
 
 [profiles.performance]
 # Full Send (GNOME gauge icon): all processes uncapped on all cores for builds and heavy loads.
 turbo = true
 p_core_epp = "performance"
 e_core_epp = "performance"
+e_core_max_freq_mhz = 0
 vip_cpus = "all"
 vip_uclamp_min = 0
 vip_uclamp_max = 1024

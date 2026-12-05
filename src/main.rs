@@ -1380,4 +1380,5 @@ fn restore_all(state: &mut PolicyState, topo: &CpuTopology) {
     for (key, target) in restores {
         let _ = linux::apply_thread_target(key.tid, 99, &target, topo);
     }
+    linux::restore_cpu_freq_limits(topo);
 }

@@ -184,7 +184,49 @@ pub fn apply_sysfs(desired: &DesiredSysfs) -> usize {
         }
     }
 
+    for (cpu, cap_khz) in &desired.per_cpu_max_khz {
+        let base = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq");
+        let max_path_str = format!("{base}/scaling_max_freq");
+        let max_path = Path::new(&max_path_str);
+        if !max_path.exists() {
+            continue;
+        }
+        let hw_max = fs::read_to_string(format!("{base}/cpuinfo_max_freq"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let hw_min = fs::read_to_string(format!("{base}/cpuinfo_min_freq"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(400_000);
+        let Some(hw_max) = hw_max else {
+            continue;
+        };
+        let target_khz = match cap_khz {
+            Some(cap) => (*cap).clamp(hw_min, hw_max),
+            None => hw_max,
+        };
+        if write_sysfs_if_changed(max_path, &target_khz.to_string()) {
+            writes += 1;
+        }
+    }
+
     writes
+}
+
+/// Restore `scaling_max_freq` to hardware `cpuinfo_max_freq` on all CPUs on daemon exit.
+pub fn restore_cpu_freq_limits(topo: &CpuTopology) {
+    for &cpu in &topo.all_cpus {
+        let base = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq");
+        if let Ok(hw_max) = fs::read_to_string(format!("{base}/cpuinfo_max_freq")) {
+            let trimmed = hw_max.trim();
+            if !trimmed.is_empty() {
+                let _ = write_sysfs_if_changed(
+                    Path::new(&format!("{base}/scaling_max_freq")),
+                    trimmed,
+                );
+            }
+        }
+    }
 }
 
 fn write_sysfs_if_changed(path: &Path, desired: &str) -> bool {

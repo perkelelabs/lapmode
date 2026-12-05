@@ -43,6 +43,8 @@ pub struct ProfileSettings {
     pub turbo: bool,
     pub p_core_epp: String,
     pub e_core_epp: String,
+    /// Optional per-CPU frequency ceiling (MHz) on E/LP-E cores (`0` = uncapped hardware max).
+    pub e_core_max_freq_mhz: u64,
     pub vip_cpus: CpuPool,
     pub vip_uclamp_min: u32,
     pub vip_uclamp_max: u32,
@@ -333,32 +335,35 @@ impl Default for Config {
                 turbo: false,
                 p_core_epp: "balance_power".into(),
                 e_core_epp: "power".into(),
+                e_core_max_freq_mhz: 1000,
                 vip_cpus: CpuPool::All,
                 vip_uclamp_min: 512,
                 vip_uclamp_max: 1024,
                 vip_nice: -5,
-                other_cpus: CpuPool::Eff,
+                other_cpus: CpuPool::EffSingle,
                 other_uclamp_min: 0,
-                other_uclamp_max: 256,
-                other_nice: 15,
+                other_uclamp_max: 128,
+                other_nice: 19,
             },
             balanced: ProfileSettings {
                 turbo: true,
                 p_core_epp: "balance_performance".into(),
                 e_core_epp: "power".into(),
+                e_core_max_freq_mhz: 1600,
                 vip_cpus: CpuPool::All,
                 vip_uclamp_min: 768,
                 vip_uclamp_max: 1024,
                 vip_nice: -5,
-                other_cpus: CpuPool::Eff,
+                other_cpus: CpuPool::EffHalf,
                 other_uclamp_min: 0,
-                other_uclamp_max: 384,
-                other_nice: 10,
+                other_uclamp_max: 256,
+                other_nice: 15,
             },
             performance: ProfileSettings {
                 turbo: true,
                 p_core_epp: "performance".into(),
                 e_core_epp: "performance".into(),
+                e_core_max_freq_mhz: 0,
                 vip_cpus: CpuPool::All,
                 vip_uclamp_min: 0,
                 vip_uclamp_max: 1024,
@@ -501,6 +506,11 @@ fn apply_scalar(cfg: &mut Config, section: &str, key: &str, val: &str) -> Result
         }
         "p_core_epp" => profile.p_core_epp = parse_string(val)?,
         "e_core_epp" => profile.e_core_epp = parse_string(val)?,
+        "e_core_max_freq_mhz" => {
+            profile.e_core_max_freq_mhz = val
+                .parse()
+                .map_err(|_| format!("invalid u64 '{val}'"))?;
+        }
         "vip_cpus" => profile.vip_cpus = CpuPool::parse(&parse_string(val)?)?,
         "vip_uclamp_min" => {
             profile.vip_uclamp_min = val.parse().map_err(|_| format!("invalid u32 '{val}'"))?
@@ -540,11 +550,14 @@ mod tests {
         assert!(cfg.fallback_vip.iter().any(|x| x == "firefox"));
         assert!(cfg.fallback_vip.iter().any(|x| x == "com.slack.Slack"));
         assert!(!cfg.power_saver.turbo);
-        assert_eq!(cfg.power_saver.other_cpus, CpuPool::Eff);
+        assert_eq!(cfg.power_saver.other_cpus, CpuPool::EffSingle);
+        assert_eq!(cfg.power_saver.e_core_max_freq_mhz, 1000);
         assert_eq!(cfg.power_saver.vip_uclamp_min, 512);
         assert!(cfg.balanced.turbo);
-        assert_eq!(cfg.balanced.other_cpus, CpuPool::Eff);
+        assert_eq!(cfg.balanced.other_cpus, CpuPool::EffHalf);
+        assert_eq!(cfg.balanced.e_core_max_freq_mhz, 1600);
         assert_eq!(cfg.balanced.vip_uclamp_min, 768);
+        assert_eq!(cfg.performance.e_core_max_freq_mhz, 0);
         assert_eq!(cfg.performance.other_uclamp_max, 1024);
     }
 

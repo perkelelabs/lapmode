@@ -675,6 +675,8 @@ pub struct PolicyState {
 pub struct DesiredSysfs {
     pub no_turbo: bool,
     pub per_cpu_epp: Vec<(usize, String)>,
+    /// Optional per-CPU `scaling_max_freq` ceiling in kHz (`None` = uncapped hardware max).
+    pub per_cpu_max_khz: Vec<(usize, Option<u64>)>,
 }
 
 impl PolicyState {
@@ -686,21 +688,30 @@ impl PolicyState {
     ) -> DesiredSysfs {
         let s = cfg.profile_settings(profile);
         let mut per_cpu_epp = Vec::with_capacity(topo.all_cpus.len());
+        let mut per_cpu_max_khz = Vec::with_capacity(topo.all_cpus.len());
         for &cpu in &topo.all_cpus {
+            let is_eff = topo.is_hybrid && topo.eff_cpus.contains(&cpu);
             let epp = if idle_quiet && profile != PowerProfile::Performance {
                 // Nobody touching keyboard/mouse and no active media/CLI boost: let P-cores
                 // glide down to 400 MHz and deep C-states immediately instead of holding 1200+ MHz.
                 "power".to_string()
-            } else if topo.is_hybrid && topo.eff_cpus.contains(&cpu) {
+            } else if is_eff {
                 s.e_core_epp.clone()
             } else {
                 s.p_core_epp.clone()
             };
+            let max_khz = if is_eff && s.e_core_max_freq_mhz > 0 {
+                Some(s.e_core_max_freq_mhz.saturating_mul(1000))
+            } else {
+                None
+            };
             per_cpu_epp.push((cpu, epp));
+            per_cpu_max_khz.push((cpu, max_khz));
         }
         DesiredSysfs {
             no_turbo: !s.turbo || (idle_quiet && profile != PowerProfile::Performance),
             per_cpu_epp,
+            per_cpu_max_khz,
         }
     }
 
@@ -1116,16 +1127,16 @@ mod tests {
         let t_other = st
             .plan_thread(other, ProcessClass::Other, 0, PowerProfile::Balanced, false, &cfg)
             .unwrap();
-        assert_eq!(t_other.cpu_pool, CpuPool::Eff);
-        assert_eq!(t_other.uclamp_max, 384);
-        assert_eq!(t_other.nice, Some(10));
+        assert_eq!(t_other.cpu_pool, CpuPool::EffHalf);
+        assert_eq!(t_other.uclamp_max, 256);
+        assert_eq!(t_other.nice, Some(15));
 
         let r_vip = st
             .plan_thread(vip, ProcessClass::Vip, -5, PowerProfile::Performance, false, &cfg)
             .unwrap();
         assert_eq!(r_vip.nice, Some(0));
         let r_other = st
-            .plan_thread(other, ProcessClass::Other, 10, PowerProfile::Performance, false, &cfg)
+            .plan_thread(other, ProcessClass::Other, 15, PowerProfile::Performance, false, &cfg)
             .unwrap();
         assert_eq!(r_other.cpu_pool, CpuPool::All);
         assert_eq!(r_other.nice, Some(0));
@@ -1143,10 +1154,10 @@ mod tests {
         let t_tab = st
             .plan_thread(leaked_tab, ProcessClass::Other, -5, PowerProfile::Balanced, false, &cfg)
             .expect("previously VIP -5 thread must be demoted when backgrounded");
-        assert_eq!(t_tab.cpu_pool, CpuPool::Eff);
+        assert_eq!(t_tab.cpu_pool, CpuPool::EffHalf);
         assert_eq!(t_tab.uclamp_min, 0);
-        assert_eq!(t_tab.uclamp_max, 384);
-        assert_eq!(t_tab.nice, Some(10));
+        assert_eq!(t_tab.uclamp_max, 256);
+        assert_eq!(t_tab.nice, Some(15));
 
         // Genuine high-priority audio thread (nice -11) stays untouched
         assert!(
@@ -1168,6 +1179,15 @@ mod tests {
                 (1, "balance_performance".into()),
                 (4, "power".into()),
                 (5, "power".into()),
+            ]
+        );
+        assert_eq!(
+            sys_bal.per_cpu_max_khz,
+            vec![
+                (0, None),
+                (1, None),
+                (4, Some(1_600_000)),
+                (5, Some(1_600_000)),
             ]
         );
 
@@ -1199,6 +1219,22 @@ mod tests {
 
         let sys_eco = PolicyState::desired_sysfs(PowerProfile::PowerSaver, false, &cfg, &topo);
         assert!(sys_eco.no_turbo);
+        assert_eq!(
+            sys_eco.per_cpu_max_khz,
+            vec![
+                (0, None),
+                (1, None),
+                (4, Some(1_000_000)),
+                (5, Some(1_000_000)),
+            ]
+        );
+
+        let sys_perf = PolicyState::desired_sysfs(PowerProfile::Performance, false, &cfg, &topo);
+        assert!(!sys_perf.no_turbo);
+        assert_eq!(
+            sys_perf.per_cpu_max_khz,
+            vec![(0, None), (1, None), (4, None), (5, None)]
+        );
     }
 
     #[test]
