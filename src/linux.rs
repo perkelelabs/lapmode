@@ -251,6 +251,18 @@ pub fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Read system uptime in kernel clock ticks (`USER_HZ = 100` ticks/sec on Linux x86_64/arm64)
+/// for comparing against `/proc/<pid>/stat` `starttime`.
+pub fn read_uptime_ticks() -> Option<u64> {
+    let raw = fs::read_to_string("/proc/uptime").ok()?;
+    let secs = raw.split_whitespace().next()?.parse::<f64>().ok()?;
+    if secs.is_finite() && secs >= 0.0 {
+        Some((secs * 100.0) as u64)
+    } else {
+        None
+    }
+}
+
 /// Read primary laptop battery telemetry from `/sys/class/power_supply/BAT*`.
 /// Supports both energy-reporting batteries (`energy_now`/`power_now`) and
 /// charge-reporting batteries (`charge_now`/`current_now` + `voltage_now`).

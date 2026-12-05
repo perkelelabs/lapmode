@@ -585,6 +585,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         // Classify live processes to detect boosted app transitions
         let mut ov = RuntimeOverlays {
             persisted: base_ov.persisted.clone(),
+            uptime_ticks: linux::read_uptime_ticks(),
             ..Default::default()
         };
         if focus_active {

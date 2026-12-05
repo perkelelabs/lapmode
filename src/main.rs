@@ -450,6 +450,7 @@ fn run_status(config_path: &str) {
     let cfg = load_config(config_path);
     let mut ov = RuntimeOverlays {
         persisted: load_overrides(config_path),
+        uptime_ticks: linux::read_uptime_ticks(),
         ..Default::default()
     };
 
@@ -727,6 +728,7 @@ fn run_check(config_path: &str) {
     let cfg = load_config(config_path);
     let mut ov = RuntimeOverlays {
         persisted: load_overrides(config_path),
+        uptime_ticks: linux::read_uptime_ticks(),
         ..Default::default()
     };
     if let Ok(live_info) = linux::send_control_command("STATUS")
@@ -1245,6 +1247,9 @@ fn reconcile_once(
     } else {
         overlays.idle_media_keep = false;
     }
+
+    // Refresh uptime_ticks for cold-start desktop app boost (`startup_boost_secs`)
+    overlays.uptime_ticks = linux::read_uptime_ticks();
 
     // When a terminal window is focused AND active (not demoted on idle), refresh recently-typed PTYs.
     if policy::is_focused_terminal(overlays) && overlays.is_focus_boost_active() {

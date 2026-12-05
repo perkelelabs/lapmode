@@ -10,6 +10,9 @@ focus_grace_ms = 3000
 # Drop quiet focused apps to LP-E cores after this many seconds without keyboard/mouse input
 # (apps actively rendering media/GPU stay on P-cores; set to 0 to disable)
 input_idle_secs = 10
+# Give newly launched desktop apps (`app-*.scope`) this many seconds of P-core cold-start turbo
+# before their window even maps (excludes containers, background services, and old-app workers; 0 disables)
+startup_boost_secs = 10
 
 [rules]
 # Focus-Follows-Power:

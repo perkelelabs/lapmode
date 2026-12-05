@@ -86,6 +86,8 @@ pub struct RuntimeOverlays {
     /// Active `/dev/pts/<minor>` devices that received keyboard input recently (only populated
     /// while a terminal emulator window has focus).
     pub active_pty_minors: HashSet<u32>,
+    /// Current system uptime in kernel ticks (100 ticks/s) used for desktop app cold-start boost.
+    pub uptime_ticks: Option<u64>,
     /// PIDs registered by `lapmode -- <cmd>` / `lapmode run` (PID + descendants become VIP).
     pub boosted_pids: HashSet<i32>,
     /// PIDs holding a scoped `lapmode --full` / container lease (forces Performance while alive).
@@ -353,6 +355,52 @@ fn leaf_cgroup_unit(cgroup: &str) -> &str {
     cgroup.rsplit('/').next().unwrap_or(cgroup)
 }
 
+fn is_desktop_app_scope(cgroup: &str) -> bool {
+    if is_isolated_bg_cgroup(cgroup) {
+        return false;
+    }
+    let low = cgroup.to_ascii_lowercase();
+    if !low.contains("/app.slice/") {
+        return false;
+    }
+    low.split('/')
+        .any(|seg| seg.starts_with("app-") && seg.ends_with(".scope"))
+}
+
+fn is_fresh_desktop_app_launch(
+    p: &ProcessSnapshot,
+    by_pid: &HashMap<i32, &ProcessSnapshot>,
+    uptime_ticks: u64,
+    startup_boost_secs: u64,
+) -> bool {
+    if startup_boost_secs == 0 || !is_desktop_app_scope(&p.cgroup) {
+        return false;
+    }
+    let threshold_ticks = startup_boost_secs.saturating_mul(100);
+    if uptime_ticks.saturating_sub(p.starttime) >= threshold_ticks {
+        return false;
+    }
+    // Reject workers/tabs spawned by an already-running background app in an app scope.
+    let mut ppid = p.ppid;
+    let mut depth = 0;
+    while ppid > 1 && depth < 16 {
+        let Some(parent) = by_pid.get(&ppid) else {
+            break;
+        };
+        if is_desktop_app_scope(&parent.cgroup)
+            && uptime_ticks.saturating_sub(parent.starttime) >= threshold_ticks
+        {
+            return false;
+        }
+        if parent.ppid == ppid {
+            break;
+        }
+        ppid = parent.ppid;
+        depth += 1;
+    }
+    true
+}
+
 fn is_terminal_emulator(p: &ProcessSnapshot) -> bool {
     const TERMINALS: &[&str] = &[
         "kukka",
@@ -517,6 +565,18 @@ pub fn classify_processes(
             } else {
                 app_vip.insert(p.pid);
             }
+            continue;
+        }
+
+        // Cold-start P-core grace (`startup_boost_secs`) for freshly launched desktop apps
+        // (`app-*.scope`), so opening an app from a launcher gets 4.5 GHz immediately even
+        // before its window maps, without leaking to containers, background services, or old-app workers.
+        if overlays.is_focus_boost_active()
+            && let Some(uptime_ticks) = overlays.uptime_ticks
+            && !matches_name(p, &sys_bg_patterns)
+            && is_fresh_desktop_app_launch(p, &by_pid, uptime_ticks, cfg.startup_boost_secs)
+        {
+            no_inherit_vip.insert(p.pid);
         }
     }
 
@@ -1350,5 +1410,128 @@ mod tests {
         assert_eq!(classes.get(&202), Some(&ProcessClass::Vip));
         assert_eq!(classes.get(&301), Some(&ProcessClass::Other));
         assert_eq!(classes.get(&302), Some(&ProcessClass::Other));
+    }
+
+    #[test]
+    fn cold_start_boosts_fresh_desktop_app_for_10s_not_containers_services_or_old_app_workers() {
+        let cfg = Config::default();
+        assert_eq!(cfg.startup_boost_secs, 10);
+        let mut ov = RuntimeOverlays::default();
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(10),
+                tokens: vec!["dev.kukka.kukka".into(), "kukka".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(3),
+        );
+        // System uptime = 1000.0s (100_000 ticks)
+        ov.uptime_ticks = Some(100_000);
+
+        let procs = vec![
+            // Freshly launched desktop app (age = 3s < 10s) -> must get cold-start VIP!
+            ProcessSnapshot {
+                pid: 100,
+                ppid: 1,
+                pgrp: 100,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_700,
+                num_threads: 4,
+                cpu_ticks: 0,
+                comm: "libreoffice".into(),
+                exe_name: Some("soffice.bin".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-libreoffice-100.scope".into(),
+                is_kernel_thread: false,
+            },
+            // Fresh child of the freshly launched app (age = 2s < 10s) -> also VIP!
+            ProcessSnapshot {
+                pid: 101,
+                ppid: 100,
+                pgrp: 100,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_800,
+                num_threads: 2,
+                cpu_ticks: 0,
+                comm: "oosplash".into(),
+                exe_name: Some("oosplash".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-libreoffice-100.scope".into(),
+                is_kernel_thread: false,
+            },
+            // Old background Firefox (age = 500s >= 10s) spawning a fresh tab (age = 2s) -> must stay BG!
+            ProcessSnapshot {
+                pid: 200,
+                ppid: 1,
+                pgrp: 200,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 50_000,
+                num_threads: 8,
+                cpu_ticks: 0,
+                comm: "firefox".into(),
+                exe_name: Some("firefox".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-org.mozilla.firefox-200.scope".into(),
+                is_kernel_thread: false,
+            },
+            ProcessSnapshot {
+                pid: 201,
+                ppid: 200,
+                pgrp: 200,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_800,
+                num_threads: 4,
+                cpu_ticks: 0,
+                comm: "Web Content".into(),
+                exe_name: Some("firefox".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-org.mozilla.firefox-200.scope/201".into(),
+                is_kernel_thread: false,
+            },
+            // Fresh rustc inside a Podman container (age = 1s) -> must stay BG!
+            ProcessSnapshot {
+                pid: 300,
+                ppid: 1,
+                pgrp: 300,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_900,
+                num_threads: 4,
+                cpu_ticks: 0,
+                comm: "rustc".into(),
+                exe_name: Some("rustc".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abc.scope/container".into(),
+                is_kernel_thread: false,
+            },
+            // Fresh background service worker (gnome-software.service, age = 1s) -> must stay BG!
+            ProcessSnapshot {
+                pid: 400,
+                ppid: 1,
+                pgrp: 400,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_900,
+                num_threads: 2,
+                cpu_ticks: 0,
+                comm: "glycin-image-rs".into(),
+                exe_name: Some("glycin-image-rs".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/gnome-software.service".into(),
+                is_kernel_thread: false,
+            },
+        ];
+
+        let classes = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(classes.get(&100), Some(&ProcessClass::Vip));
+        assert_eq!(classes.get(&101), Some(&ProcessClass::Vip));
+        assert_eq!(classes.get(&200), Some(&ProcessClass::Other));
+        assert_eq!(classes.get(&201), Some(&ProcessClass::Other));
+        assert_eq!(classes.get(&300), Some(&ProcessClass::Other));
+        assert_eq!(classes.get(&400), Some(&ProcessClass::Other));
+
+        // 11 seconds later -> cold-start window expires and un-focused app drops to BG
+        ov.uptime_ticks = Some(101_100);
+        let classes_after = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(classes_after.get(&100), Some(&ProcessClass::Other));
+        assert_eq!(classes_after.get(&101), Some(&ProcessClass::Other));
     }
 }

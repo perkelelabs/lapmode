@@ -60,6 +60,9 @@ pub struct Config {
     pub poll_interval_ms: u64,
     pub focus_grace_ms: u64,
     pub input_idle_secs: u64,
+    /// Cold-start P-core boost (seconds) for newly launched desktop apps (`app-*.scope`),
+    /// excluding containers, background services, and children of already-running apps.
+    pub startup_boost_secs: u64,
     pub always_vip: Vec<String>,
     pub fallback_vip: Vec<String>,
     pub vip_desktop: Vec<String>,
@@ -280,6 +283,7 @@ impl Default for Config {
             poll_interval_ms: 5000,
             focus_grace_ms: 3000,
             input_idle_secs: 10,
+            startup_boost_secs: 10,
             always_vip: Vec::new(),
             fallback_vip: vec![
                 "firefox".into(),
@@ -485,6 +489,12 @@ fn apply_scalar(cfg: &mut Config, section: &str, key: &str, val: &str) -> Result
                     .map_err(|_| format!("invalid integer '{val}'"))?;
                 return Ok(());
             }
+            "startup_boost_secs" => {
+                cfg.startup_boost_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid integer '{val}'"))?;
+                return Ok(());
+            }
             _ => return Err(format!("unknown key [{section}].{key}")),
         }
     }
@@ -546,6 +556,8 @@ mod tests {
         let cfg = Config::parse_toml(raw).expect("default config.toml must parse cleanly");
         assert_eq!(cfg.poll_interval_ms, 5000);
         assert_eq!(cfg.focus_grace_ms, 3000);
+        assert_eq!(cfg.input_idle_secs, 10);
+        assert_eq!(cfg.startup_boost_secs, 10);
         assert!(cfg.always_vip.is_empty());
         assert!(cfg.fallback_vip.iter().any(|x| x == "firefox"));
         assert!(cfg.fallback_vip.iter().any(|x| x == "com.slack.Slack"));
