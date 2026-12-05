@@ -426,6 +426,7 @@ pub fn classify_processes(
     overlays: &RuntimeOverlays,
 ) -> HashMap<i32, ProcessClass> {
     let vip_patterns = overlays.effective_vip_patterns(cfg);
+    let always_vip_patterns = overlays.always_vip_patterns(cfg);
     let focused_pids = overlays.focused_pids();
     let vip_desktop_patterns: Vec<String> = cfg
         .vip_desktop
@@ -490,6 +491,20 @@ pub fn classify_processes(
             continue;
         }
 
+        // Explicit `always_vip` overrides match even inside terminal-spawned scopes
+        // (still isolated from containers and still using same-exe inheritance only).
+        if !is_container_cgroup(&p.cgroup)
+            && !always_vip_patterns.is_empty()
+            && matches_vip(p, &always_vip_patterns)
+        {
+            if is_terminal_emulator(p) {
+                no_inherit_vip.insert(p.pid);
+            } else {
+                app_vip.insert(p.pid);
+            }
+            continue;
+        }
+
         // Container workloads (libpod/docker), spawned terminal shell scopes (-spawn-), and
         // shells/commands running inside a terminal emulator never receive automatic focus VIP;
         // use `lapmode -- <cmd>` to boost them explicitly.
@@ -518,13 +533,14 @@ pub fn classify_processes(
             result.insert(p.pid, ProcessClass::Vip);
             continue;
         }
-        // 1. Explicit `lapmode -- <cmd>` boosts inherit across any child executable (not containers).
+        // 1. Explicit `lapmode -- <cmd>` boosts inherit across any child executable (not containers),
+        //    even if an intermediate shell/TUI is also matched by active-PTY `no_inherit_vip`.
         // 2. Focus/app VIP inherits ONLY to descendants sharing the SAME executable (e.g. browser
         //    tabs / renderers), NEVER to external helper binaries or native messaging hosts
         //    (e.g. password-manager browser bridges, speech-dispatcher, crash helpers).
         let allow_inherit = !is_container_cgroup(&p.cgroup);
         if allow_inherit
-            && (has_vip_ancestor(p.ppid, &by_pid, &explicit_boost_vip, &no_inherit_vip, &exempt)
+            && (has_explicit_boost_ancestor(p.ppid, &by_pid, &explicit_boost_vip, &exempt)
                 || has_same_exe_vip_ancestor(p, &by_pid, &app_vip, &no_inherit_vip, &exempt))
         {
             result.insert(p.pid, ProcessClass::Vip);
@@ -608,19 +624,18 @@ fn has_same_exe_vip_ancestor(
     false
 }
 
-fn has_vip_ancestor(
+fn has_explicit_boost_ancestor(
     mut ppid: i32,
     by_pid: &HashMap<i32, &ProcessSnapshot>,
-    direct_vip: &HashSet<i32>,
-    desktop_vip: &HashSet<i32>,
+    explicit_boost_vip: &HashSet<i32>,
     exempt: &HashSet<i32>,
 ) -> bool {
     let mut depth = 0;
     while ppid > 1 && depth < 16 {
-        if direct_vip.contains(&ppid) {
+        if explicit_boost_vip.contains(&ppid) {
             return true;
         }
-        if desktop_vip.contains(&ppid) || exempt.contains(&ppid) {
+        if exempt.contains(&ppid) {
             return false;
         }
         let Some(parent) = by_pid.get(&ppid) else {
@@ -1184,5 +1199,120 @@ mod tests {
 
         let sys_eco = PolicyState::desired_sysfs(PowerProfile::PowerSaver, false, &cfg, &topo);
         assert!(sys_eco.no_turbo);
+    }
+
+    #[test]
+    fn lapmode_run_boosts_only_that_one_cli_session_and_its_builds_not_sibling_tabs() {
+        let cfg = Config::default();
+        let mut ov = RuntimeOverlays::default();
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(100),
+                tokens: vec!["dev.kukka.kukka".into(), "kukka".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(3),
+        );
+        ov.active_pty_minors.insert(1);
+        // User launched ONLY session #1 with `lapmode -- myagent` (PID 200)
+        ov.boosted_pids.insert(200);
+
+        let tty1 = (136 << 8) | 1;
+        let tty2 = (136 << 8) | 2;
+        let procs = vec![
+            ProcessSnapshot {
+                pid: 100,
+                ppid: 1,
+                pgrp: 100,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 1,
+                num_threads: 4,
+                cpu_ticks: 0,
+                comm: "kukka".into(),
+                exe_name: Some("kukka".into()),
+                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka.scope".into(),
+                is_kernel_thread: false,
+            },
+            // Session #1 wrapped with `lapmode -- myagent` on active pts/1
+            ProcessSnapshot {
+                pid: 200,
+                ppid: 100,
+                pgrp: 200,
+                tty_nr: tty1,
+                tpgid: 201,
+                starttime: 2,
+                num_threads: 1,
+                cpu_ticks: 0,
+                comm: "lapmode".into(),
+                exe_name: Some("lapmode".into()),
+                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-1.scope".into(),
+                is_kernel_thread: false,
+            },
+            ProcessSnapshot {
+                pid: 201,
+                ppid: 200,
+                pgrp: 201,
+                tty_nr: tty1,
+                tpgid: 201,
+                starttime: 3,
+                num_threads: 4,
+                cpu_ticks: 0,
+                comm: "myagent".into(),
+                exe_name: Some("myagent".into()),
+                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-1.scope".into(),
+                is_kernel_thread: false,
+            },
+            ProcessSnapshot {
+                pid: 202,
+                ppid: 201,
+                pgrp: 202,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 4,
+                num_threads: 8,
+                cpu_ticks: 0,
+                comm: "rustc".into(),
+                exe_name: Some("rustc".into()),
+                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-1.scope".into(),
+                is_kernel_thread: false,
+            },
+            // Sibling session #2 (NOT wrapped with `lapmode --`) on inactive pts/2
+            ProcessSnapshot {
+                pid: 301,
+                ppid: 100,
+                pgrp: 301,
+                tty_nr: tty2,
+                tpgid: 301,
+                starttime: 5,
+                num_threads: 4,
+                cpu_ticks: 0,
+                comm: "myagent".into(),
+                exe_name: Some("myagent".into()),
+                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-2.scope".into(),
+                is_kernel_thread: false,
+            },
+            ProcessSnapshot {
+                pid: 302,
+                ppid: 301,
+                pgrp: 302,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 6,
+                num_threads: 8,
+                cpu_ticks: 0,
+                comm: "rustc".into(),
+                exe_name: Some("rustc".into()),
+                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-2.scope".into(),
+                is_kernel_thread: false,
+            },
+        ];
+
+        let classes = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(classes.get(&200), Some(&ProcessClass::Vip));
+        assert_eq!(classes.get(&201), Some(&ProcessClass::Vip));
+        assert_eq!(classes.get(&202), Some(&ProcessClass::Vip));
+        assert_eq!(classes.get(&301), Some(&ProcessClass::Other));
+        assert_eq!(classes.get(&302), Some(&ProcessClass::Other));
     }
 }
