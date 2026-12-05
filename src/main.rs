@@ -286,7 +286,7 @@ fn run_vip(args: &[String]) {
     // Bare `lapmode vip` on an interactive terminal launches the arrow-key TUI picker!
     if sub.is_none() && !want_json && tui::is_interactive_tty() {
         let cfg = load_config(DEFAULT_CONFIG_PATH);
-        let mut ov = RuntimeOverlays {
+        let ov = RuntimeOverlays {
             persisted: load_overrides(DEFAULT_CONFIG_PATH),
             ..Default::default()
         };

@@ -148,9 +148,9 @@ pub fn build_vip_entries(
     let mut items: Vec<VipEntry> = counts
         .into_iter()
         .map(|(pattern, (name, proc_count))| {
-            let is_focused = focused_low
-                .as_deref()
-                .is_some_and(|f| f == pattern || f.ends_with(&format!(".{pattern}")));
+            let is_focused = focused_low.as_deref().is_some_and(|f| {
+                f == pattern || f.split('.').any(|seg| seg == pattern)
+            });
             let always = vip_set.contains(&pattern);
             VipEntry {
                 name,
