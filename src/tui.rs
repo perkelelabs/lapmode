@@ -632,6 +632,9 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         tick_count = tick_count.wrapping_add(1);
         let classes = classify_processes(&procs, cfg, &ov);
 
+        let prof_enum = PowerProfile::parse_any(&eff_prof).unwrap_or(PowerProfile::Balanced);
+        let is_full_send = prof_enum == PowerProfile::Performance;
+
         let mut boosted_apps: BTreeMap<String, usize> = BTreeMap::new();
         let mut bg_apps: BTreeMap<String, usize> = BTreeMap::new();
         for p in &procs {
@@ -639,14 +642,17 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                 continue;
             }
             let name = app_group_name(p);
+            if is_noise_app(&name, cfg) {
+                continue;
+            }
             match classes.get(&p.pid).copied().unwrap_or(ProcessClass::Exempt) {
                 ProcessClass::Vip => {
-                    if !is_noise_app(&name, cfg) {
-                        *boosted_apps.entry(name).or_default() += 1;
-                    }
+                    *boosted_apps.entry(name).or_default() += 1;
                 }
                 ProcessClass::Other => {
-                    if !is_noise_app(&name, cfg) {
+                    if is_full_send {
+                        *boosted_apps.entry(name).or_default() += 1;
+                    } else {
                         *bg_apps.entry(name).or_default() += 1;
                     }
                 }
@@ -681,7 +687,8 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         }
         prev_focus = Some(focused.clone());
 
-        if let Some(pi) = prev_idle
+        if !is_full_send
+            && let Some(pi) = prev_idle
             && pi != (input_idle, idle_media_keep)
         {
             let msg = if input_idle && idle_media_keep {
@@ -695,11 +702,9 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         }
         prev_idle = Some((input_idle, idle_media_keep));
 
-        if initialized_boosted {
-            let prof_enum = PowerProfile::parse_any(&eff_prof).unwrap_or(PowerProfile::Balanced);
+        if initialized_boosted && !is_full_send {
             let ps = cfg.profile_settings(prof_enum);
             let vip_cpus_str = crate::topology::format_cpu_list(topo.cpus_for_pool(ps.vip_cpus));
-            let bg_cpus_str = crate::topology::format_cpu_list(topo.cpus_for_pool(ps.other_cpus));
             for added in cur_boosted_set.difference(&prev_boosted) {
                 let n = boosted_apps.get(added).copied().unwrap_or(1);
                 push_event(
@@ -962,27 +967,24 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             .collect();
         let bg_list: Vec<String> = bg_apps
             .iter()
-            .take(10)
             .map(|(k, v)| if *v > 1 { format!("{k}({v})") } else { k.clone() })
             .collect();
-        writeln!(
-            out,
-            "\x1b[2K  \x1b[1;31m▲ P-CORE APPS :\x1b[0m {}",
-            if vip_list.is_empty() {
-                "(idle compositor only)".to_string()
-            } else {
-                vip_list.join(", ")
-            }
-        )?;
-        writeln!(
-            out,
-            "\x1b[2K  \x1b[1;32m▼ LP-E APPS   :\x1b[0m {}",
-            if bg_list.is_empty() {
-                "(none)".to_string()
-            } else {
-                bg_list.join(", ")
-            }
-        )?;
+        let vip_line = if is_full_send {
+            format!("ALL ({}) -> {}", vip_list.len(), truncate_join(&vip_list, 48))
+        } else if vip_list.is_empty() {
+            "(idle compositor only)".to_string()
+        } else {
+            truncate_join(&vip_list, 60)
+        };
+        let bg_line = if is_full_send {
+            "(none - Full Send uncapped on 0-7)".to_string()
+        } else if bg_list.is_empty() {
+            "(none)".to_string()
+        } else {
+            truncate_join(&bg_list, 60)
+        };
+        writeln!(out, "\x1b[2K  \x1b[1;31m▲ P-CORE APPS :\x1b[0m {vip_line}")?;
+        writeln!(out, "\x1b[2K  \x1b[1;32m▼ LP-E APPS   :\x1b[0m {bg_line}")?;
         writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
         writeln!(out, "\x1b[2K  \x1b[1mLIVE TRANSITIONS\x1b[0m  \x1b[2m(switch windows or use hotkeys below)\x1b[0m")?;
         if events.is_empty() {
@@ -1108,6 +1110,27 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
     }
 
     Ok(())
+}
+
+fn truncate_join(items: &[String], max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut shown = 0usize;
+    for item in items {
+        let sep_len = if out.is_empty() { 0 } else { 2 };
+        if !out.is_empty() && out.chars().count() + sep_len + item.chars().count() + 6 > max_chars {
+            let rem = items.len().saturating_sub(shown);
+            if rem > 0 {
+                out.push_str(&format!(" +{rem}"));
+            }
+            break;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(item);
+        shown += 1;
+    }
+    out
 }
 
 fn send_tui_cmd(cmd: &str, ok_label: &str) -> String {
