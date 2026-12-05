@@ -1075,13 +1075,13 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         if toast_ticks > 0 && !toast_msg.is_empty() {
             writeln!(
                 out,
-                "\x1b[2K  \x1b[1;36m-> {toast_msg}\x1b[0m   \x1b[2m([w] preset [7] F1 [8] F2 [0] Auto [r] reset [q] quit)\x1b[0m"
+                "\x1b[2K  \x1b[1;36m-> {toast_msg}\x1b[0m   \x1b[2m([6/7] F1-/+ [8/9] F2-/+ [0] Auto [q] quit)\x1b[0m"
             )?;
             toast_ticks = toast_ticks.saturating_sub(1);
         } else {
             writeln!(
                 out,
-                "\x1b[2K  \x1b[1;36m[w]\x1b[0m Fan preset  \x1b[1;36m[7]\x1b[0m Fan1  \x1b[1;36m[8]\x1b[0m Fan2  \x1b[1;36m[0]\x1b[0m Auto  |  \x1b[2m[r] reset  [c] clear  [q] quit\x1b[0m"
+                "\x1b[2K  \x1b[1;36m[w]\x1b[0m Fan  \x1b[1;36m[6/7]\x1b[0m F1 -/+  \x1b[1;36m[8/9]\x1b[0m F2 -/+  \x1b[1;36m[0]\x1b[0m Auto  |  \x1b[2m[r] reset [c] clr [q] quit\x1b[0m"
             )?;
         }
         out.flush()?;
@@ -1136,12 +1136,20 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                         &format!("Fan -> {desc}"),
                     ));
                 }
+                b'6' => {
+                    let next = step_fan_level(f1_lvl, -1);
+                    acted = Some(send_fan_cmd(&format!("FAN f1 {next}"), &format!("Fan 1 -> {next} (Fan 2: {f2_lvl})")));
+                }
                 b'7' => {
-                    let next = next_fan_step(f1_lvl);
+                    let next = step_fan_level(f1_lvl, 1);
                     acted = Some(send_fan_cmd(&format!("FAN f1 {next}"), &format!("Fan 1 -> {next} (Fan 2: {f2_lvl})")));
                 }
                 b'8' => {
-                    let next = next_fan_step(f2_lvl);
+                    let next = step_fan_level(f2_lvl, -1);
+                    acted = Some(send_fan_cmd(&format!("FAN f2 {next}"), &format!("Fan 2 -> {next} (Fan 1: {f1_lvl})")));
+                }
+                b'9' => {
+                    let next = step_fan_level(f2_lvl, 1);
                     acted = Some(send_fan_cmd(&format!("FAN f2 {next}"), &format!("Fan 2 -> {next} (Fan 1: {f1_lvl})")));
                 }
                 b'0' => {
@@ -1265,16 +1273,21 @@ fn truncate_join(items: &[String], max_chars: usize) -> String {
     out
 }
 
-fn next_fan_step(cur: &str) -> &'static str {
-    match cur {
-        "auto" => "0",
-        "0" => "1",
-        "1" => "2",
-        "2" => "3",
-        "3" => "4",
-        "4" => "5",
-        "5" => "7",
-        _ => "auto",
+fn step_fan_level(cur: &str, delta: i8) -> &'static str {
+    const LEVELS: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
+    match cur.parse::<i8>() {
+        Ok(lvl) => {
+            let next = (lvl + delta).clamp(0, 7) as usize;
+            LEVELS[next]
+        }
+        // From "auto": Down -> "0" (off), Up -> "1" (lowest spinning step)
+        Err(_) => {
+            if delta > 0 {
+                "1"
+            } else {
+                "0"
+            }
+        }
     }
 }
 
@@ -1434,14 +1447,23 @@ mod tests {
             ]
         );
 
-        // Single-fan step cycle returns to auto cleanly
-        let mut cur = "auto";
-        let mut steps = Vec::new();
+        // Step down/up controls (6/7 for Fan 1, 8/9 for Fan 2)
+        assert_eq!(step_fan_level("auto", -1), "0");
+        assert_eq!(step_fan_level("auto", 1), "1");
+        let mut cur = "0";
+        let mut up = Vec::new();
         for _ in 0..8 {
-            cur = next_fan_step(cur);
-            steps.push(cur);
+            cur = step_fan_level(cur, 1);
+            up.push(cur);
         }
-        assert_eq!(steps, vec!["0", "1", "2", "3", "4", "5", "7", "auto"]);
+        assert_eq!(up, vec!["1", "2", "3", "4", "5", "6", "7", "7"]);
+
+        let mut down = Vec::new();
+        for _ in 0..8 {
+            cur = step_fan_level(cur, -1);
+            down.push(cur);
+        }
+        assert_eq!(down, vec!["6", "5", "4", "3", "2", "1", "0", "0"]);
     }
 
     #[test]
