@@ -1656,4 +1656,16 @@ B: KEY=17fffffffffffff ffffffffffffffff ffffffffffffffff fffffffffffffffe
             ]
         );
     }
+
+    #[test]
+    fn validates_fan_levels_and_rejects_unsafe_values() {
+        assert_eq!(validate_fan_level("auto").unwrap(), "auto");
+        assert_eq!(validate_fan_level(" AUTO ").unwrap(), "auto");
+        for lvl in ["0", "1", "2", "3", "4", "5", "6", "7"] {
+            assert_eq!(validate_fan_level(lvl).unwrap(), lvl);
+        }
+        for bad in ["", "8", "-1", "disengaged", "full-speed", "0x40", "1; rm"] {
+            assert!(validate_fan_level(bad).is_err(), "must reject '{bad}'");
+        }
+    }
 }

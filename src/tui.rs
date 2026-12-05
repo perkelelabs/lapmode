@@ -769,10 +769,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         let therm = linux::read_thermal_snapshot();
         let bat_now_w = bat.power_now_uw as f64 / 1_000_000.0;
         let pkg_now_w = pkg_now_mw as f64 / 1000.0;
-        // On AC charge-threshold hold (`AC (Not charging)`), BAT0/power_now reads 0W;
-        // fall back seamlessly to live Intel RAPL CPU package watts so the graph stays live!
-        let using_pkg_w = bat_now_w <= 0.1 && pkg_now_w > 0.05;
-        let now_w = if using_pkg_w { pkg_now_w } else { bat_now_w };
+        let (now_w, using_pkg_w, p_label) = resolve_monitor_power(bat_now_w, pkg_now_w);
         if now_w > 0.05 {
             power_hist.push_back(now_w);
             while power_hist.len() > 40 {
@@ -924,7 +921,6 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         } else {
             "\x1b[32m"
         };
-        let p_label = if using_pkg_w { "CPU W  " } else { "Power  " };
         writeln!(
             out,
             "\x1b[2K  {p_label}: {p_col}{p_spark:<40}\x1b[0m  \x1b[1m{now_w:4.1}W\x1b[0m \x1b[2m{p_range}\x1b[0m"
@@ -1013,20 +1009,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             .iter()
             .map(|(k, v)| if *v > 1 { format!("{k}({v})") } else { k.clone() })
             .collect();
-        let vip_line = if is_full_send {
-            format!("ALL ({}) -> {}", vip_list.len(), truncate_join(&vip_list, 48))
-        } else if vip_list.is_empty() {
-            "(idle compositor only)".to_string()
-        } else {
-            truncate_join(&vip_list, 60)
-        };
-        let bg_line = if is_full_send {
-            "(none - Full Send uncapped on 0-7)".to_string()
-        } else if bg_list.is_empty() {
-            "(none)".to_string()
-        } else {
-            truncate_join(&bg_list, 60)
-        };
+        let (vip_line, bg_line) = format_monitor_apps_lines(is_full_send, &vip_list, &bg_list);
         writeln!(out, "\x1b[2K  \x1b[1;31m▲ P-CORE APPS :\x1b[0m {vip_line}")?;
         writeln!(out, "\x1b[2K  \x1b[1;32m▼ LP-E APPS   :\x1b[0m {bg_line}")?;
         writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
@@ -1107,25 +1090,12 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                     acted = Some(send_tui_cmd(&format!("LPE_MAX {next}"), &label));
                 }
                 b'w' | b'W' => {
-                    let (next_f1, next_f2, desc) = if therm.dual_fan_available {
-                        match (f1_lvl, f2_lvl) {
-                            ("auto", "auto") => ("0", "1", "F2 quiet only (0/1, ~2500 RPM)"),
-                            ("0", "1") => ("1", "0", "F1 quiet only (1/0, ~2900 RPM)"),
-                            ("1", "0") => ("1", "1", "Both min (1/1)"),
-                            ("1", "1") => ("2", "2", "Both lvl 2 (2/2)"),
-                            ("2", "2") => ("0", "0", "Silent (0/0, auto >=75C)"),
-                            _ => ("auto", "auto", "Auto (EC firmware)"),
-                        }
-                    } else {
-                        match f1_lvl {
-                            "auto" => ("1", "1", "Both min (1)"),
-                            "1" => ("2", "2", "Both lvl 2"),
-                            "2" => ("3", "3", "Both lvl 3"),
-                            "3" => ("0", "0", "Silent (0, auto >=75C)"),
-                            _ => ("auto", "auto", "Auto (EC firmware)"),
-                        }
-                    };
-                    acted = Some(send_fan_cmd(&format!("FAN {next_f1} {next_f2}"), &format!("Fan -> {desc}")));
+                    let (next_f1, next_f2, desc) =
+                        next_fan_preset(therm.dual_fan_available, f1_lvl, f2_lvl);
+                    acted = Some(send_fan_cmd(
+                        &format!("FAN {next_f1} {next_f2}"),
+                        &format!("Fan -> {desc}"),
+                    ));
                 }
                 b'7' => {
                     let next = next_fan_step(f1_lvl);
@@ -1174,6 +1144,65 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
     }
 
     Ok(())
+}
+
+/// Choose live wattage source for the monitor power graph:
+/// - Battery discharge/charge watts when `BAT0/power_now` > 0.1 W
+/// - Live Intel RAPL CPU package watts (`CPU W`) on AC charge-threshold hold (`bat_now_w == 0`).
+fn resolve_monitor_power(bat_now_w: f64, pkg_now_w: f64) -> (f64, bool, &'static str) {
+    let using_pkg_w = bat_now_w <= 0.1 && pkg_now_w > 0.05;
+    if using_pkg_w {
+        (pkg_now_w, true, "CPU W  ")
+    } else {
+        (bat_now_w, false, "Power  ")
+    }
+}
+
+fn format_monitor_apps_lines(
+    is_full_send: bool,
+    vip_list: &[String],
+    bg_list: &[String],
+) -> (String, String) {
+    let vip_line = if is_full_send {
+        format!("ALL ({}) -> {}", vip_list.len(), truncate_join(vip_list, 48))
+    } else if vip_list.is_empty() {
+        "(idle compositor only)".to_string()
+    } else {
+        truncate_join(vip_list, 60)
+    };
+    let bg_line = if is_full_send {
+        "(none - Full Send uncapped on 0-7)".to_string()
+    } else if bg_list.is_empty() {
+        "(none)".to_string()
+    } else {
+        truncate_join(bg_list, 60)
+    };
+    (vip_line, bg_line)
+}
+
+fn next_fan_preset(
+    dual_fan_available: bool,
+    f1_lvl: &str,
+    f2_lvl: &str,
+) -> (&'static str, &'static str, &'static str) {
+    if dual_fan_available {
+        match (f1_lvl, f2_lvl) {
+            ("auto", "auto") => ("0", "1", "F2 quiet only (0/1, ~2500 RPM)"),
+            ("0", "1") => ("1", "0", "F1 quiet only (1/0, ~2900 RPM)"),
+            ("1", "0") => ("1", "1", "Both min (1/1)"),
+            ("1", "1") => ("2", "2", "Both lvl 2 (2/2)"),
+            ("2", "2") => ("0", "0", "Silent (0/0, auto >=75C)"),
+            _ => ("auto", "auto", "Auto (EC firmware)"),
+        }
+    } else {
+        match f1_lvl {
+            "auto" => ("1", "1", "Both min (1)"),
+            "1" => ("2", "2", "Both lvl 2"),
+            "2" => ("3", "3", "Both lvl 3"),
+            "3" => ("0", "0", "Silent (0, auto >=75C)"),
+            _ => ("auto", "auto", "Auto (EC firmware)"),
+        }
+    }
 }
 
 fn truncate_join(items: &[String], max_chars: usize) -> String {
@@ -1304,5 +1333,107 @@ mod tests {
         assert_eq!(entries[1].pattern, "telegram");
         assert!(!entries[1].always_vip);
         assert!(entries[1].is_focused);
+    }
+
+    #[test]
+    fn monitor_power_falls_back_to_rapl_cpu_watts_on_ac_charge_threshold_hold() {
+        // Discharging on battery -> battery watts
+        let (w, is_pkg, lbl) = resolve_monitor_power(7.4, 2.1);
+        assert!((w - 7.4).abs() < 1e-6);
+        assert!(!is_pkg);
+        assert_eq!(lbl, "Power  ");
+
+        // Charging on AC -> battery charge watts
+        let (w, is_pkg, lbl) = resolve_monitor_power(39.5, 4.8);
+        assert!((w - 39.5).abs() < 1e-6);
+        assert!(!is_pkg);
+        assert_eq!(lbl, "Power  ");
+
+        // AC (Not charging) charge-threshold hold: BAT0/power_now == 0.0W -> live RAPL CPU W!
+        let (w, is_pkg, lbl) = resolve_monitor_power(0.0, 6.8);
+        assert!((w - 6.8).abs() < 1e-6);
+        assert!(is_pkg);
+        assert_eq!(lbl, "CPU W  ");
+    }
+
+    #[test]
+    fn full_send_and_balanced_app_lines_format_cleanly_without_wrapping() {
+        let many: Vec<String> = (1..=15).map(|i| format!("longappname{i}(4)")).collect();
+        let (vip_perf, bg_perf) = format_monitor_apps_lines(true, &many, &[]);
+        assert!(vip_perf.starts_with("ALL (15) -> "));
+        assert!(vip_perf.contains("+"));
+        assert!(vip_perf.chars().count() <= 64);
+        assert!(bg_perf.contains("Full Send"));
+
+        let (vip_idle, bg_bal) = format_monitor_apps_lines(false, &[], &many);
+        assert_eq!(vip_idle, "(idle compositor only)");
+        assert!(bg_bal.contains("+"));
+        assert!(bg_bal.chars().count() <= 62);
+    }
+
+    #[test]
+    fn fan_presets_and_single_fan_steps_cycle_cleanly_back_to_auto() {
+        // Dual-fan preset cycle visits F2-only (0/1), F1-only (1/0), both, off, and returns to auto
+        let mut f1 = "auto";
+        let mut f2 = "auto";
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let (n1, n2, _) = next_fan_preset(true, f1, f2);
+            seen.push((n1, n2));
+            f1 = n1;
+            f2 = n2;
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("0", "1"),
+                ("1", "0"),
+                ("1", "1"),
+                ("2", "2"),
+                ("0", "0"),
+                ("auto", "auto"),
+            ]
+        );
+
+        // Single-fan step cycle returns to auto cleanly
+        let mut cur = "auto";
+        let mut steps = Vec::new();
+        for _ in 0..8 {
+            cur = next_fan_step(cur);
+            steps.push(cur);
+        }
+        assert_eq!(steps, vec!["0", "1", "2", "3", "4", "5", "7", "auto"]);
+    }
+
+    #[test]
+    fn status_json_extractors_parse_live_daemon_payload() {
+        let json = r#"{"base_profile":"balanced","effective_profile":"balanced","on_ac":true,"pkg_mw":4820,"pkg_now_mw":6150,"bat_status":"AC (Not charging)","bg_pool":"e","bg_cpus":"4-7","lpe_max_mhz":2400,"vip_patterns":["dev.kukka.kukka","kukka"]}"#;
+        assert_eq!(extract_str(json, "effective_profile").as_deref(), Some("balanced"));
+        assert_eq!(extract_str(json, "bat_status").as_deref(), Some("AC (Not charging)"));
+        assert_eq!(extract_str(json, "bg_cpus").as_deref(), Some("4-7"));
+        assert_eq!(extract_u64(json, "pkg_now_mw"), Some(6150));
+        assert_eq!(extract_u64(json, "lpe_max_mhz"), Some(2400));
+        assert_eq!(
+            extract_arr(json, "vip_patterns"),
+            Some(vec!["dev.kukka.kukka".into(), "kukka".into()])
+        );
+    }
+
+    #[test]
+    fn sparkline_with_range_handles_empty_flat_and_varying_series() {
+        let mut q = VecDeque::new();
+        assert_eq!(spark_with_range(&q, "W"), ("·".into(), "".into()));
+
+        q.push_back(7.0);
+        q.push_back(7.0);
+        let (s_flat, r_flat) = spark_with_range(&q, "W");
+        assert_eq!(s_flat.chars().count(), 2);
+        assert_eq!(r_flat, "(7.0-7.0W)");
+
+        q.push_back(14.0);
+        let (s_var, r_var) = spark_with_range(&q, "W");
+        assert_eq!(s_var.chars().next(), Some('▁'));
+        assert_eq!(s_var.chars().last(), Some('█'));
+        assert_eq!(r_var, "(7.0-14.0W)");
     }
 }

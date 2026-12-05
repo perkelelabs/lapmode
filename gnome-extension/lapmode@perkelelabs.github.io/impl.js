@@ -8,12 +8,17 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
+import {
+    GRAPH_LEN,
+    computePanelDisplay,
+    makeCpuBar,
+    makeSpark,
+} from './format.js';
+
 const SOCKET_PATH = '/run/lapmode/control.sock';
 const INPUT_IDLE_MS = 10000;
 const CLOSED_POLL_SEC = 3;
 const OPEN_POLL_SEC = 1;
-const GRAPH_LEN = 28;
-const SPARK_BARS = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 function sanitizeToken(raw) {
     if (!raw)
@@ -56,44 +61,6 @@ function collectFocusTokens(win) {
         tokens.add(wmInst);
 
     return Array.from(tokens);
-}
-
-function formatDurationShort(secs) {
-    if (!secs || secs < 60)
-        return null;
-    const totalMins = Math.round(secs / 60);
-    const h = Math.floor(totalMins / 60);
-    const m = totalMins % 60;
-    if (h > 0)
-        return `${h}h ${m}m`;
-    return `${m}m`;
-}
-
-function makeSpark(arr, unit) {
-    if (!arr.length)
-        return {bars: '·'.padEnd(GRAPH_LEN, ' '), range: ''};
-    let min = Infinity;
-    let max = -Infinity;
-    for (const v of arr) {
-        if (v < min) min = v;
-        if (v > max) max = v;
-    }
-    const span = Math.max(max - min, 1.0);
-    let bars = '';
-    for (const v of arr) {
-        const idx = Math.max(0, Math.min(7, Math.round(((v - min) / span) * 7)));
-        bars += SPARK_BARS[idx];
-    }
-    bars = bars.padEnd(GRAPH_LEN, ' ');
-    const range = unit === 'W'
-        ? `(${min.toFixed(1)}-${max.toFixed(1)}W)`
-        : `(${Math.round(min)}-${Math.round(max)}°C)`;
-    return {bars, range};
-}
-
-function makeCpuBar(pct, width = 6) {
-    const filled = Math.max(0, Math.min(width, Math.round((pct / 100) * width)));
-    return '█'.repeat(filled) + '░'.repeat(width - filled);
 }
 
 function sendCommandAsync(payload, cancellable, callback = null) {
@@ -501,65 +468,20 @@ class LapmodePanelIndicator {
         const baseProf = st.base_profile || prof;
         const onAc = Boolean(st.on_ac);
         const noTurbo = Boolean(st.no_turbo);
-        const batPresent = Boolean(st.bat_present);
-        const batStatus = String(st.bat_status || 'Unknown');
-        const batPct = Number(st.bat_pct || 0);
-        const nowW = Number(st.bat_now_mw || 0) / 1000.0;
-        const avg5W = Number(st.avg5_mw || 0) / 1000.0;
-        const pkgW = Number(st.pkg_now_mw || st.pkg_mw || 0) / 1000.0;
-        const etaSecs = Number(st.bat_eta_secs || 0);
-        const etaStr = formatDurationShort(etaSecs);
         const turboSecs = Number(st.turbo_remaining_secs || 0);
         const pkgC = Number(st.pkg_temp_c || 0);
         const skinC = Number(st.skin_temp_c || 0);
         const wifiC = Number(st.wifi_temp_c || 0);
 
-        // Effective live watts for graph (battery watts when charging/discharging, RAPL pkg when AC hold)
-        const graphW = nowW > 0.2 ? nowW : (pkgW > 0.2 ? pkgW : avg5W);
+        const disp = computePanelDisplay(st);
+        const graphW = disp.graphW;
         this._pushHist(this._powerHist, graphW);
         this._pushHist(this._pkgHist, pkgC);
         this._pushHist(this._skinHist, skinC);
 
-        // Top-bar icon dynamically matches profile
-        if (prof === 'power-saver')
-            this._icon.icon_name = 'power-profile-power-saver-symbolic';
-        else if (prof === 'performance')
-            this._icon.icon_name = 'power-profile-performance-symbolic';
-        else
-            this._icon.icon_name = 'power-profile-balanced-symbolic';
-
-        // Top-bar label: NEVER empty!
-        let barText = '';
-        let tint = '';
-        const isCharging = batStatus === 'Charging';
-        const isDischarging = batStatus === 'Discharging';
-
-        if (batPresent && isCharging) {
-            const wPart = nowW > 0.2 ? `+${nowW.toFixed(1)}W` : 'AC';
-            barText = etaStr ? `${wPart} · ${etaStr}` : wPart;
-            tint = 'lapmode-label-charging';
-        } else if (batPresent && isDischarging) {
-            const dispW = nowW > 0.2 ? nowW : avg5W;
-            const wPart = dispW > 0.2 ? `${dispW.toFixed(1)}W` : '';
-            barText = (etaStr && wPart) ? `${etaStr} · ${wPart}` : (etaStr || wPart || `${batPct}%`);
-            if (prof === 'performance' || dispW >= 18.0)
-                tint = 'lapmode-label-hot';
-            else if (dispW >= 11.0)
-                tint = 'lapmode-label-warm';
-            else if (prof === 'power-saver')
-                tint = 'lapmode-label-eco';
-        } else {
-            // AC (Not charging / charge threshold / Full / Desktop)
-            const wDisp = nowW > 0.3 ? nowW : pkgW;
-            barText = wDisp > 0.2 ? `AC · ${wDisp.toFixed(1)}W` : 'AC';
-            tint = prof === 'performance' ? 'lapmode-label-hot' : 'lapmode-label-charging';
-        }
-
-        if (turboSecs > 0)
-            barText = `⚡ ${barText}`;
-
-        this._label.set_text(barText);
-        this._setLabelStyle(tint);
+        this._icon.icon_name = disp.iconName;
+        this._label.set_text(disp.barText);
+        this._setLabelStyle(disp.tint);
 
         // Header badge & turbo
         if (prof === 'power-saver') {
@@ -573,21 +495,7 @@ class LapmodePanelIndicator {
             this._modeBadge.style_class = 'lapmode-badge';
         }
         this._turboBadge.set_text(noTurbo ? 'turbo:OFF' : 'turbo:ON');
-
-        // Battery line
-        if (batPresent && isCharging) {
-            const etaTxt = etaStr ? ` · ~${etaStr} to full` : '';
-            this._batLine.set_text(`Charging ${batPct}% · +${nowW.toFixed(1)}W${etaTxt}`);
-        } else if (batPresent && isDischarging) {
-            const avgTxt = avg5W > 0.2 ? ` (${avg5W.toFixed(1)}W avg)` : '';
-            const etaTxt = etaStr ? ` · ~${etaStr} left` : '';
-            this._batLine.set_text(`Battery ${batPct}% · ${nowW.toFixed(1)}W${avgTxt}${etaTxt}`);
-        } else if (batPresent) {
-            const pkgTxt = pkgW > 0.1 ? ` · CPU Pkg ${pkgW.toFixed(1)}W` : '';
-            this._batLine.set_text(`${batStatus} ${batPct}%${pkgTxt}`);
-        } else {
-            this._batLine.set_text(`AC Power · CPU Pkg ${pkgW.toFixed(1)}W`);
-        }
+        this._batLine.set_text(disp.batLine);
 
         // Thermal & Dual-Fan line
         const f1Lvl = st.fan1_level || st.fan_level || 'auto';
@@ -615,7 +523,7 @@ class LapmodePanelIndicator {
 
         // Live graphs
         const pg = makeSpark(this._powerHist, 'W');
-        this._powerGraphLbl.set_text(`Power  ${pg.bars} ${graphW.toFixed(1).padStart(4)}W ${pg.range}`);
+        this._powerGraphLbl.set_text(`${disp.graphLabel} ${pg.bars} ${graphW.toFixed(1).padStart(4)}W ${pg.range}`);
         this._powerGraphLbl.style_class = graphW >= 18.0
             ? 'lapmode-graph-power lapmode-graph-hot'
             : (graphW >= 11.0 ? 'lapmode-graph-power lapmode-graph-warm' : 'lapmode-graph-power');
