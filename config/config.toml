@@ -7,6 +7,9 @@
 poll_interval_ms = 5000
 # Keep the previously focused app boosted for this long after Alt-Tab/Cmd-Tab (milliseconds)
 focus_grace_ms = 3000
+# Drop quiet focused apps to LP-E cores after this many seconds without keyboard/mouse input
+# (apps actively rendering media/GPU stay on P-cores; set to 0 to disable)
+input_idle_secs = 10
 
 [rules]
 # Focus-Follows-Power:

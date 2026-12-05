@@ -57,6 +57,7 @@ pub struct ProfileSettings {
 pub struct Config {
     pub poll_interval_ms: u64,
     pub focus_grace_ms: u64,
+    pub input_idle_secs: u64,
     pub always_vip: Vec<String>,
     pub fallback_vip: Vec<String>,
     pub vip_desktop: Vec<String>,
@@ -276,6 +277,7 @@ impl Default for Config {
         Self {
             poll_interval_ms: 5000,
             focus_grace_ms: 3000,
+            input_idle_secs: 10,
             always_vip: Vec::new(),
             fallback_vip: vec![
                 "firefox".into(),
@@ -468,6 +470,12 @@ fn apply_scalar(cfg: &mut Config, section: &str, key: &str, val: &str) -> Result
             }
             "focus_grace_ms" => {
                 cfg.focus_grace_ms = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid integer '{val}'"))?;
+                return Ok(());
+            }
+            "input_idle_secs" => {
+                cfg.input_idle_secs = val
                     .parse::<u64>()
                     .map_err(|_| format!("invalid integer '{val}'"))?;
                 return Ok(());

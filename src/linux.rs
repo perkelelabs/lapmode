@@ -7,7 +7,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::PowerProfile;
 use crate::energy::{BatterySample, BatteryStatus, RaplSample};
@@ -778,8 +778,271 @@ pub fn send_control_command_multiline(cmd: &str) -> Result<String, String> {
     Ok(buf)
 }
 
+/// Parse `/proc/bus/input/devices` and return `/dev/input/event<N>` paths for genuine
+/// human input devices (keyboards with typing keys, mice, touchpads, TrackPoints, touchscreens),
+/// excluding power/sleep/lid buttons, audio jacks, HDMI plugs, PC speakers, and sensors.
+pub fn parse_human_input_event_devices(raw: &str) -> Vec<String> {
+    // KEY_ENTER (28) and KEY_A (30) sit in the lowest 32-bit/64-bit word of `B: KEY=`.
+    const TYPING_KEY_MASK: u64 = (1u64 << 28) | (1u64 << 30);
+
+    let mut out = Vec::new();
+    for stanza in raw.split("\n\n") {
+        let mut event_name: Option<&str> = None;
+        let mut has_mouse = false;
+        let mut has_kbd = false;
+        let mut has_typing_keys = false;
+
+        for line in stanza.lines() {
+            if let Some(rest) = line.strip_prefix("H: Handlers=") {
+                for tok in rest.split_whitespace() {
+                    if tok.starts_with("event")
+                        && tok.len() > 5
+                        && tok[5..].chars().all(|c| c.is_ascii_digit())
+                    {
+                        event_name = Some(tok);
+                    } else if tok.starts_with("mouse") {
+                        has_mouse = true;
+                    } else if tok == "kbd" {
+                        has_kbd = true;
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("B: KEY=")
+                && let Some(last_word) = rest.split_whitespace().last()
+                && let Ok(bits) = u64::from_str_radix(last_word, 16)
+                && (bits & TYPING_KEY_MASK) != 0
+            {
+                has_typing_keys = true;
+            }
+        }
+
+        if let Some(ev) = event_name
+            && (has_mouse || (has_kbd && has_typing_keys))
+        {
+            out.push(format!("/dev/input/{ev}"));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Event-driven, zero-overhead kernel evdev idle monitor.
+///
+/// While the user is actively typing or moving the pointer, input FDs are disarmed for a
+/// 3-second cooldown so high-rate devices (240 Hz touchpad / 1000 Hz mouse) cause zero wakeups.
+/// Once quiet, the FDs are armed in `poll()`: after `idle_timeout` without events, the daemon
+/// transitions to `IDLE`; the very next keypress or pointer motion wakes `poll()` in <1 ms.
+pub struct InputIdleMonitor {
+    fds: Vec<(String, RawFd)>,
+    idle_timeout: Duration,
+    last_activity: Instant,
+    cooldown_until: Instant,
+    armed: bool,
+    is_idle: bool,
+}
+
+impl InputIdleMonitor {
+    const COOLDOWN: Duration = Duration::from_secs(3);
+
+    pub fn new(idle_timeout: Duration) -> Self {
+        let now = Instant::now();
+        let mut mon = Self {
+            fds: Vec::new(),
+            idle_timeout,
+            last_activity: now,
+            cooldown_until: now + Self::COOLDOWN,
+            armed: false,
+            is_idle: false,
+        };
+        mon.refresh_devices();
+        mon
+    }
+
+    pub fn set_idle_timeout(&mut self, idle_timeout: Duration) {
+        self.idle_timeout = idle_timeout;
+        if idle_timeout.is_zero() {
+            self.is_idle = false;
+        }
+    }
+
+    pub fn device_count(&self) -> usize {
+        self.fds.len()
+    }
+
+    pub fn refresh_devices(&mut self) {
+        let Ok(raw) = fs::read_to_string("/proc/bus/input/devices") else {
+            return;
+        };
+        let desired = parse_human_input_event_devices(&raw);
+        let desired_set: HashSet<&str> = desired.iter().map(|s| s.as_str()).collect();
+
+        // Close removed devices
+        self.fds.retain(|(path, fd)| {
+            if desired_set.contains(path.as_str()) {
+                true
+            } else {
+                unsafe {
+                    libc::close(*fd);
+                }
+                false
+            }
+        });
+
+        let existing: HashSet<String> = self.fds.iter().map(|(p, _)| p.clone()).collect();
+        for path in desired {
+            if existing.contains(&path) {
+                continue;
+            }
+            if let Ok(cpath) = CString::new(path.as_str()) {
+                let fd = unsafe {
+                    libc::open(
+                        cpath.as_ptr(),
+                        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                };
+                if fd >= 0 {
+                    // Drain any buffered events on newly opened device
+                    let mut buf = [0u8; 512];
+                    while unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) }
+                        > 0
+                    {}
+                    self.fds.push((path, fd));
+                }
+            }
+        }
+    }
+
+    /// Return FDs to include in `poll()` when armed for wakeups.
+    pub fn armed_fds(&self) -> Vec<RawFd> {
+        if !self.armed || self.idle_timeout.is_zero() || self.fds.is_empty() {
+            return Vec::new();
+        }
+        self.fds.iter().map(|(_, fd)| *fd).collect()
+    }
+
+    /// Next timer boundary needed to re-arm after cooldown or declare idle.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        if self.idle_timeout.is_zero() || self.fds.is_empty() {
+            return None;
+        }
+        if !self.armed {
+            Some(self.cooldown_until)
+        } else if !self.is_idle {
+            Some(self.last_activity + self.idle_timeout)
+        } else {
+            None
+        }
+    }
+
+    fn drain_fds(&mut self) -> bool {
+        let mut any_bytes = false;
+        let mut buf = [0u8; 512];
+        let mut dead = Vec::new();
+
+        for (idx, (_, fd)) in self.fds.iter().enumerate() {
+            loop {
+                let n = unsafe { libc::read(*fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                if n > 0 {
+                    any_bytes = true;
+                    continue;
+                }
+                if n < 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error();
+                    if err == Some(libc::ENODEV) || err == Some(libc::EBADF) {
+                        dead.push(idx);
+                    }
+                }
+                break;
+            }
+        }
+
+        for idx in dead.into_iter().rev() {
+            let (_, fd) = self.fds.swap_remove(idx);
+            unsafe {
+                libc::close(fd);
+            }
+        }
+
+        any_bytes
+    }
+
+    /// Advance cooldown / idle state machine. Returns `Some(true)` on Active -> Idle transition.
+    pub fn tick(&mut self, now: Instant) -> Option<bool> {
+        if self.idle_timeout.is_zero() || self.fds.is_empty() {
+            return None;
+        }
+        if !self.armed && now >= self.cooldown_until {
+            if self.drain_fds() {
+                self.last_activity = now;
+                self.cooldown_until = now + Self::COOLDOWN;
+                return None;
+            }
+            self.armed = true;
+        }
+        if self.armed && !self.is_idle && now.duration_since(self.last_activity) >= self.idle_timeout
+        {
+            // Final non-blocking check to avoid racing a fresh event
+            if self.drain_fds() {
+                self.last_activity = now;
+                self.cooldown_until = now + Self::COOLDOWN;
+                self.armed = false;
+                return None;
+            }
+            self.is_idle = true;
+            return Some(true);
+        }
+        None
+    }
+
+    /// Called immediately when `poll()` reports readiness on any armed input FD.
+    /// Returns `true` if this transitioned the system from Idle -> Active.
+    pub fn on_input_ready(&mut self, now: Instant) -> bool {
+        if !self.drain_fds() {
+            // Device disconnect (POLLHUP/ENODEV) without input bytes
+            return false;
+        }
+        self.last_activity = now;
+        self.cooldown_until = now + Self::COOLDOWN;
+        self.armed = false;
+        if self.is_idle {
+            self.is_idle = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Called when an external compositor signal (e.g. `FOCUS` or `INPUT ACTIVE`) reports activity.
+    pub fn note_external_activity(&mut self, now: Instant) {
+        let _ = self.drain_fds();
+        self.last_activity = now;
+        self.cooldown_until = now + Self::COOLDOWN;
+        self.armed = false;
+        self.is_idle = false;
+    }
+
+    /// Called when an external compositor signal explicitly reports `INPUT IDLE`.
+    pub fn note_external_idle(&mut self) {
+        let _ = self.drain_fds();
+        self.armed = true;
+        self.is_idle = true;
+    }
+}
+
+impl Drop for InputIdleMonitor {
+    fn drop(&mut self) {
+        for (_, fd) in self.fds.drain(..) {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
 pub struct EventWatcher {
     inotify_fd: RawFd,
+    tuned_wd: i32,
+    input_wd: i32,
     signal_fd: RawFd,
     socket_fd: RawFd,
 }
@@ -788,24 +1051,31 @@ pub struct EventWatcher {
 pub enum WakeEvent {
     Timeout,
     ProfileFileChanged,
+    InputDevicesChanged,
+    InputActivity,
     SocketReady,
     ReloadSignal,
     TerminateSignal,
 }
 
 impl EventWatcher {
-    pub fn new(watch_dirs: &[&str], socket_fd: RawFd) -> Result<Self, String> {
+    pub fn new(tuned_dir: &str, input_dir: &str, socket_fd: RawFd) -> Result<Self, String> {
         let inotify_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if inotify_fd < 0 {
             return Err("inotify_init1 failed".to_string());
         }
 
-        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE;
-        for dir in watch_dirs {
-            if let Ok(cstr) = CString::new(*dir) {
-                let _ = unsafe { libc::inotify_add_watch(inotify_fd, cstr.as_ptr(), mask) };
-            }
-        }
+        let tuned_mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE;
+        let tuned_wd = CString::new(tuned_dir)
+            .ok()
+            .map(|cstr| unsafe { libc::inotify_add_watch(inotify_fd, cstr.as_ptr(), tuned_mask) })
+            .unwrap_or(-1);
+
+        let input_mask = libc::IN_CREATE | libc::IN_DELETE;
+        let input_wd = CString::new(input_dir)
+            .ok()
+            .map(|cstr| unsafe { libc::inotify_add_watch(inotify_fd, cstr.as_ptr(), input_mask) })
+            .unwrap_or(-1);
 
         let signal_fd = unsafe {
             let mut sigset: libc::sigset_t = mem::zeroed();
@@ -827,29 +1097,37 @@ impl EventWatcher {
 
         Ok(Self {
             inotify_fd,
+            tuned_wd,
+            input_wd,
             signal_fd,
             socket_fd,
         })
     }
 
-    pub fn wait(&self, timeout_ms: i32) -> WakeEvent {
-        let mut fds = [
-            libc::pollfd {
-                fd: self.signal_fd,
+    pub fn wait(&self, timeout_ms: i32, input_fds: &[RawFd]) -> WakeEvent {
+        let mut fds = Vec::with_capacity(3 + input_fds.len());
+        fds.push(libc::pollfd {
+            fd: self.signal_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        fds.push(libc::pollfd {
+            fd: self.socket_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        fds.push(libc::pollfd {
+            fd: self.inotify_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for &ifd in input_fds {
+            fds.push(libc::pollfd {
+                fd: ifd,
                 events: libc::POLLIN,
                 revents: 0,
-            },
-            libc::pollfd {
-                fd: self.socket_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.inotify_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+            });
+        }
 
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
         if rc <= 0 {
@@ -878,8 +1156,18 @@ impl EventWatcher {
             return WakeEvent::SocketReady;
         }
 
+        if fds[3..]
+            .iter()
+            .any(|p| (p.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0)
+        {
+            return WakeEvent::InputActivity;
+        }
+
         if (fds[2].revents & libc::POLLIN) != 0 {
+            let mut tuned_changed = false;
+            let mut input_changed = false;
             let mut buf = [0u8; 4096];
+            let hdr_size = mem::size_of::<libc::inotify_event>();
             loop {
                 let n = unsafe {
                     libc::read(
@@ -891,6 +1179,25 @@ impl EventWatcher {
                 if n <= 0 {
                     break;
                 }
+                let mut offset = 0usize;
+                let total = n as usize;
+                while offset + hdr_size <= total {
+                    let ev = unsafe {
+                        std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const libc::inotify_event)
+                    };
+                    if ev.wd == self.tuned_wd && self.tuned_wd >= 0 {
+                        tuned_changed = true;
+                    } else if ev.wd == self.input_wd && self.input_wd >= 0 {
+                        input_changed = true;
+                    }
+                    offset = offset.saturating_add(hdr_size).saturating_add(ev.len as usize);
+                }
+            }
+            if tuned_changed {
+                return WakeEvent::ProfileFileChanged;
+            }
+            if input_changed {
+                return WakeEvent::InputDevicesChanged;
             }
             return WakeEvent::ProfileFileChanged;
         }
@@ -935,5 +1242,68 @@ mod tests {
         let neg_nice = "3189 (pipewire) S 3028 3189 3189 0 -1 4194304 0 0 0 0 0 0 0 0 9 -11 4 0 555 0 0";
         let np = parse_proc_stat(neg_nice).expect("must parse negative nice");
         assert_eq!(np.nice, -11);
+    }
+
+    #[test]
+    fn parses_human_input_devices_excluding_buttons_and_jacks() {
+        let sample = "\
+I: Bus=0019 Vendor=0000 Product=0003 Version=0000
+N: Name=\"Sleep Button\"
+H: Handlers=kbd event0 
+B: EV=3
+B: KEY=4000 0 0
+
+I: Bus=0019 Vendor=0000 Product=0005 Version=0000
+N: Name=\"Lid Switch\"
+H: Handlers=event1 
+B: EV=21
+
+I: Bus=0011 Vendor=0001 Product=0001 Version=ab83
+N: Name=\"AT Translated Set 2 keyboard\"
+H: Handlers=sysrq kbd leds event3 
+B: EV=120013
+B: KEY=402000007 ff803078f800d001 feffffdfffcfffff fffffffffffffffe
+
+I: Bus=0011 Vendor=0002 Product=000a Version=0000
+N: Name=\"TPPS/2 Synaptics TrackPoint\"
+H: Handlers=mouse0 event4 
+B: EV=7
+B: KEY=70000 0 0 0 0
+B: REL=3
+
+I: Bus=0018 Vendor=2c2f Product=0035 Version=0100
+N: Name=\"SNSL0035:00 2C2F:0035 Touchpad\"
+H: Handlers=mouse3 event7 
+B: EV=1b
+B: KEY=e520 10000 0 0 0 0
+B: ABS=2e0800000000003
+
+I: Bus=0019 Vendor=17aa Product=5054 Version=4101
+N: Name=\"ThinkPad Extra Buttons\"
+H: Handlers=kbd event11 rfkill 
+B: EV=33
+B: KEY=400000000010040 40000 18040000 f000000000000000 50010000000000 0 101701b02102c04 280051195000 10e000000000000 0
+
+I: Bus=0000 Vendor=0000 Product=0000 Version=0000
+N: Name=\"sof-soundwire Jack\"
+H: Handlers=event15 
+B: EV=21
+
+I: Bus=0006 Vendor=1209 Product=4c4d Version=0001
+N: Name=\"virtual keyboard\"
+H: Handlers=sysrq kbd leds event19 rfkill 
+B: EV=120003
+B: KEY=17fffffffffffff ffffffffffffffff ffffffffffffffff fffffffffffffffe
+";
+        let devs = parse_human_input_event_devices(sample);
+        assert_eq!(
+            devs,
+            vec![
+                "/dev/input/event19",
+                "/dev/input/event3",
+                "/dev/input/event4",
+                "/dev/input/event7",
+            ]
+        );
     }
 }

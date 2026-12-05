@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use config::{Config, PowerProfile, VipOverrides, normalize_vip_pattern, parse_duration_secs};
 use energy::{BatteryStatus, EnergyTracker, format_duration};
-use linux::{EventWatcher, ProcScanCache, WakeEvent};
+use linux::{EventWatcher, InputIdleMonitor, ProcScanCache, WakeEvent};
 use policy::{FocusTarget, PolicyState, ProcessClass, RuntimeOverlays, ThreadKey, classify_processes};
 use topology::{CpuTopology, format_cpu_list};
 
@@ -797,6 +797,7 @@ struct DaemonCtx {
     applied_pids: HashMap<i32, AppliedPidStamp>,
     last_focus_ticks: HashMap<(i32, u64), u64>,
     last_focus_ticks_ts: Option<Instant>,
+    last_focused_cpu_pct: f64,
     state: PolicyState,
     energy: EnergyTracker,
     last_effective: Option<PowerProfile>,
@@ -821,16 +822,20 @@ fn run_daemon(config_path: &str) {
         }
     };
 
+    let mut input_monitor = InputIdleMonitor::new(Duration::from_secs(cfg.input_idle_secs));
+
     eprintln!(
-        "lapmode: starting (hybrid={}, P={}, E={}, config={}, sock={})",
+        "lapmode: starting (hybrid={}, P={}, E={}, input_devs={}, idle={}s, config={}, sock={})",
         topo.is_hybrid,
         format_cpu_list(&topo.perf_cpus),
         format_cpu_list(&topo.eff_cpus),
+        input_monitor.device_count(),
+        cfg.input_idle_secs,
         config_path,
         linux::SOCKET_PATH
     );
 
-    let watcher = match EventWatcher::new(&["/etc/tuned"], listener.as_raw_fd()) {
+    let watcher = match EventWatcher::new("/etc/tuned", "/dev/input", listener.as_raw_fd()) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("lapmode: fatal watcher init error: {e}");
@@ -848,6 +853,7 @@ fn run_daemon(config_path: &str) {
         applied_pids: HashMap::with_capacity(512),
         last_focus_ticks: HashMap::with_capacity(256),
         last_focus_ticks_ts: None,
+        last_focused_cpu_pct: 0.0,
         state: PolicyState::default(),
         energy,
         last_effective: None,
@@ -861,19 +867,29 @@ fn run_daemon(config_path: &str) {
 
     loop {
         let now = Instant::now();
-        let next_due = match (settle_deadline, overlays.next_deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        // When a terminal is focused, poll every 1.5s to keep active-PTY detection snappy
-        // while still staying <0.05% CPU thanks to ProcScanCache + AppliedPidStamp.
-        let base_poll_ms = if policy::is_focused_terminal(&overlays) {
-            cfg.poll_interval_ms.min(1500)
-        } else {
-            cfg.poll_interval_ms
-        };
+        if let Some(became_idle) = input_monitor.tick(now) {
+            overlays.set_input_idle(became_idle);
+            reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, false);
+        }
+
+        let now = Instant::now();
+        let next_due = [
+            settle_deadline,
+            overlays.next_deadline(),
+            input_monitor.next_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+
+        // When a terminal is focused (and active), poll every 1.5s to keep active-PTY detection
+        // snappy while still staying <0.05% CPU thanks to ProcScanCache + AppliedPidStamp.
+        let base_poll_ms =
+            if policy::is_focused_terminal(&overlays) && overlays.is_focus_boost_active() {
+                cfg.poll_interval_ms.min(1500)
+            } else {
+                cfg.poll_interval_ms
+            };
         let timeout_ms = if let Some(deadline) = next_due {
             if now >= deadline {
                 0
@@ -887,7 +903,8 @@ fn run_daemon(config_path: &str) {
             base_poll_ms.min(i32::MAX as u64) as i32
         };
 
-        match watcher.wait(timeout_ms) {
+        let armed_fds = input_monitor.armed_fds();
+        match watcher.wait(timeout_ms, &armed_fds) {
             WakeEvent::TerminateSignal => {
                 eprintln!(
                     "lapmode: shutting down, restoring {} modified threads",
@@ -902,26 +919,48 @@ fn run_daemon(config_path: &str) {
                 eprintln!("lapmode: reloading config from {config_path}");
                 cfg = load_config(config_path);
                 overlays.persisted = load_overrides(config_path);
+                input_monitor.set_idle_timeout(Duration::from_secs(cfg.input_idle_secs));
                 ctx.applied_pids.clear();
                 reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, true);
             }
             WakeEvent::SocketReady => {
                 while let Ok((stream, _)) = listener.accept() {
-                    handle_client(stream, config_path, &cfg, &mut overlays, &topo, &mut ctx);
+                    handle_client(
+                        stream,
+                        config_path,
+                        &cfg,
+                        &mut overlays,
+                        &topo,
+                        &mut ctx,
+                        &mut input_monitor,
+                    );
                 }
+            }
+            WakeEvent::InputActivity => {
+                if input_monitor.on_input_ready(Instant::now()) {
+                    overlays.set_input_idle(false);
+                    reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, false);
+                }
+            }
+            WakeEvent::InputDevicesChanged => {
+                input_monitor.refresh_devices();
             }
             WakeEvent::ProfileFileChanged => {
                 reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, false);
                 settle_deadline = Some(Instant::now() + Duration::from_millis(450));
             }
             WakeEvent::Timeout => {
+                let now = Instant::now();
                 if let Some(deadline) = settle_deadline
-                    && Instant::now() >= deadline
+                    && now >= deadline
                 {
                     settle_deadline = None;
                 }
+                if let Some(became_idle) = input_monitor.tick(now) {
+                    overlays.set_input_idle(became_idle);
+                }
                 let periodic_full =
-                    Instant::now().duration_since(ctx.last_full_sweep) >= Duration::from_secs(60);
+                    now.duration_since(ctx.last_full_sweep) >= Duration::from_secs(60);
                 reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, periodic_full);
             }
         }
@@ -935,6 +974,7 @@ fn handle_client(
     overlays: &mut RuntimeOverlays,
     topo: &CpuTopology,
     ctx: &mut DaemonCtx,
+    input_monitor: &mut InputIdleMonitor,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
@@ -996,6 +1036,11 @@ fn handle_client(
         "INPUT" => {
             let state_str = parts.get(1).copied().unwrap_or("ACTIVE");
             let idle = state_str.eq_ignore_ascii_case("IDLE");
+            if idle {
+                input_monitor.note_external_idle();
+            } else {
+                input_monitor.note_external_activity(now);
+            }
             overlays.set_input_idle(idle);
             reconcile_once(cfg, overlays, topo, ctx, false);
             let _ = writeln!(stream, "OK");
@@ -1018,6 +1063,7 @@ fn handle_client(
                 }
             }
             let target = FocusTarget { pid, tokens };
+            input_monitor.note_external_activity(now);
             overlays.set_focus(target, now, Duration::from_millis(cfg.focus_grace_ms));
             reconcile_once(cfg, overlays, topo, ctx, false);
             let _ = writeln!(stream, "OK");
@@ -1156,8 +1202,9 @@ fn reconcile_once(
     let live_pids: HashSet<i32> = procs.iter().map(|p| p.pid).collect();
     overlays.prune(now, &live_pids);
 
-    // Generic idle-demote heuristic: when user has not touched keyboard/mouse,
-    // drop focused app to LP-E UNLESS it is actively rendering media (>=25% CPU + GPU/audio).
+    // Generic idle-demote heuristic: always sample focused app CPU% on >=0.8s intervals so
+    // the moment input becomes idle we already know whether it is actively rendering media
+    // (>=25% CPU + GPU/audio) or sitting quietly (e.g. reading a web page -> drop to LP-E).
     let dt_focus = ctx
         .last_focus_ticks_ts
         .map(|prev| now.duration_since(prev).as_secs_f64())
@@ -1172,7 +1219,6 @@ fn reconcile_once(
             let key = (p.pid, p.starttime);
             next_ticks.insert(key, p.cpu_ticks);
             if dt_focus >= 0.8
-                && overlays.user_input_idle
                 && policy::process_matches_current_focus(p, overlays)
                 && let Some(&prev) = ctx.last_focus_ticks.get(&key)
                 && p.cpu_ticks > prev
@@ -1182,15 +1228,21 @@ fn reconcile_once(
         }
         ctx.last_focus_ticks = next_ticks;
         ctx.last_focus_ticks_ts = Some(now);
-
-        if overlays.user_input_idle && dt_focus >= 0.8 {
+        if dt_focus >= 0.8 {
             // 100 ticks/sec = 100% of one CPU core
-            let focused_cpu_pct = (focused_delta_ticks as f64) / dt_focus;
-            let gpu_active = linux::is_gpu_active();
-            let audio_playing = linux::is_audio_playing();
-            overlays.idle_media_keep =
-                policy::should_keep_focused_while_idle(focused_cpu_pct, gpu_active, audio_playing);
+            ctx.last_focused_cpu_pct = (focused_delta_ticks as f64) / dt_focus;
         }
+    }
+    if overlays.user_input_idle {
+        let gpu_active = linux::is_gpu_active();
+        let audio_playing = linux::is_audio_playing();
+        overlays.idle_media_keep = policy::should_keep_focused_while_idle(
+            ctx.last_focused_cpu_pct,
+            gpu_active,
+            audio_playing,
+        );
+    } else {
+        overlays.idle_media_keep = false;
     }
 
     // When a terminal window is focused AND active (not demoted on idle), refresh recently-typed PTYs.
@@ -1286,8 +1338,17 @@ fn reconcile_once(
     }
 
     if profile_changed || sysfs_writes > 0 || updated_threads > 0 {
+        let idle_tag = if overlays.user_input_idle {
+            if overlays.idle_media_keep {
+                " idle=media"
+            } else {
+                " idle=lpe"
+            }
+        } else {
+            ""
+        };
         eprintln!(
-            "lapmode: reconciled effective={} focus={} sysfs_writes={} updated_threads={} tracked={}",
+            "lapmode: reconciled effective={} focus={}{idle_tag} sysfs_writes={} updated_threads={} tracked={}",
             effective.as_str(),
             overlays.focus_label().as_deref().unwrap_or("fallback"),
             sysfs_writes,

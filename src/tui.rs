@@ -519,6 +519,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
     let mut prev_profile: Option<String> = None;
     let mut prev_idle: Option<(bool, bool)> = None;
     let mut prev_boosted: BTreeSet<String> = BTreeSet::new();
+    let mut initialized_boosted = false;
     let mut prev_turbo: u64 = 0;
     let mut power_hist: VecDeque<f64> = VecDeque::with_capacity(40);
 
@@ -648,7 +649,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         }
         prev_idle = Some((input_idle, idle_media_keep));
 
-        if !prev_boosted.is_empty() {
+        if initialized_boosted {
             for added in cur_boosted_set.difference(&prev_boosted) {
                 let n = boosted_apps.get(added).copied().unwrap_or(1);
                 push_event(
@@ -668,6 +669,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             }
         }
         prev_boosted = cur_boosted_set;
+        initialized_boosted = true;
 
         if turbo_secs > 0 && prev_turbo == 0 {
             push_event(
@@ -707,6 +709,13 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             Some(true) => "\x1b[1;33mOFF\x1b[0m",
             None => "?",
         };
+        let idle_badge = if input_idle && idle_media_keep {
+            " \x1b[1;33m[IDLE:MEDIA]\x1b[0m"
+        } else if input_idle {
+            " \x1b[1;32m[IDLE->LP-E]\x1b[0m"
+        } else {
+            ""
+        };
         let extra = if turbo_secs > 0 {
             format!("  \x1b[1;35m[FULL SEND {turbo_secs}s]\x1b[0m")
         } else if full_leases > 0 {
@@ -717,7 +726,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
 
         writeln!(
             out,
-            "\x1b[2K\x1b[1;31m■\x1b[0m \x1b[1mlapmode monitor\x1b[0m   {prof_badge}   turbo:{turbo_str}   focus:\x1b[1;36m{focused}\x1b[0m{extra}"
+            "\x1b[2K\x1b[1;31m■\x1b[0m \x1b[1mlapmode monitor\x1b[0m   {prof_badge}   turbo:{turbo_str}   focus:\x1b[1;36m{focused}\x1b[0m{idle_badge}{extra}"
         )?;
 
         if bat.present {
