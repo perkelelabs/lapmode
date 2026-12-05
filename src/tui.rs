@@ -846,35 +846,35 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             )?;
         }
 
-        // Thermal + Fan + BG lane status
+        // Thermal + Dual-Fan status
         let pkg_s = fmt_temp(therm.pkg_temp_c, 50.0, 68.0);
         let skin_s = fmt_temp(therm.skin_temp_c, 40.0, 46.0);
         let wifi_s = fmt_temp(therm.wifi_temp_c, 52.0, 62.0);
-        let fan_rpm_str = if therm.fan_rpms.is_empty() {
-            "n/a".to_string()
-        } else {
-            let joined = therm
-                .fan_rpms
-                .iter()
-                .map(|r| r.to_string())
-                .collect::<Vec<_>>()
-                .join("/");
-            format!("{joined} RPM")
+        let f1_lvl = therm.fan1_level.as_deref().unwrap_or("auto");
+        let f2_lvl = therm.fan2_level.as_deref().unwrap_or("auto");
+        let fmt_lvl = |l: &str| {
+            if l == "auto" {
+                "\x1b[2m[A]\x1b[0m".to_string()
+            } else {
+                format!("\x1b[1;36m[{l}]\x1b[0m")
+            }
         };
-        let fan_lvl_str = therm
-            .fan_level
-            .as_deref()
-            .map(|l| {
-                if l == "auto" {
-                    format!(" \x1b[2m[{l}]\x1b[0m")
-                } else {
-                    format!(" \x1b[1;36m[lvl:{l}]\x1b[0m")
-                }
-            })
-            .unwrap_or_default();
+        let fan_display = if therm.fan_rpms.len() >= 2 {
+            format!(
+                "F1:\x1b[1m{}\x1b[0m{} F2:\x1b[1m{}\x1b[0m{}",
+                therm.fan_rpms[0],
+                fmt_lvl(f1_lvl),
+                therm.fan_rpms[1],
+                fmt_lvl(f2_lvl)
+            )
+        } else if let Some(&rpm) = therm.fan_rpms.first() {
+            format!("Fan:\x1b[1m{rpm}\x1b[0m{}", fmt_lvl(f1_lvl))
+        } else {
+            "Fan: n/a".to_string()
+        };
         writeln!(
             out,
-            "\x1b[2K  Thermal: pkg {pkg_s}  skin {skin_s}  wifi {wifi_s}  |  Fan: \x1b[1m{fan_rpm_str}\x1b[0m{fan_lvl_str}"
+            "\x1b[2K  Thermal: pkg {pkg_s}  skin {skin_s}  wifi {wifi_s}  |  {fan_display}"
         )?;
 
         let lpe_cap_str = if lpe_max_mhz == 0 {
@@ -1024,18 +1024,18 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
         writeln!(
             out,
-            "\x1b[2K  \x1b[1;36m[1]\x1b[0m Eco  \x1b[1;32m[2]\x1b[0m Bal  \x1b[1;31m[3]\x1b[0m Perf  |  \x1b[1;33m[t]\x1b[0m Turbo  \x1b[1;33m[b]\x1b[0m BG cores  \x1b[1;33m[f]\x1b[0m LP-E MHz  \x1b[1;36m[w]\x1b[0m Fan"
+            "\x1b[2K  \x1b[1;36m[1]\x1b[0m Eco  \x1b[1;32m[2]\x1b[0m Bal  \x1b[1;31m[3]\x1b[0m Perf  |  \x1b[1;33m[t]\x1b[0m Turbo  \x1b[1;33m[b]\x1b[0m BG cores  \x1b[1;33m[f]\x1b[0m LP-E MHz  \x1b[1;35m[s]\x1b[0m 5m Send"
         )?;
         if toast_ticks > 0 && !toast_msg.is_empty() {
             writeln!(
                 out,
-                "\x1b[2K  \x1b[1;36m-> {toast_msg}\x1b[0m   \x1b[2m([s] 5m Full  [r] reset  [c] clear  [q] quit)\x1b[0m"
+                "\x1b[2K  \x1b[1;36m-> {toast_msg}\x1b[0m   \x1b[2m([w] preset [7] F1 [8] F2 [0] Auto [r] reset [q] quit)\x1b[0m"
             )?;
             toast_ticks = toast_ticks.saturating_sub(1);
         } else {
             writeln!(
                 out,
-                "\x1b[2K  \x1b[2m[s] 5m Full Send   [r] reset overrides & fan   [c] clear log   [q] quit\x1b[0m"
+                "\x1b[2K  \x1b[1;36m[w]\x1b[0m Fan preset  \x1b[1;36m[7]\x1b[0m Fan1  \x1b[1;36m[8]\x1b[0m Fan2  \x1b[1;36m[0]\x1b[0m Auto  |  \x1b[2m[r] reset  [c] clear  [q] quit\x1b[0m"
             )?;
         }
         out.flush()?;
@@ -1083,26 +1083,36 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                     acted = Some(send_tui_cmd(&format!("LPE_MAX {next}"), &label));
                 }
                 b'w' | b'W' => {
-                    let cur = therm.fan_level.as_deref().unwrap_or("auto");
-                    let next = match cur {
-                        "auto" => "1",
-                        "1" => "2",
-                        "2" => "3",
-                        "3" => "0",
-                        _ => "auto",
-                    };
-                    let resp = linux::send_control_command(&format!("FAN {next}"));
-                    let msg = match resp {
-                        Ok(r) if r.starts_with("OK") => {
-                            format!("Fan -> level {next} (auto-safety >=75C)")
+                    let (next_f1, next_f2, desc) = if therm.dual_fan_available {
+                        match (f1_lvl, f2_lvl) {
+                            ("auto", "auto") => ("0", "1", "F2 quiet only (0/1, ~2500 RPM)"),
+                            ("0", "1") => ("1", "0", "F1 quiet only (1/0, ~2900 RPM)"),
+                            ("1", "0") => ("1", "1", "Both min (1/1)"),
+                            ("1", "1") => ("2", "2", "Both lvl 2 (2/2)"),
+                            ("2", "2") => ("0", "0", "Silent (0/0, auto >=75C)"),
+                            _ => ("auto", "auto", "Auto (EC firmware)"),
                         }
-                        Ok(r) if r.contains("fan_control_disabled") => {
-                            "Fan control locked (enable thinkpad_acpi fan_control=1)".to_string()
+                    } else {
+                        match f1_lvl {
+                            "auto" => ("1", "1", "Both min (1)"),
+                            "1" => ("2", "2", "Both lvl 2"),
+                            "2" => ("3", "3", "Both lvl 3"),
+                            "3" => ("0", "0", "Silent (0, auto >=75C)"),
+                            _ => ("auto", "auto", "Auto (EC firmware)"),
                         }
-                        Ok(r) => format!("Fan error: {r}"),
-                        Err(e) => format!("Daemon error: {e}"),
                     };
-                    acted = Some(msg);
+                    acted = Some(send_fan_cmd(&format!("FAN {next_f1} {next_f2}"), &format!("Fan -> {desc}")));
+                }
+                b'7' => {
+                    let next = next_fan_step(f1_lvl);
+                    acted = Some(send_fan_cmd(&format!("FAN f1 {next}"), &format!("Fan 1 -> {next} (Fan 2: {f2_lvl})")));
+                }
+                b'8' => {
+                    let next = next_fan_step(f2_lvl);
+                    acted = Some(send_fan_cmd(&format!("FAN f2 {next}"), &format!("Fan 2 -> {next} (Fan 1: {f1_lvl})")));
+                }
+                b'0' => {
+                    acted = Some(send_fan_cmd("FAN auto auto", "Fans -> Auto (EC firmware)"));
                 }
                 b't' | b'T' => {
                     let turn_off = no_turbo == Some(false);
@@ -1161,6 +1171,33 @@ fn truncate_join(items: &[String], max_chars: usize) -> String {
         shown += 1;
     }
     out
+}
+
+fn next_fan_step(cur: &str) -> &'static str {
+    match cur {
+        "auto" => "0",
+        "0" => "1",
+        "1" => "2",
+        "2" => "3",
+        "3" => "4",
+        "4" => "5",
+        "5" => "7",
+        _ => "auto",
+    }
+}
+
+fn send_fan_cmd(cmd: &str, ok_label: &str) -> String {
+    match linux::send_control_command(cmd) {
+        Ok(r) if r.starts_with("OK") => ok_label.to_string(),
+        Ok(r) if r.contains("dual_fan_unavailable") => {
+            "Dual-fan kmod not loaded (install lapmode_fan.ko)".to_string()
+        }
+        Ok(r) if r.contains("fan_control_disabled") => {
+            "Fan control locked (load lapmode_fan.ko or fan_control=1)".to_string()
+        }
+        Ok(r) => format!("Fan error: {r}"),
+        Err(e) => format!("Daemon error: {e}"),
+    }
 }
 
 fn send_tui_cmd(cmd: &str, ok_label: &str) -> String {

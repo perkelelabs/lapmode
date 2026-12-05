@@ -270,6 +270,9 @@ pub struct ThermalSnapshot {
     pub wifi_temp_c: Option<f64>,
     pub fan_rpms: Vec<u32>,
     pub fan_level: Option<String>,
+    pub fan1_level: Option<String>,
+    pub fan2_level: Option<String>,
+    pub dual_fan_available: bool,
     pub fan_control_enabled: bool,
 }
 
@@ -358,28 +361,69 @@ pub fn read_thermal_snapshot() -> ThermalSnapshot {
     fans.sort_by(|a, b| a.0.cmp(&b.0));
     snap.fan_rpms = fans.into_iter().map(|(_, rpm)| rpm).collect();
 
-    if let Ok(ibm) = fs::read_to_string("/proc/acpi/ibm/fan") {
-        for line in ibm.lines() {
-            if let Some(rest) = line.strip_prefix("level:") {
-                snap.fan_level = Some(rest.trim().to_string());
-                break;
+    let dual_base = Path::new("/sys/kernel/lapmode_fan");
+    if dual_base.join("fan1").exists() && dual_base.join("fan2").exists() {
+        snap.dual_fan_available = true;
+        snap.fan_control_enabled = true;
+        snap.fan1_level = fs::read_to_string(dual_base.join("fan1"))
+            .ok()
+            .map(|s| s.trim().to_string());
+        snap.fan2_level = fs::read_to_string(dual_base.join("fan2"))
+            .ok()
+            .map(|s| s.trim().to_string());
+        if let (Some(f1), Some(f2)) = (&snap.fan1_level, &snap.fan2_level) {
+            snap.fan_level = Some(if f1 == f2 {
+                f1.clone()
+            } else {
+                format!("{f1}/{f2}")
+            });
+        }
+        if snap.fan_rpms.is_empty() {
+            if let Ok(r1) = fs::read_to_string(dual_base.join("fan1_rpm"))
+                && let Ok(v1) = r1.trim().parse::<u32>()
+            {
+                snap.fan_rpms.push(v1);
+            }
+            if let Ok(r2) = fs::read_to_string(dual_base.join("fan2_rpm"))
+                && let Ok(v2) = r2.trim().parse::<u32>()
+            {
+                snap.fan_rpms.push(v2);
             }
         }
+    } else {
+        if let Ok(ibm) = fs::read_to_string("/proc/acpi/ibm/fan") {
+            for line in ibm.lines() {
+                if let Some(rest) = line.strip_prefix("level:") {
+                    let lvl = rest.trim().to_string();
+                    snap.fan1_level = Some(lvl.clone());
+                    snap.fan2_level = Some(lvl.clone());
+                    snap.fan_level = Some(lvl);
+                    break;
+                }
+            }
+        }
+        snap.fan_control_enabled =
+            fs::read_to_string("/sys/module/thinkpad_acpi/parameters/fan_control")
+                .map(|s| s.trim().eq_ignore_ascii_case("Y") || s.trim() == "1")
+                .unwrap_or(false);
     }
-    snap.fan_control_enabled = fs::read_to_string("/sys/module/thinkpad_acpi/parameters/fan_control")
-        .map(|s| s.trim().eq_ignore_ascii_case("Y") || s.trim() == "1")
-        .unwrap_or(false);
 
     snap
 }
 
-/// Set ThinkPad EC fan level (`auto` or `0`..`7`). Requires `thinkpad_acpi fan_control=1`.
-pub fn set_thinkpad_fan_level(level: &str) -> Result<(), String> {
+fn validate_fan_level(level: &str) -> Result<String, String> {
     let norm = level.trim().to_ascii_lowercase();
     let valid = norm == "auto" || (norm.len() == 1 && matches!(norm.as_bytes()[0], b'0'..=b'7'));
-    if !valid {
-        return Err(format!("invalid fan level '{level}' (expected auto or 0..7)"));
+    if valid {
+        Ok(norm)
+    } else {
+        Err(format!("invalid fan level '{level}' (expected auto or 0..7)"))
     }
+}
+
+/// Set ThinkPad EC fan level (`auto` or `0`..`7`). Requires `thinkpad_acpi fan_control=1`.
+pub fn set_thinkpad_fan_level(level: &str) -> Result<(), String> {
+    let norm = validate_fan_level(level)?;
     let fan_path = Path::new("/proc/acpi/ibm/fan");
     if !fan_path.exists() {
         return Err("fan_not_supported".to_string());
@@ -392,6 +436,39 @@ pub fn set_thinkpad_fan_level(level: &str) -> Result<(), String> {
     }
     fs::write(fan_path, format!("level {norm}\n"))
         .map_err(|e| format!("write /proc/acpi/ibm/fan failed: {e}"))
+}
+
+/// Set Fan 1 and Fan 2 levels independently via `/sys/kernel/lapmode_fan` when loaded,
+/// or fall back to single-register `/proc/acpi/ibm/fan` when both levels match.
+pub fn set_dual_fan_levels(f1: &str, f2: &str) -> Result<(), String> {
+    let n1 = validate_fan_level(f1)?;
+    let n2 = validate_fan_level(f2)?;
+    let dual_base = Path::new("/sys/kernel/lapmode_fan");
+    let p1 = dual_base.join("fan1");
+    let p2 = dual_base.join("fan2");
+    if p1.exists() && p2.exists() {
+        fs::write(&p2, format!("{n2}\n")).map_err(|e| format!("write fan2 failed: {e}"))?;
+        fs::write(&p1, format!("{n1}\n")).map_err(|e| format!("write fan1 failed: {e}"))?;
+        return Ok(());
+    }
+    if n1 == n2 {
+        return set_thinkpad_fan_level(&n1);
+    }
+    Err("dual_fan_unavailable".to_string())
+}
+
+/// Update only Fan 1 or Fan 2 via `/sys/kernel/lapmode_fan`.
+pub fn set_single_fan_level(fan_idx: u8, level: &str) -> Result<(), String> {
+    let norm = validate_fan_level(level)?;
+    let path = match fan_idx {
+        1 => Path::new("/sys/kernel/lapmode_fan/fan1"),
+        2 => Path::new("/sys/kernel/lapmode_fan/fan2"),
+        _ => return Err("invalid fan index".to_string()),
+    };
+    if !path.exists() {
+        return Err("dual_fan_unavailable".to_string());
+    }
+    fs::write(path, format!("{norm}\n")).map_err(|e| format!("write fan{fan_idx} failed: {e}"))
 }
 
 /// Switch GNOME / `tuned-ppd` active power profile via UPower PowerProfiles D-Bus API.

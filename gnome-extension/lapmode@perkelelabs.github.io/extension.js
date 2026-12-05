@@ -339,20 +339,54 @@ class LapmodePanelIndicator {
         freqRow.add_child(this._buttons.fMax);
         this._addContainerRow(freqRow);
 
-        // Controls row 5: Fan
+        // Controls row 5: Dual-Fan Presets
         const fanRow = new St.BoxLayout({style_class: 'lapmode-ctrl-row'});
-        fanRow.add_child(new St.Label({text: 'Fan', y_align: Clutter.ActorAlign.CENTER, style_class: 'lapmode-ctrl-label'}));
-        this._buttons.fanAuto = this._makePill('Auto', () => this._runFan('auto'));
-        this._buttons.fan0 = this._makePill('0', () => this._runFan('0'));
-        this._buttons.fan1 = this._makePill('1', () => this._runFan('1'));
-        this._buttons.fan2 = this._makePill('2', () => this._runFan('2'));
-        this._buttons.fan3 = this._makePill('3', () => this._runFan('3'));
+        fanRow.add_child(new St.Label({text: 'Fans', y_align: Clutter.ActorAlign.CENTER, style_class: 'lapmode-ctrl-label'}));
+        this._buttons.fanAuto = this._makePill('Auto', () => this._runFan('auto auto', 'Fans -> Auto'));
+        this._buttons.fanF2 = this._makePill('F2:1', () => this._runFan('0 1', 'Fan2 only (0/1)'));
+        this._buttons.fanF1 = this._makePill('F1:1', () => this._runFan('1 0', 'Fan1 only (1/0)'));
+        this._buttons.fanBoth1 = this._makePill('1/1', () => this._runFan('1 1', 'Both fans lvl 1'));
+        this._buttons.fanOff = this._makePill('Off', () => this._runFan('0 0', 'Fans Off (auto >=75°C)'));
         fanRow.add_child(this._buttons.fanAuto);
-        fanRow.add_child(this._buttons.fan0);
-        fanRow.add_child(this._buttons.fan1);
-        fanRow.add_child(this._buttons.fan2);
-        fanRow.add_child(this._buttons.fan3);
+        fanRow.add_child(this._buttons.fanF2);
+        fanRow.add_child(this._buttons.fanF1);
+        fanRow.add_child(this._buttons.fanBoth1);
+        fanRow.add_child(this._buttons.fanOff);
         this._addContainerRow(fanRow);
+
+        // Controls row 6: Fan 1 independent
+        const f1Row = new St.BoxLayout({style_class: 'lapmode-ctrl-row'});
+        f1Row.add_child(new St.Label({text: 'Fan 1', y_align: Clutter.ActorAlign.CENTER, style_class: 'lapmode-ctrl-label'}));
+        this._buttons.f1A = this._makePill('A', () => this._runFan('f1 auto', 'Fan1 -> Auto'));
+        this._buttons.f1_0 = this._makePill('0', () => this._runFan('f1 0', 'Fan1 -> 0'));
+        this._buttons.f1_1 = this._makePill('1', () => this._runFan('f1 1', 'Fan1 -> 1'));
+        this._buttons.f1_2 = this._makePill('2', () => this._runFan('f1 2', 'Fan1 -> 2'));
+        this._buttons.f1_3 = this._makePill('3', () => this._runFan('f1 3', 'Fan1 -> 3'));
+        this._buttons.f1_5 = this._makePill('5', () => this._runFan('f1 5', 'Fan1 -> 5'));
+        f1Row.add_child(this._buttons.f1A);
+        f1Row.add_child(this._buttons.f1_0);
+        f1Row.add_child(this._buttons.f1_1);
+        f1Row.add_child(this._buttons.f1_2);
+        f1Row.add_child(this._buttons.f1_3);
+        f1Row.add_child(this._buttons.f1_5);
+        this._addContainerRow(f1Row);
+
+        // Controls row 7: Fan 2 independent
+        const f2Row = new St.BoxLayout({style_class: 'lapmode-ctrl-row'});
+        f2Row.add_child(new St.Label({text: 'Fan 2', y_align: Clutter.ActorAlign.CENTER, style_class: 'lapmode-ctrl-label'}));
+        this._buttons.f2A = this._makePill('A', () => this._runFan('f2 auto', 'Fan2 -> Auto'));
+        this._buttons.f2_0 = this._makePill('0', () => this._runFan('f2 0', 'Fan2 -> 0'));
+        this._buttons.f2_1 = this._makePill('1', () => this._runFan('f2 1', 'Fan2 -> 1'));
+        this._buttons.f2_2 = this._makePill('2', () => this._runFan('f2 2', 'Fan2 -> 2'));
+        this._buttons.f2_3 = this._makePill('3', () => this._runFan('f2 3', 'Fan2 -> 3'));
+        this._buttons.f2_5 = this._makePill('5', () => this._runFan('f2 5', 'Fan2 -> 5'));
+        f2Row.add_child(this._buttons.f2A);
+        f2Row.add_child(this._buttons.f2_0);
+        f2Row.add_child(this._buttons.f2_1);
+        f2Row.add_child(this._buttons.f2_2);
+        f2Row.add_child(this._buttons.f2_3);
+        f2Row.add_child(this._buttons.f2_5);
+        this._addContainerRow(f2Row);
 
         // Footer: Reset + toast
         const footRow = new St.BoxLayout({style_class: 'lapmode-ctrl-row', x_expand: true});
@@ -398,16 +432,18 @@ class LapmodePanelIndicator {
         });
     }
 
-    _runFan(lvl) {
-        sendCommandAsync(`FAN ${lvl}`, this._cancellable, (err, line) => {
+    _runFan(args, label) {
+        sendCommandAsync(`FAN ${args}`, this._cancellable, (err, line) => {
             if (err || !line) {
                 this._toastLbl.set_text('Fan error');
                 return;
             }
             if (line.startsWith('OK'))
-                this._toastLbl.set_text(`Fan -> ${lvl} (auto >=75°C)`);
+                this._toastLbl.set_text(label);
+            else if (line.includes('dual_fan_unavailable'))
+                this._toastLbl.set_text('Load lapmode_fan.ko for dual-fan');
             else if (line.includes('fan_control_disabled'))
-                this._toastLbl.set_text('Enable thinkpad_acpi fan_control=1');
+                this._toastLbl.set_text('Load lapmode_fan.ko or fan_control=1');
             else
                 this._toastLbl.set_text(line);
             GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
@@ -553,16 +589,18 @@ class LapmodePanelIndicator {
             this._batLine.set_text(`AC Power · CPU Pkg ${pkgW.toFixed(1)}W`);
         }
 
-        // Thermal & Fan line
-        const fanRpms = Array.isArray(st.fan_rpms) && st.fan_rpms.length
-            ? st.fan_rpms.join('/')
-            : String(st.fan_rpm || 0);
-        const fanLvl = st.fan_level || 'auto';
+        // Thermal & Dual-Fan line
+        const f1Lvl = st.fan1_level || st.fan_level || 'auto';
+        const f2Lvl = st.fan2_level || st.fan_level || 'auto';
+        const fanRpms = Array.isArray(st.fan_rpms) ? st.fan_rpms : [];
         const thermParts = [];
         if (pkgC > 0) thermParts.push(`CPU ${pkgC}°C`);
         if (skinC > 0) thermParts.push(`Skin ${skinC}°C`);
         if (wifiC > 0) thermParts.push(`WiFi ${wifiC}°C`);
-        thermParts.push(`Fan ${fanRpms} RPM [${fanLvl}]`);
+        if (fanRpms.length >= 2)
+            thermParts.push(`F1:${fanRpms[0]}[${f1Lvl === 'auto' ? 'A' : f1Lvl}] F2:${fanRpms[1]}[${f2Lvl === 'auto' ? 'A' : f2Lvl}]`);
+        else
+            thermParts.push(`Fan ${st.fan_rpm || 0} RPM [${f1Lvl}]`);
         this._thermLine.set_text(thermParts.join(' · '));
 
         // Focus & BG lane
@@ -647,11 +685,25 @@ class LapmodePanelIndicator {
         this._setPillActive(this._buttons.f2400, lpeMhz === 2400 ? 'lapmode-pill-active-warn' : '');
         this._setPillActive(this._buttons.fMax, lpeMhz === 0 ? 'lapmode-pill-active-perf' : '');
 
-        this._setPillActive(this._buttons.fanAuto, fanLvl === 'auto' ? 'lapmode-pill-active' : '');
-        this._setPillActive(this._buttons.fan0, fanLvl === '0' ? 'lapmode-pill-active-eco' : '');
-        this._setPillActive(this._buttons.fan1, fanLvl === '1' ? 'lapmode-pill-active-warn' : '');
-        this._setPillActive(this._buttons.fan2, fanLvl === '2' ? 'lapmode-pill-active-warn' : '');
-        this._setPillActive(this._buttons.fan3, fanLvl === '3' ? 'lapmode-pill-active-perf' : '');
+        this._setPillActive(this._buttons.fanAuto, f1Lvl === 'auto' && f2Lvl === 'auto' ? 'lapmode-pill-active' : '');
+        this._setPillActive(this._buttons.fanF2, f1Lvl === '0' && f2Lvl === '1' ? 'lapmode-pill-active-eco' : '');
+        this._setPillActive(this._buttons.fanF1, f1Lvl === '1' && f2Lvl === '0' ? 'lapmode-pill-active-warn' : '');
+        this._setPillActive(this._buttons.fanBoth1, f1Lvl === '1' && f2Lvl === '1' ? 'lapmode-pill-active-warn' : '');
+        this._setPillActive(this._buttons.fanOff, f1Lvl === '0' && f2Lvl === '0' ? 'lapmode-pill-active-perf' : '');
+
+        this._setPillActive(this._buttons.f1A, f1Lvl === 'auto' ? 'lapmode-pill-active' : '');
+        this._setPillActive(this._buttons.f1_0, f1Lvl === '0' ? 'lapmode-pill-active-eco' : '');
+        this._setPillActive(this._buttons.f1_1, f1Lvl === '1' ? 'lapmode-pill-active-warn' : '');
+        this._setPillActive(this._buttons.f1_2, f1Lvl === '2' ? 'lapmode-pill-active-warn' : '');
+        this._setPillActive(this._buttons.f1_3, f1Lvl === '3' ? 'lapmode-pill-active-perf' : '');
+        this._setPillActive(this._buttons.f1_5, f1Lvl === '5' ? 'lapmode-pill-active-perf' : '');
+
+        this._setPillActive(this._buttons.f2A, f2Lvl === 'auto' ? 'lapmode-pill-active' : '');
+        this._setPillActive(this._buttons.f2_0, f2Lvl === '0' ? 'lapmode-pill-active-eco' : '');
+        this._setPillActive(this._buttons.f2_1, f2Lvl === '1' ? 'lapmode-pill-active-eco' : '');
+        this._setPillActive(this._buttons.f2_2, f2Lvl === '2' ? 'lapmode-pill-active-warn' : '');
+        this._setPillActive(this._buttons.f2_3, f2Lvl === '3' ? 'lapmode-pill-active-perf' : '');
+        this._setPillActive(this._buttons.f2_5, f2Lvl === '5' ? 'lapmode-pill-active-perf' : '');
     }
 
     destroy() {

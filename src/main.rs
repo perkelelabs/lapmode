@@ -935,7 +935,7 @@ fn run_daemon(config_path: &str) {
                 );
                 save_energy_history(&ctx.energy);
                 if ctx.manual_fan_override {
-                    let _ = linux::set_thinkpad_fan_level("auto");
+                    let _ = linux::set_dual_fan_levels("auto", "auto");
                 }
                 restore_all(&mut ctx.state, &topo);
                 let _ = fs::remove_file(linux::SOCKET_PATH);
@@ -1079,6 +1079,14 @@ fn handle_client(
                 Some(l) => format!("\"{}\"", json_escape(l)),
                 None => "null".to_string(),
             };
+            let fan1_level_json = match &therm.fan1_level {
+                Some(l) => format!("\"{}\"", json_escape(l)),
+                None => "null".to_string(),
+            };
+            let fan2_level_json = match &therm.fan2_level {
+                Some(l) => format!("\"{}\"", json_escape(l)),
+                None => "null".to_string(),
+            };
             let no_turbo = linux::read_no_turbo().unwrap_or(false);
 
             // Refresh per-CPU C0 busy% (at most once per 400ms to keep samples smooth)
@@ -1141,7 +1149,7 @@ fn handle_client(
                 || overlays.lpe_max_mhz_override.is_some()
                 || overlays.turbo_override.is_some();
             let resp = format!(
-                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
                 eff.as_str(),
                 on_ac,
@@ -1163,6 +1171,9 @@ fn handle_client(
                 fan_rpm,
                 fan_rpms_json.join(","),
                 fan_level_json,
+                fan1_level_json,
+                fan2_level_json,
+                therm.dual_fan_available,
                 therm.fan_control_enabled,
                 bg_pool.as_str(),
                 json_escape(&bg_cpus),
@@ -1408,14 +1419,33 @@ fn handle_client(
             let _ = writeln!(stream, "OK {mhz}");
         }
         "FAN" => {
-            let Some(raw) = parts.get(1) else {
+            let Some(a1) = parts.get(1).copied() else {
                 let _ = writeln!(stream, "ERR missing_level");
                 return;
             };
-            match linux::set_thinkpad_fan_level(raw) {
+            let res = if let Some(a2) = parts.get(2).copied() {
+                if a1.eq_ignore_ascii_case("f1") {
+                    linux::set_single_fan_level(1, a2)
+                } else if a1.eq_ignore_ascii_case("f2") {
+                    linux::set_single_fan_level(2, a2)
+                } else {
+                    linux::set_dual_fan_levels(a1, a2)
+                }
+            } else {
+                linux::set_dual_fan_levels(a1, a1)
+            };
+            match res {
                 Ok(()) => {
-                    ctx.manual_fan_override = !raw.eq_ignore_ascii_case("auto");
-                    let _ = writeln!(stream, "OK {}", raw.to_ascii_lowercase());
+                    let th = linux::read_thermal_snapshot();
+                    let both_auto = th.fan1_level.as_deref() == Some("auto")
+                        && th.fan2_level.as_deref() == Some("auto");
+                    ctx.manual_fan_override = !both_auto;
+                    let _ = writeln!(
+                        stream,
+                        "OK {}/{}",
+                        th.fan1_level.as_deref().unwrap_or(a1),
+                        th.fan2_level.as_deref().unwrap_or(a1)
+                    );
                 }
                 Err(e) => {
                     let _ = writeln!(stream, "ERR {e}");
@@ -1426,7 +1456,7 @@ fn handle_client(
             overlays.clear_tuning_overrides();
             overlays.set_turbo_seconds(now, 0);
             if ctx.manual_fan_override {
-                let _ = linux::set_thinkpad_fan_level("auto");
+                let _ = linux::set_dual_fan_levels("auto", "auto");
                 ctx.manual_fan_override = false;
             }
             reconcile_once(cfg, overlays, topo, ctx, false);
@@ -1533,10 +1563,10 @@ fn reconcile_once(
         let therm = linux::read_thermal_snapshot();
         if therm.pkg_temp_c.is_some_and(|c| c >= 75.0) {
             eprintln!(
-                "lapmode: thermal safety triggered (pkg={:.1}C >= 75C), restoring fan to auto",
+                "lapmode: thermal safety triggered (pkg={:.1}C >= 75C), restoring fans to auto",
                 therm.pkg_temp_c.unwrap_or(0.0)
             );
-            let _ = linux::set_thinkpad_fan_level("auto");
+            let _ = linux::set_dual_fan_levels("auto", "auto");
             ctx.manual_fan_override = false;
         }
     }
