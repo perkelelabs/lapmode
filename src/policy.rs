@@ -440,7 +440,8 @@ pub fn classify_processes(
         .collect();
 
     let by_pid: HashMap<i32, &ProcessSnapshot> = procs.iter().map(|p| (p.pid, p)).collect();
-    let mut direct_vip: HashSet<i32> = HashSet::new();
+    let mut explicit_boost_vip: HashSet<i32> = HashSet::new();
+    let mut app_vip: HashSet<i32> = HashSet::new();
     let mut no_inherit_vip: HashSet<i32> = HashSet::new();
     let mut exempt: HashSet<i32> = HashSet::new();
 
@@ -451,10 +452,10 @@ pub fn classify_processes(
             exempt.insert(p.pid);
             continue;
         }
-        // Explicit `lapmode -- <cmd>` PID boosts take precedence over everything (including
-        // `exempt`, terminal boundaries, and spawn scopes).
+        // Explicit `lapmode -- <cmd>` PID boosts take precedence over everything and
+        // inherit across different child executables (e.g. make -> cargo -> rustc).
         if overlays.boosted_pids.contains(&p.pid) {
-            direct_vip.insert(p.pid);
+            explicit_boost_vip.insert(p.pid);
             continue;
         }
         if matches_name(p, &exempt_patterns) {
@@ -499,7 +500,7 @@ pub fn classify_processes(
             if is_terminal_emulator(p) {
                 no_inherit_vip.insert(p.pid);
             } else {
-                direct_vip.insert(p.pid);
+                app_vip.insert(p.pid);
             }
         }
     }
@@ -510,17 +511,21 @@ pub fn classify_processes(
             result.insert(p.pid, ProcessClass::Exempt);
             continue;
         }
-        if direct_vip.contains(&p.pid) || no_inherit_vip.contains(&p.pid) {
+        if explicit_boost_vip.contains(&p.pid)
+            || app_vip.contains(&p.pid)
+            || no_inherit_vip.contains(&p.pid)
+        {
             result.insert(p.pid, ProcessClass::Vip);
             continue;
         }
-        // Allow inheritance from explicit `lapmode -- <cmd>` boosts even inside spawn scopes,
-        // but never leak focus VIP into container scopes.
-        let allow_inherit = !p.cgroup.to_ascii_lowercase().contains("libpod-")
-            && !p.cgroup.to_ascii_lowercase().contains("docker-")
-            && !p.cgroup.to_ascii_lowercase().ends_with("/container");
+        // 1. Explicit `lapmode -- <cmd>` boosts inherit across any child executable (not containers).
+        // 2. Focus/app VIP inherits ONLY to descendants sharing the SAME executable (e.g. browser
+        //    tabs / renderers), NEVER to external helper binaries or native messaging hosts
+        //    (e.g. password-manager browser bridges, speech-dispatcher, crash helpers).
+        let allow_inherit = !is_container_cgroup(&p.cgroup);
         if allow_inherit
-            && has_vip_ancestor(p.ppid, &by_pid, &direct_vip, &no_inherit_vip, &exempt)
+            && (has_vip_ancestor(p.ppid, &by_pid, &explicit_boost_vip, &no_inherit_vip, &exempt)
+                || has_same_exe_vip_ancestor(p, &by_pid, &app_vip, &no_inherit_vip, &exempt))
         {
             result.insert(p.pid, ProcessClass::Vip);
             continue;
@@ -565,6 +570,40 @@ fn cgroup_contains_token(cgroup: &str, pat: &str) -> bool {
         if seg == pat {
             return true;
         }
+    }
+    false
+}
+
+fn has_same_exe_vip_ancestor(
+    p: &ProcessSnapshot,
+    by_pid: &HashMap<i32, &ProcessSnapshot>,
+    app_vip: &HashSet<i32>,
+    no_inherit: &HashSet<i32>,
+    exempt: &HashSet<i32>,
+) -> bool {
+    let Some(my_exe) = p.exe_name.as_deref() else {
+        return false;
+    };
+    let mut ppid = p.ppid;
+    let mut depth = 0;
+    while ppid > 1 && depth < 16 {
+        if no_inherit.contains(&ppid) || exempt.contains(&ppid) {
+            return false;
+        }
+        let Some(parent) = by_pid.get(&ppid) else {
+            return false;
+        };
+        if app_vip.contains(&ppid) {
+            return parent
+                .exe_name
+                .as_deref()
+                .is_some_and(|pe| pe.eq_ignore_ascii_case(my_exe));
+        }
+        if parent.ppid == ppid {
+            return false;
+        }
+        ppid = parent.ppid;
+        depth += 1;
     }
     false
 }
@@ -987,6 +1026,37 @@ mod tests {
         ov.set_input_idle(false);
         let m_wake = classify_processes(&procs, &cfg, &ov);
         assert_eq!(m_wake[&100], ProcessClass::Vip);
+    }
+
+    #[test]
+    fn focused_browser_does_not_leak_vip_to_external_native_messaging_helpers() {
+        let cfg = Config::default();
+        let mut ov = RuntimeOverlays::default();
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(100),
+                tokens: vec!["firefox".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(3),
+        );
+
+        let procs = vec![
+            mk_proc(100, 1, "firefox", Some("firefox"), "0::/user.slice/xdg-desktop-portal.service"),
+            // Same-exe tab process -> inherits VIP
+            mk_proc(101, 100, "Isolated Web Co", Some("firefox"), "0::/user.slice/xdg-desktop-portal.service"),
+            // External native messaging host / helper (different exe!) -> stays BG on LP-E
+            mk_proc(102, 100, "1Password-Brows", Some("1Password-BrowserSupport"), "0::/user.slice/xdg-desktop-portal.service"),
+            mk_proc(103, 100, "crashhelper", Some("crashhelper"), "0::/user.slice/xdg-desktop-portal.service"),
+            mk_proc(104, 100, "sd_espeak-ng", Some("sd_espeak-ng"), "0::/user.slice/xdg-desktop-portal.service"),
+        ];
+
+        let map = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(map[&100], ProcessClass::Vip);
+        assert_eq!(map[&101], ProcessClass::Vip);
+        assert_eq!(map[&102], ProcessClass::Other);
+        assert_eq!(map[&103], ProcessClass::Other);
+        assert_eq!(map[&104], ProcessClass::Other);
     }
 
     #[test]
