@@ -536,6 +536,8 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
     let mut prev_turbo: u64 = 0;
     let mut power_hist: VecDeque<f64> = VecDeque::with_capacity(40);
     let mut prev_cpu_stat = linux::read_per_cpu_stat();
+    let mut proc_cache = linux::ProcScanCache::default();
+    let mut tick_count: u64 = 0;
 
     let push_event = |events: &mut VecDeque<String>, line: String| {
         events.push_front(line);
@@ -597,7 +599,8 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                 ov.active_pty_minors = linux::scan_recently_typed_ptys(12);
             }
         }
-        let procs = linux::scan_processes();
+        let procs = proc_cache.scan(tick_count % 30 == 0);
+        tick_count = tick_count.wrapping_add(1);
         let classes = classify_processes(&procs, cfg, &ov);
 
         let mut boosted_apps: BTreeMap<String, usize> = BTreeMap::new();
