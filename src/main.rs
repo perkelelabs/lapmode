@@ -790,6 +790,7 @@ struct AppliedPidStamp {
     num_threads: u32,
     class: ProcessClass,
     profile: PowerProfile,
+    idle_quiet: bool,
 }
 
 struct DaemonCtx {
@@ -1267,7 +1268,12 @@ fn reconcile_once(
         ctx.last_effective = Some(effective);
     }
 
-    let desired_sysfs = PolicyState::desired_sysfs(effective, cfg, topo);
+    let idle_quiet = overlays.user_input_idle
+        && !overlays.idle_media_keep
+        && overlays.boosted_pids.is_empty()
+        && effective != PowerProfile::Performance;
+
+    let desired_sysfs = PolicyState::desired_sysfs(effective, idle_quiet, cfg, topo);
     let sysfs_writes = linux::apply_sysfs(&desired_sysfs);
 
     let classes = classify_processes(&procs, cfg, overlays);
@@ -1310,10 +1316,11 @@ fn reconcile_once(
             num_threads: p.num_threads,
             class,
             profile: effective,
+            idle_quiet,
         };
 
         // Fast path: skip walking `/proc/<pid>/task` completely if this PID's identity,
-        // thread count, classification, and active profile are unchanged since last apply.
+        // thread count, classification, active profile, and idle state are unchanged.
         if !do_prune_threads && ctx.applied_pids.get(&p.pid) == Some(&stamp) {
             continue;
         }
@@ -1323,7 +1330,9 @@ fn reconcile_once(
             if do_prune_threads {
                 live_keys.insert(t.key);
             }
-            if let Some(target) = ctx.state.plan_thread(t.key, class, t.nice, effective, cfg)
+            if let Some(target) = ctx
+                .state
+                .plan_thread(t.key, class, t.nice, effective, idle_quiet, cfg)
                 && linux::apply_thread_target(t.key.tid, t.nice, &target, topo)
             {
                 updated_threads += 1;

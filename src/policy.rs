@@ -665,13 +665,18 @@ pub struct DesiredSysfs {
 impl PolicyState {
     pub fn desired_sysfs(
         profile: PowerProfile,
+        idle_quiet: bool,
         cfg: &Config,
         topo: &CpuTopology,
     ) -> DesiredSysfs {
         let s = cfg.profile_settings(profile);
         let mut per_cpu_epp = Vec::with_capacity(topo.all_cpus.len());
         for &cpu in &topo.all_cpus {
-            let epp = if topo.is_hybrid && topo.eff_cpus.contains(&cpu) {
+            let epp = if idle_quiet && profile != PowerProfile::Performance {
+                // Nobody touching keyboard/mouse and no active media/CLI boost: let P-cores
+                // glide down to 400 MHz and deep C-states immediately instead of holding 1200+ MHz.
+                "power".to_string()
+            } else if topo.is_hybrid && topo.eff_cpus.contains(&cpu) {
                 s.e_core_epp.clone()
             } else {
                 s.p_core_epp.clone()
@@ -679,7 +684,7 @@ impl PolicyState {
             per_cpu_epp.push((cpu, epp));
         }
         DesiredSysfs {
-            no_turbo: !s.turbo,
+            no_turbo: !s.turbo || (idle_quiet && profile != PowerProfile::Performance),
             per_cpu_epp,
         }
     }
@@ -690,6 +695,7 @@ impl PolicyState {
         class: ProcessClass,
         current_nice: i32,
         profile: PowerProfile,
+        idle_quiet: bool,
         cfg: &Config,
     ) -> Option<ThreadTarget> {
         let s = cfg.profile_settings(profile);
@@ -707,8 +713,16 @@ impl PolicyState {
             return None;
         }
 
-        let orig_nice = *self.original_nice.entry(key).or_insert(current_nice);
-        if class == ProcessClass::Other && orig_nice < 0 {
+        // Threads spawned by a boosted VIP app (or surviving a daemon restart) inherit `vip_nice`
+        // (-5). Treat that as normal nice 0 so they are ALWAYS cleanly demoted when backgrounded,
+        // while still leaving genuine high-priority audio/RT-adjacent threads (<= -10) untouched.
+        let recorded_nice = if current_nice == s.vip_nice && s.vip_nice < 0 {
+            0
+        } else {
+            current_nice
+        };
+        let orig_nice = *self.original_nice.entry(key).or_insert(recorded_nice);
+        if class == ProcessClass::Other && orig_nice <= -10 {
             self.original_nice.remove(&key);
             self.last_applied.remove(&key);
             return None;
@@ -716,12 +730,24 @@ impl PolicyState {
 
         let target = match class {
             ProcessClass::Vip => {
-                let desired_nice = orig_nice.min(s.vip_nice);
-                ThreadTarget {
-                    cpu_pool: s.vip_cpus,
-                    uclamp_min: s.vip_uclamp_min,
-                    uclamp_max: s.vip_uclamp_max,
-                    nice: Some(desired_nice),
+                if idle_quiet {
+                    // During quiet idle (compositor-only), keep affinity on all cores for zero
+                    // wake-up latency, but drop uclamp_min to 0 so tiny compositor ticks do not
+                    // force schedutil/HWP to boost P-cores above 400 MHz.
+                    ThreadTarget {
+                        cpu_pool: s.vip_cpus,
+                        uclamp_min: 0,
+                        uclamp_max: s.vip_uclamp_max,
+                        nice: Some(orig_nice),
+                    }
+                } else {
+                    let desired_nice = orig_nice.min(s.vip_nice);
+                    ThreadTarget {
+                        cpu_pool: s.vip_cpus,
+                        uclamp_min: s.vip_uclamp_min,
+                        uclamp_max: s.vip_uclamp_max,
+                        nice: Some(desired_nice),
+                    }
                 }
             }
             ProcessClass::Other => {
@@ -1067,24 +1093,24 @@ mod tests {
         let other = ThreadKey { tid: 400, starttime: 2 };
 
         let t_vip = st
-            .plan_thread(vip, ProcessClass::Vip, 0, PowerProfile::Balanced, &cfg)
+            .plan_thread(vip, ProcessClass::Vip, 0, PowerProfile::Balanced, false, &cfg)
             .unwrap();
         assert_eq!(t_vip.uclamp_min, 768);
         assert_eq!(t_vip.nice, Some(-5));
 
         let t_other = st
-            .plan_thread(other, ProcessClass::Other, 0, PowerProfile::Balanced, &cfg)
+            .plan_thread(other, ProcessClass::Other, 0, PowerProfile::Balanced, false, &cfg)
             .unwrap();
         assert_eq!(t_other.cpu_pool, CpuPool::Eff);
         assert_eq!(t_other.uclamp_max, 384);
         assert_eq!(t_other.nice, Some(10));
 
         let r_vip = st
-            .plan_thread(vip, ProcessClass::Vip, -5, PowerProfile::Performance, &cfg)
+            .plan_thread(vip, ProcessClass::Vip, -5, PowerProfile::Performance, false, &cfg)
             .unwrap();
         assert_eq!(r_vip.nice, Some(0));
         let r_other = st
-            .plan_thread(other, ProcessClass::Other, 10, PowerProfile::Performance, &cfg)
+            .plan_thread(other, ProcessClass::Other, 10, PowerProfile::Performance, false, &cfg)
             .unwrap();
         assert_eq!(r_other.cpu_pool, CpuPool::All);
         assert_eq!(r_other.nice, Some(0));
@@ -1092,10 +1118,33 @@ mod tests {
     }
 
     #[test]
-    fn desired_sysfs_sets_per_core_epp_for_hybrid_cpu() {
+    fn bg_thread_inheriting_vip_nice_is_still_demoted_while_rt_audio_stays_untouched() {
+        let cfg = Config::default();
+        let mut st = PolicyState::default();
+        let leaked_tab = ThreadKey { tid: 500, starttime: 10 };
+        let audio_thread = ThreadKey { tid: 600, starttime: 20 };
+
+        // A child thread spawned while its parent had vip_nice = -5 must still demote to LP-E!
+        let t_tab = st
+            .plan_thread(leaked_tab, ProcessClass::Other, -5, PowerProfile::Balanced, false, &cfg)
+            .expect("previously VIP -5 thread must be demoted when backgrounded");
+        assert_eq!(t_tab.cpu_pool, CpuPool::Eff);
+        assert_eq!(t_tab.uclamp_min, 0);
+        assert_eq!(t_tab.uclamp_max, 384);
+        assert_eq!(t_tab.nice, Some(10));
+
+        // Genuine high-priority audio thread (nice -11) stays untouched
+        assert!(
+            st.plan_thread(audio_thread, ProcessClass::Other, -11, PowerProfile::Balanced, false, &cfg)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn desired_sysfs_and_compositor_uclamp_relax_during_idle_quiet() {
         let cfg = Config::default();
         let topo = sample_topo();
-        let sys_bal = PolicyState::desired_sysfs(PowerProfile::Balanced, &cfg, &topo);
+        let sys_bal = PolicyState::desired_sysfs(PowerProfile::Balanced, false, &cfg, &topo);
         assert!(!sys_bal.no_turbo);
         assert_eq!(
             sys_bal.per_cpu_epp,
@@ -1106,7 +1155,34 @@ mod tests {
                 (5, "power".into()),
             ]
         );
-        let sys_eco = PolicyState::desired_sysfs(PowerProfile::PowerSaver, &cfg, &topo);
+
+        let sys_idle = PolicyState::desired_sysfs(PowerProfile::Balanced, true, &cfg, &topo);
+        assert!(sys_idle.no_turbo);
+        assert_eq!(
+            sys_idle.per_cpu_epp,
+            vec![
+                (0, "power".into()),
+                (1, "power".into()),
+                (4, "power".into()),
+                (5, "power".into()),
+            ]
+        );
+
+        // Compositor VIP thread drops uclamp_min to 0 while idle_quiet so P-cores sleep at 400 MHz
+        let mut st = PolicyState::default();
+        let comp = ThreadKey { tid: 700, starttime: 30 };
+        let t_active = st
+            .plan_thread(comp, ProcessClass::Vip, 0, PowerProfile::Balanced, false, &cfg)
+            .unwrap();
+        assert_eq!(t_active.uclamp_min, 768);
+        let t_idle = st
+            .plan_thread(comp, ProcessClass::Vip, -5, PowerProfile::Balanced, true, &cfg)
+            .unwrap();
+        assert_eq!(t_idle.cpu_pool, CpuPool::All);
+        assert_eq!(t_idle.uclamp_min, 0);
+        assert_eq!(t_idle.nice, Some(0));
+
+        let sys_eco = PolicyState::desired_sysfs(PowerProfile::PowerSaver, false, &cfg, &topo);
         assert!(sys_eco.no_turbo);
     }
 }
