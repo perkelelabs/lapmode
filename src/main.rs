@@ -1032,6 +1032,37 @@ fn handle_client(
             };
             let (avg5_w, _, _, _, _) = ctx.energy.avg_5m_watts();
             let avg5_mw = (avg5_w * 1000.0).round().max(0.0) as u64;
+            let bat = linux::read_battery_sample();
+            let bat_st = bat.status.unwrap_or(BatteryStatus::Unknown);
+            let bat_now_mw = bat.power_now_uw / 1000;
+            let now_w = bat.power_now_uw as f64 / 1_000_000.0;
+            let energy_now_wh = bat.energy_now_uwh as f64 / 1_000_000.0;
+            let energy_full_wh = bat.energy_full_uwh as f64 / 1_000_000.0;
+            let bat_eta_secs: u64 = match bat_st {
+                BatteryStatus::Discharging => {
+                    let est_w = if avg5_w > 0.2 { avg5_w } else { now_w };
+                    if est_w > 0.2 {
+                        ((energy_now_wh / est_w) * 3600.0).round().max(0.0) as u64
+                    } else {
+                        0
+                    }
+                }
+                BatteryStatus::Charging => {
+                    if now_w > 0.5 && energy_full_wh > energy_now_wh {
+                        (((energy_full_wh - energy_now_wh) / now_w) * 3600.0)
+                            .round()
+                            .max(0.0) as u64
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            };
+            let therm = linux::read_thermal_snapshot();
+            let pkg_temp_c = therm.pkg_temp_c.map(|c| c.round() as i64).unwrap_or(0);
+            let skin_temp_c = therm.skin_temp_c.map(|c| c.round() as i64).unwrap_or(0);
+            let fan_rpm = therm.fan_rpms.iter().copied().max().unwrap_or(0);
+
             let on_ac = linux::is_on_ac_power();
             let bg_pool = overlays.effective_other_cpus(eff, on_ac, cfg);
             let bg_cpus = format_cpu_list(topo.cpus_for_pool(bg_pool));
@@ -1040,7 +1071,7 @@ fn handle_client(
                 || overlays.lpe_max_mhz_override.is_some()
                 || overlays.turbo_override.is_some();
             let resp = format!(
-                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"fan_rpm\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
                 eff.as_str(),
                 on_ac,
@@ -1049,6 +1080,14 @@ fn handle_client(
                 overlays.idle_media_keep,
                 focused_json,
                 avg5_mw,
+                bat.present,
+                bat.capacity_pct,
+                bat_st.as_str(),
+                bat_now_mw,
+                bat_eta_secs,
+                pkg_temp_c,
+                skin_temp_c,
+                fan_rpm,
                 bg_pool.as_str(),
                 json_escape(&bg_cpus),
                 lpe_max_mhz,

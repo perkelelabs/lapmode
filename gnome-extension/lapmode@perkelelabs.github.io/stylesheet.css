@@ -1,0 +1,41 @@
+.lapmode-box {
+    spacing: 4px;
+}
+
+.lapmode-label {
+    font-feature-settings: "tnum";
+    font-size: 8.5pt;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.85);
+}
+
+.lapmode-label-charging {
+    color: #8ff0a4;
+}
+
+.lapmode-label-eco {
+    color: #99c1f1;
+}
+
+.lapmode-label-warm {
+    color: #f9f06b;
+}
+
+.lapmode-label-hot {
+    color: #ff7b63;
+}
+
+.lapmode-label-offline {
+    color: rgba(255, 255, 255, 0.45);
+}
+
+.lapmode-header {
+    font-weight: bold;
+    color: rgba(255, 255, 255, 0.94);
+}
+
+.lapmode-detail {
+    font-feature-settings: "tnum";
+    font-size: 0.9em;
+    color: rgba(255, 255, 255, 0.76);
+}
