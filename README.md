@@ -38,9 +38,11 @@ Standard Linux power modes are blunt global switches:
    lapmode turbo 5m
    lapmode turbo off
 
-   # Live inspection & macOS-style battery / energy breakdown
-   lapmode status
+   # Live inspection, colorful monitor, interactive VIP picker & energy monitor
+   lapmode monitor
    lapmode energy
+   lapmode vip
+   lapmode status
    lapmode check
    ```
 

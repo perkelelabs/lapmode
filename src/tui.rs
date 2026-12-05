@@ -1,0 +1,887 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{self, Read, Write};
+use std::mem;
+
+use crate::config::{Config, PowerProfile, normalize_vip_pattern};
+use crate::energy::{BatteryStatus, app_group_name, format_duration};
+use crate::linux;
+use crate::policy::{FocusTarget, ProcessClass, ProcessSnapshot, RuntimeOverlays, classify_processes};
+use crate::topology::CpuTopology;
+
+const IGNORED_TUI_APPS: &[&str] = &[
+    "zsh",
+    "bash",
+    "sh",
+    "fish",
+    "bwrap",
+    "cat",
+    "sleep",
+    "dbus-broker-launch",
+    "xdg-dbus-proxy",
+    "xdg-desktop-portal",
+    "xdg-desktop-portal-gnome",
+    "xdg-desktop-portal-gtk",
+    "xdg-document-portal",
+    "xdg-permission-store",
+    "at-spi-bus-launcher",
+    "at-spi2-registryd",
+    "gvfsd",
+    "gvfsd-fuse",
+    "gvfsd-trash",
+    "gvfsd-metadata",
+    "gvfsd-network",
+    "gvfs-udisks2-volume-monitor",
+    "gvfs-gphoto2-volume-monitor",
+    "gvfs-mtp-volume-monitor",
+    "gvfs-afc-volume-monitor",
+    "gvfs-goa-volume-monitor",
+    "gnome-session-service",
+    "gnome-session-ctl",
+    "gnome-session-init-worker",
+    "gdm-wayland-session",
+    "gdm-session-worker",
+    "gjs-console",
+    "glycin-image-rs",
+    "oo7-daemon",
+    "uresourced",
+    "dconf-service",
+    "evolution-source-registry",
+    "evolution-calendar-factory",
+    "evolution-addressbook-factory",
+    "flatpak-spawn",
+    "flatpak-session-helper",
+    "flatpak-portal",
+    "goa-daemon",
+    "goa-identity-service",
+    "ibus-x11",
+    "ibus-portal",
+    "ibus-extension-gtk3",
+    "ibus-engine-simple",
+    "sd_dummy",
+    "sd_espeak-ng",
+    "speech-dispatcher",
+    "chrome_crashpad_handler",
+    "crashhelper",
+    "zypak-sandbox",
+    "zypak-helper",
+    "cgroupify",
+    "conmon",
+    "pasta.avx2",
+    "rofiles-fuse",
+    "(sd-pam)",
+    "podman (containers)",
+    "docker (containers)",
+];
+
+#[derive(Debug, Clone)]
+pub struct VipEntry {
+    pub name: String,
+    pub pattern: String,
+    pub proc_count: usize,
+    pub always_vip: bool,
+    pub is_focused: bool,
+}
+
+pub fn is_interactive_tty() -> bool {
+    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 }
+}
+
+fn is_noise_app(name: &str, cfg: &Config) -> bool {
+    let low = name.to_ascii_lowercase();
+    if low.starts_with("gsd-")
+        || low.starts_with("gvfs")
+        || low.starts_with("xdg-")
+        || low.starts_with("evolution-")
+        || low.starts_with("ibus-")
+        || low.starts_with("gnome-shell-")
+        || low.starts_with("systemd")
+        || low.starts_with("python3")
+    {
+        return true;
+    }
+    if IGNORED_TUI_APPS.iter().any(|&x| x == low) {
+        return true;
+    }
+    if cfg.exempt.iter().any(|e| e.eq_ignore_ascii_case(&low)) {
+        return true;
+    }
+    if cfg.vip_desktop.iter().any(|d| d.eq_ignore_ascii_case(&low)) {
+        return true;
+    }
+    false
+}
+
+/// Build sorted list of user apps + currently saved always-VIP entries for the interactive picker.
+pub fn build_vip_entries(
+    procs: &[ProcessSnapshot],
+    cfg: &Config,
+    always_vip: &[String],
+    focused_label: Option<&str>,
+) -> Vec<VipEntry> {
+    let vip_set: BTreeSet<String> = always_vip.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let mut counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
+
+    for p in procs {
+        if p.is_kernel_thread || !p.cgroup.contains("/user.slice/") {
+            continue;
+        }
+        let name = app_group_name(p);
+        if is_noise_app(&name, cfg) {
+            continue;
+        }
+        let Ok(pat) = normalize_vip_pattern(&name) else {
+            continue;
+        };
+        let entry = counts.entry(pat.clone()).or_insert((name, 0));
+        entry.1 += 1;
+    }
+
+    // Ensure already-configured always-VIP apps appear even if not currently running
+    for pat in &vip_set {
+        counts
+            .entry(pat.clone())
+            .or_insert_with(|| (pat.clone(), 0));
+    }
+
+    let focused_low = focused_label.map(|s| s.to_ascii_lowercase());
+
+    let mut items: Vec<VipEntry> = counts
+        .into_iter()
+        .map(|(pattern, (name, proc_count))| {
+            let is_focused = focused_low
+                .as_deref()
+                .is_some_and(|f| f == pattern || f.ends_with(&format!(".{pattern}")));
+            let always = vip_set.contains(&pattern);
+            VipEntry {
+                name,
+                pattern,
+                proc_count,
+                always_vip: always,
+                is_focused,
+            }
+        })
+        .collect();
+
+    // Sort: always-VIP first, then focused, then alphabetical
+    items.sort_by(|a, b| {
+        b.always_vip
+            .cmp(&a.always_vip)
+            .then_with(|| b.is_focused.cmp(&a.is_focused))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    items
+}
+
+struct RawTermGuard {
+    orig: libc::termios,
+}
+
+impl RawTermGuard {
+    fn enter() -> io::Result<Self> {
+        unsafe {
+            let mut orig: libc::termios = mem::zeroed();
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut orig) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut raw = orig;
+            raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+            raw.c_cc[libc::VMIN] = 1;
+            raw.c_cc[libc::VTIME] = 0;
+            if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &raw) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut out = io::stdout();
+            let _ = out.write_all(b"\x1b[?25l");
+            let _ = out.flush();
+            Ok(Self { orig })
+        }
+    }
+}
+
+impl Drop for RawTermGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.orig);
+        }
+        let mut out = io::stdout();
+        let _ = out.write_all(b"\x1b[?25h");
+        let _ = out.flush();
+    }
+}
+
+pub fn run_interactive_vip(
+    cfg: &Config,
+    ov: &RuntimeOverlays,
+    focused_label: Option<&str>,
+    always_vip_live: &[String],
+) -> io::Result<()> {
+    let procs = linux::scan_processes();
+    let effective_always = if always_vip_live.is_empty() {
+        ov.always_vip_patterns(cfg)
+    } else {
+        always_vip_live.to_vec()
+    };
+    let mut items = build_vip_entries(&procs, cfg, &effective_always, focused_label);
+
+    if items.is_empty() {
+        println!("No running desktop apps found.");
+        return Ok(());
+    }
+
+    let _guard = RawTermGuard::enter()?;
+    let mut selected: usize = 0;
+    let mut status_msg = String::new();
+    let mut drawn_lines: usize = 0;
+    let mut stdin = io::stdin();
+
+    loop {
+        drawn_lines = render(&items, selected, focused_label, &status_msg, drawn_lines)?;
+
+        let mut buf = [0u8; 3];
+        let n = stdin.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+
+        match buf[0] {
+            b'q' | b'Q' | 3 => break, // q or Ctrl+C
+            b'j' | b'J' => {
+                if selected + 1 < items.len() {
+                    selected += 1;
+                }
+            }
+            b'k' | b'K' => {
+                selected = selected.saturating_sub(1);
+            }
+            b' ' | b'\r' | b'\n' => {
+                if let Some(item) = items.get_mut(selected) {
+                    let enable = !item.always_vip;
+                    let cmd = if enable {
+                        format!("VIP_ADD {} save", item.pattern)
+                    } else {
+                        format!("VIP_REMOVE {} save", item.pattern)
+                    };
+                    match linux::send_control_command(&cmd) {
+                        Ok(resp) if resp.starts_with("OK") => {
+                            item.always_vip = enable;
+                            status_msg = if enable {
+                                format!("Pinned '{}' as always-VIP (saved)", item.name)
+                            } else {
+                                format!("Unpinned '{}' (focus-only now)", item.name)
+                            };
+                        }
+                        Ok(resp) => {
+                            status_msg = format!("Error: {resp}");
+                        }
+                        Err(e) => {
+                            status_msg = format!("Daemon error: {e}");
+                        }
+                    }
+                }
+            }
+            27 => {
+                // Escape or ANSI arrow sequence (\x1b[A / \x1b[B)
+                if n == 1 {
+                    break;
+                }
+                if n >= 3 && buf[1] == b'[' {
+                    match buf[2] {
+                        b'A' => selected = selected.saturating_sub(1),
+                        b'B' => {
+                            if selected + 1 < items.len() {
+                                selected += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Move cleanly below our TUI block before returning to shell prompt
+    let mut out = io::stdout();
+    writeln!(out)?;
+    out.flush()?;
+    Ok(())
+}
+
+fn render(
+    items: &[VipEntry],
+    selected: usize,
+    focused_label: Option<&str>,
+    status_msg: &str,
+    prev_lines: usize,
+) -> io::Result<usize> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    if prev_lines > 0 {
+        write!(out, "\x1b[{prev_lines}A\r")?;
+    }
+
+    let mut lines = 0usize;
+    let focus_str = focused_label.unwrap_or("fallback");
+    writeln!(
+        out,
+        "\x1b[2K\x1b[1mlapmode vip\x1b[0m  \x1b[2m(focused: {focus_str} | checked apps stay boosted in background)\x1b[0m"
+    )?;
+    lines += 1;
+    writeln!(out, "\x1b[2K")?;
+    lines += 1;
+
+    for (idx, item) in items.iter().enumerate() {
+        let is_sel = idx == selected;
+        let cursor = if is_sel { "\x1b[1;31m>\x1b[0m" } else { " " };
+        let check = if item.always_vip {
+            "\x1b[1;32m[x]\x1b[0m"
+        } else {
+            "\x1b[2m[ ]\x1b[0m"
+        };
+        let state = if item.always_vip {
+            "\x1b[32malways-VIP\x1b[0m"
+        } else if item.is_focused {
+            "\x1b[33mfocused\x1b[0m"
+        } else if item.proc_count == 0 {
+            "\x1b[2mnot running\x1b[0m"
+        } else {
+            "\x1b[2mfocus-only\x1b[0m"
+        };
+        let procs = if item.proc_count > 0 {
+            format!(" ({} proc{})", item.proc_count, if item.proc_count == 1 { "" } else { "s" })
+        } else {
+            String::new()
+        };
+        if is_sel {
+            writeln!(
+                out,
+                "\x1b[2K {cursor} {check} \x1b[1m{:<20}\x1b[0m  {state}\x1b[2m{procs}\x1b[0m",
+                item.name
+            )?;
+        } else {
+            writeln!(
+                out,
+                "\x1b[2K {cursor} {check} {:<20}  {state}\x1b[2m{procs}\x1b[0m",
+                item.name
+            )?;
+        }
+        lines += 1;
+    }
+
+    writeln!(out, "\x1b[2K")?;
+    lines += 1;
+    if status_msg.is_empty() {
+        writeln!(
+            out,
+            "\x1b[2K\x1b[2mUp/Down (j/k): move   Space/Enter: toggle & save   q/Esc: quit\x1b[0m"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "\x1b[2K\x1b[36m{status_msg}\x1b[0m  \x1b[2m(Space: toggle, q: quit)\x1b[0m"
+        )?;
+    }
+    lines += 1;
+    out.flush()?;
+    Ok(lines)
+}
+
+fn wait_key_timeout(timeout_ms: i32) -> Option<u8> {
+    let mut pfd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+        let mut b = [0u8; 1];
+        if io::stdin().read(&mut b).ok() == Some(1) {
+            return Some(b[0]);
+        }
+    }
+    None
+}
+
+fn format_clock_hms(unix_ts: u64) -> String {
+    let t = unix_ts as libc::time_t;
+    let mut tm: libc::tm = unsafe { mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&t, &mut tm);
+    }
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+fn freq_bar(cur_mhz: u64, max_mhz: u64, width: usize, color: &str) -> String {
+    let ratio = if max_mhz > 0 {
+        (cur_mhz as f64 / max_mhz as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let filled = (ratio * width as f64).round() as usize;
+    let empty = width.saturating_sub(filled);
+    format!(
+        "{color}{}\x1b[2;37m{}\x1b[0m",
+        "█".repeat(filled),
+        "░".repeat(empty)
+    )
+}
+
+fn extract_str(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let start = json.find(&pat)? + pat.len();
+    let rest = &json[start..];
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in rest.chars() {
+        if esc {
+            out.push(ch);
+            esc = false;
+            continue;
+        }
+        match ch {
+            '\\' => esc = true,
+            '"' => return Some(out),
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
+fn extract_u64(json: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\":");
+    let pos = json.find(&pat)? + pat.len();
+    let digits: String = json[pos..]
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+fn extract_arr(json: &str, key: &str) -> Option<Vec<String>> {
+    let pat = format!("\"{key}\":[");
+    let start = json.find(&pat)? + pat.len();
+    let end = json[start..].find(']')?;
+    let inner = json[start..start + end].trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_str = false;
+    let mut esc = false;
+    for ch in inner.chars() {
+        if esc {
+            cur.push(ch);
+            esc = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_str => esc = true,
+            '"' => {
+                if in_str {
+                    out.push(cur.clone());
+                    cur.clear();
+                }
+                in_str = !in_str;
+            }
+            _ if in_str => cur.push(ch),
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+struct AltScreenGuard;
+
+impl AltScreenGuard {
+    fn enter() -> io::Result<Self> {
+        let mut out = io::stdout();
+        out.write_all(b"\x1b[?1049h\x1b[2J\x1b[H")?;
+        out.flush()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for AltScreenGuard {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = out.write_all(b"\x1b[?1049l");
+        let _ = out.flush();
+    }
+}
+
+pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) -> io::Result<()> {
+    let _alt = AltScreenGuard::enter()?;
+    let _raw = RawTermGuard::enter()?;
+
+    let mut events: VecDeque<String> = VecDeque::with_capacity(14);
+    let mut prev_focus: Option<String> = None;
+    let mut prev_profile: Option<String> = None;
+    let mut prev_boosted: BTreeSet<String> = BTreeSet::new();
+    let mut prev_turbo: u64 = 0;
+    let mut power_hist: VecDeque<f64> = VecDeque::with_capacity(40);
+
+    let push_event = |events: &mut VecDeque<String>, line: String| {
+        events.push_front(line);
+        while events.len() > 10 {
+            events.pop_back();
+        }
+    };
+
+    loop {
+        let now_ts = linux::unix_now_secs();
+        let ts = format_clock_hms(now_ts);
+
+        let live_json = linux::send_control_command("STATUS").ok();
+        let (base_prof, _) = linux::read_active_profile();
+        let eff_prof = live_json
+            .as_deref()
+            .and_then(|j| extract_str(j, "effective_profile"))
+            .unwrap_or_else(|| base_prof.as_str().to_string());
+        let focus_active = live_json
+            .as_deref()
+            .is_some_and(|j| j.contains("\"focus_active\":true"));
+        let focused = live_json
+            .as_deref()
+            .and_then(|j| extract_str(j, "focused"))
+            .unwrap_or_else(|| "fallback".to_string());
+        let turbo_secs = live_json
+            .as_deref()
+            .and_then(|j| extract_u64(j, "turbo_remaining_secs"))
+            .unwrap_or(0);
+        let full_leases = live_json
+            .as_deref()
+            .and_then(|j| extract_u64(j, "full_leases"))
+            .unwrap_or(0);
+        let avg5_mw = live_json
+            .as_deref()
+            .and_then(|j| extract_u64(j, "avg5_mw"))
+            .unwrap_or(0);
+
+        // Classify live processes to detect boosted app transitions
+        let mut ov = RuntimeOverlays {
+            persisted: base_ov.persisted.clone(),
+            ..Default::default()
+        };
+        if focus_active {
+            ov.focus_active = true;
+            if let Some(tokens) = live_json.as_deref().and_then(|j| extract_arr(j, "vip_patterns"))
+            {
+                ov.current_focus = Some(FocusTarget { pid: None, tokens });
+            }
+            if crate::policy::is_focused_terminal(&ov) {
+                ov.active_pty_minors = linux::scan_recently_typed_ptys(12);
+            }
+        }
+        let procs = linux::scan_processes();
+        let classes = classify_processes(&procs, cfg, &ov);
+
+        let mut boosted_apps: BTreeMap<String, usize> = BTreeMap::new();
+        let mut bg_apps: BTreeMap<String, usize> = BTreeMap::new();
+        for p in &procs {
+            if p.is_kernel_thread {
+                continue;
+            }
+            let name = app_group_name(p);
+            match classes.get(&p.pid).copied().unwrap_or(ProcessClass::Exempt) {
+                ProcessClass::Vip => {
+                    if !is_noise_app(&name, cfg) {
+                        *boosted_apps.entry(name).or_default() += 1;
+                    }
+                }
+                ProcessClass::Other => {
+                    if !is_noise_app(&name, cfg) {
+                        *bg_apps.entry(name).or_default() += 1;
+                    }
+                }
+                ProcessClass::Exempt => {}
+            }
+        }
+
+        let cur_boosted_set: BTreeSet<String> = boosted_apps.keys().cloned().collect();
+
+        // Detect & record live transitions
+        if let Some(pf) = &prev_profile
+            && *pf != eff_prof
+        {
+            push_event(
+                &mut events,
+                format!(
+                    "\x1b[2m{ts}\x1b[0m  \x1b[1;33m⚡ PROFILE\x1b[0m  {pf} -> \x1b[1m{eff_prof}\x1b[0m"
+                ),
+            );
+        }
+        prev_profile = Some(eff_prof.clone());
+
+        if let Some(pf) = &prev_focus
+            && *pf != focused
+        {
+            push_event(
+                &mut events,
+                format!(
+                    "\x1b[2m{ts}\x1b[0m  \x1b[1;36m● FOCUS  \x1b[0m  {pf} -> \x1b[1;37m{focused}\x1b[0m"
+                ),
+            );
+        }
+        prev_focus = Some(focused.clone());
+
+        if !prev_boosted.is_empty() {
+            for added in cur_boosted_set.difference(&prev_boosted) {
+                let n = boosted_apps.get(added).copied().unwrap_or(1);
+                push_event(
+                    &mut events,
+                    format!(
+                        "\x1b[2m{ts}\x1b[0m  \x1b[1;31m▲ P-CORE \x1b[0m  \x1b[1m{added}\x1b[0m ({n}p) -> 0-7, uclamp 768..1024"
+                    ),
+                );
+            }
+            for dropped in prev_boosted.difference(&cur_boosted_set) {
+                push_event(
+                    &mut events,
+                    format!(
+                        "\x1b[2m{ts}\x1b[0m  \x1b[1;32m▼ LP-E   \x1b[0m  {dropped} -> 4-7, uclamp 0..384"
+                    ),
+                );
+            }
+        }
+        prev_boosted = cur_boosted_set;
+
+        if turbo_secs > 0 && prev_turbo == 0 {
+            push_event(
+                &mut events,
+                format!("\x1b[2m{ts}\x1b[0m  \x1b[1;35m★ TURBO  \x1b[0m  Full Send active ({turbo_secs}s)"),
+            );
+        } else if turbo_secs == 0 && prev_turbo > 0 {
+            push_event(
+                &mut events,
+                format!("\x1b[2m{ts}\x1b[0m  \x1b[2m○ TURBO  \x1b[0m  Full Send ended"),
+            );
+        }
+        prev_turbo = turbo_secs;
+
+        let bat = linux::read_battery_sample();
+        let now_w = bat.power_now_uw as f64 / 1_000_000.0;
+        if now_w > 0.1 {
+            power_hist.push_back(now_w);
+            while power_hist.len() > 36 {
+                power_hist.pop_front();
+            }
+        }
+        let cpus = linux::read_cpu_runtime_status(topo);
+        let no_turbo = linux::read_no_turbo();
+
+        // Render frame to alternate screen without flicker
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        write!(out, "\x1b[H")?;
+
+        let prof_badge = match PowerProfile::parse_any(&eff_prof) {
+            Some(PowerProfile::PowerSaver) => "\x1b[1;30;46m POWER-SAVER \x1b[0m",
+            Some(PowerProfile::Performance) => "\x1b[1;37;41m PERFORMANCE \x1b[0m",
+            _ => "\x1b[1;30;42m BALANCED \x1b[0m",
+        };
+        let turbo_str = match no_turbo {
+            Some(false) => "\x1b[1;32mON\x1b[0m",
+            Some(true) => "\x1b[1;33mOFF\x1b[0m",
+            None => "?",
+        };
+        let extra = if turbo_secs > 0 {
+            format!("  \x1b[1;35m[FULL SEND {turbo_secs}s]\x1b[0m")
+        } else if full_leases > 0 {
+            format!("  \x1b[1;35m[CLI LEASE x{full_leases}]\x1b[0m")
+        } else {
+            String::new()
+        };
+
+        writeln!(
+            out,
+            "\x1b[2K\x1b[1;31m■\x1b[0m \x1b[1mlapmode monitor\x1b[0m   {prof_badge}   turbo:{turbo_str}   focus:\x1b[1;36m{focused}\x1b[0m{extra}"
+        )?;
+
+        if bat.present {
+            let st = bat.status.unwrap_or(BatteryStatus::Unknown);
+            let est_w = if avg5_mw > 200 {
+                avg5_mw as f64 / 1000.0
+            } else {
+                now_w
+            };
+            let energy_now_wh = bat.energy_now_uwh as f64 / 1_000_000.0;
+            let eta_str = if st == BatteryStatus::Discharging && est_w > 0.2 {
+                format!(
+                    "\x1b[1;32m~{} left\x1b[0m (@ {:.1}W avg, {:.1}W now)",
+                    format_duration(((energy_now_wh / est_w) * 3600.0) as u64),
+                    est_w,
+                    now_w
+                )
+            } else {
+                format!("{:.1}W", now_w)
+            };
+            let spark = mini_spark(&power_hist);
+            writeln!(
+                out,
+                "\x1b[2K  Battery: \x1b[1m{}%\x1b[0m {}  |  {eta_str}   \x1b[32m{spark}\x1b[0m",
+                bat.capacity_pct,
+                st.as_str()
+            )?;
+        }
+        writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
+
+        // Per-CPU live bars (2 columns: P-cores left, E-cores right when hybrid)
+        if topo.is_hybrid && topo.perf_cpus.len() == topo.eff_cpus.len() {
+            writeln!(
+                out,
+                "\x1b[2K  \x1b[1;31mP-CORES [0-3] (FG/VIP TURBO)\x1b[0m                \x1b[1;32mLP-E ISLAND [4-7] (BACKGROUND)\x1b[0m"
+            )?;
+            for i in 0..topo.perf_cpus.len() {
+                let (Some(pc), Some(ec)) = (
+                    cpus.iter().find(|c| c.id == topo.perf_cpus[i]),
+                    cpus.iter().find(|c| c.id == topo.eff_cpus[i]),
+                ) else {
+                    continue;
+                };
+                let p_cur = pc.cur_freq_khz.unwrap_or(0) / 1000;
+                let p_max = pc.max_freq_khz.unwrap_or(4500000) / 1000;
+                let e_cur = ec.cur_freq_khz.unwrap_or(0) / 1000;
+                let e_max = ec.max_freq_khz.unwrap_or(3400000) / 1000;
+                let p_bar = freq_bar(p_cur, p_max, 14, "\x1b[31m");
+                let e_bar = freq_bar(e_cur, e_max, 14, "\x1b[32m");
+                writeln!(
+                    out,
+                    "\x1b[2K  cpu{:<2} {p_bar} {:>4}/{:<4} MHz   cpu{:<2} {e_bar} {:>4}/{:<4} MHz",
+                    pc.id, p_cur, p_max, ec.id, e_cur, e_max
+                )?;
+            }
+        } else {
+            for c in &cpus {
+                let cur = c.cur_freq_khz.unwrap_or(0) / 1000;
+                let max = c.max_freq_khz.unwrap_or(4000000) / 1000;
+                let bar = freq_bar(cur, max, 20, "\x1b[31m");
+                writeln!(out, "\x1b[2K  cpu{:<2} {bar} {:>4}/{:<4} MHz", c.id, cur, max)?;
+            }
+        }
+
+        writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
+
+        let vip_list: Vec<String> = boosted_apps
+            .iter()
+            .map(|(k, v)| if *v > 1 { format!("{k}({v})") } else { k.clone() })
+            .collect();
+        let bg_list: Vec<String> = bg_apps
+            .iter()
+            .take(10)
+            .map(|(k, v)| if *v > 1 { format!("{k}({v})") } else { k.clone() })
+            .collect();
+        writeln!(
+            out,
+            "\x1b[2K  \x1b[1;31m▲ P-CORE APPS :\x1b[0m {}",
+            if vip_list.is_empty() {
+                "(idle compositor only)".to_string()
+            } else {
+                vip_list.join(", ")
+            }
+        )?;
+        writeln!(
+            out,
+            "\x1b[2K  \x1b[1;32m▼ LP-E APPS   :\x1b[0m {}",
+            if bg_list.is_empty() {
+                "(none)".to_string()
+            } else {
+                bg_list.join(", ")
+            }
+        )?;
+        writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
+        writeln!(out, "\x1b[2K  \x1b[1mLIVE TRANSITIONS\x1b[0m  \x1b[2m(switch windows or run `lapmode -- cmd` to watch live)\x1b[0m")?;
+        if events.is_empty() {
+            writeln!(out, "\x1b[2K  \x1b[2m(waiting for focus, app, or profile changes...)\x1b[0m")?;
+            for _ in 0..7 {
+                writeln!(out, "\x1b[2K")?;
+            }
+        } else {
+            for i in 0..8 {
+                if let Some(ev) = events.get(i) {
+                    writeln!(out, "\x1b[2K  {ev}")?;
+                } else {
+                    writeln!(out, "\x1b[2K")?;
+                }
+            }
+        }
+        writeln!(
+            out,
+            "\x1b[2K\x1b[2m[t] toggle 5m Full Send   [c] clear log   [q] quit\x1b[0m"
+        )?;
+        out.flush()?;
+
+        if let Some(key) = wait_key_timeout(500) {
+            match key {
+                b'q' | b'Q' | 3 | 27 => break,
+                b'c' | b'C' => events.clear(),
+                b't' | b'T' => {
+                    let cmd = if turbo_secs > 0 { "TURBO 0" } else { "TURBO 300" };
+                    let _ = linux::send_control_command(cmd);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn mini_spark(values: &VecDeque<f64>) -> String {
+    const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    if values.len() < 2 {
+        return String::new();
+    }
+    let min = values.iter().cloned().fold(f64::INFINITY, f64::min);
+    let max = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let span = (max - min).max(0.5);
+    values
+        .iter()
+        .map(|&v| {
+            let idx = (((v - min) / span) * 7.0).round().clamp(0.0, 7.0) as usize;
+            BARS[idx]
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk(pid: i32, exe: &str, cg: &str) -> ProcessSnapshot {
+        ProcessSnapshot {
+            pid,
+            ppid: 1,
+            pgrp: pid,
+            tty_nr: 0,
+            tpgid: -1,
+            starttime: pid as u64,
+            num_threads: 1,
+            cpu_ticks: 0,
+            comm: exe.into(),
+            exe_name: Some(exe.into()),
+            cgroup: cg.into(),
+            is_kernel_thread: false,
+        }
+    }
+
+    #[test]
+    fn builds_clean_deduped_app_list_excluding_system_noise() {
+        let cfg = Config::default();
+        let procs = vec![
+            mk(1, "firefox", "0::/user.slice/user-1000.slice/ff.scope"),
+            mk(2, "firefox", "0::/user.slice/user-1000.slice/ff.scope"),
+            mk(3, "zsh", "0::/user.slice/user-1000.slice/term.scope"),
+            mk(4, "bwrap", "0::/user.slice/user-1000.slice/app-flatpak-org.telegram.desktop-1.scope"),
+            mk(5, "Telegram", "0::/user.slice/user-1000.slice/app-flatpak-org.telegram.desktop-1.scope"),
+            mk(6, "gsd-keyboard", "0::/user.slice/user-1000.slice/gsd.scope"),
+        ];
+        let entries = build_vip_entries(&procs, &cfg, &["firefox".into()], Some("org.telegram.desktop"));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].pattern, "firefox");
+        assert!(entries[0].always_vip);
+        assert_eq!(entries[0].proc_count, 2);
+        assert_eq!(entries[1].pattern, "telegram");
+        assert!(!entries[1].always_vip);
+        assert!(entries[1].is_focused);
+    }
+}

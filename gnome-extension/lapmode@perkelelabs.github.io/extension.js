@@ -84,14 +84,14 @@ export default class LapmodeFocusBridge extends Extension {
         });
 
         // Re-sync current focused window automatically whenever lapmode.service restarts
-        // and recreates /run/lapmode/control.sock (pure inotify, zero polling).
+        // and recreates /run/lapmode/control.sock (pure inotify via monitor_file).
         try {
-            const sockDir = Gio.File.new_for_path('/run/lapmode');
-            this._sockMonitor = sockDir.monitor_directory(Gio.FileMonitorFlags.NONE, this._cancellable);
-            this._sockMonitorId = this._sockMonitor.connect('changed', (_mon, file, _other, eventType) => {
-                if (file?.get_basename() === 'control.sock' &&
-                    (eventType === Gio.FileMonitorEvent.CREATED ||
-                     eventType === Gio.FileMonitorEvent.CHANGES_DONE_HINT)) {
+            const sockFile = Gio.File.new_for_path(SOCKET_PATH);
+            this._sockMonitor = sockFile.monitor_file(Gio.FileMonitorFlags.NONE, this._cancellable);
+            this._sockMonitorId = this._sockMonitor.connect('changed', (_mon, _file, _other, eventType) => {
+                if (eventType === Gio.FileMonitorEvent.CREATED ||
+                    eventType === Gio.FileMonitorEvent.CHANGES_DONE_HINT ||
+                    eventType === Gio.FileMonitorEvent.ATTRIBUTE_CHANGED) {
                     this._reportFocus(true);
                 }
             });
@@ -99,10 +99,35 @@ export default class LapmodeFocusBridge extends Extension {
             this._sockMonitor = null;
         }
 
+        // Also watch /run in case /run/lapmode directory itself is recreated
+        try {
+            const runDir = Gio.File.new_for_path('/run');
+            this._runMonitor = runDir.monitor_directory(Gio.FileMonitorFlags.NONE, this._cancellable);
+            this._runMonitorId = this._runMonitor.connect('changed', (_mon, file, _other, eventType) => {
+                if (file?.get_basename() === 'lapmode' &&
+                    eventType === Gio.FileMonitorEvent.CREATED) {
+                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
+                        this._reportFocus(true);
+                        return GLib.SOURCE_REMOVE;
+                    });
+                }
+            });
+        } catch (_err) {
+            this._runMonitor = null;
+        }
+
         this._reportFocus(true);
     }
 
     disable() {
+        if (this._runMonitor && this._runMonitorId) {
+            this._runMonitor.disconnect(this._runMonitorId);
+            this._runMonitorId = null;
+        }
+        if (this._runMonitor) {
+            this._runMonitor.cancel();
+            this._runMonitor = null;
+        }
         if (this._sockMonitor && this._sockMonitorId) {
             this._sockMonitor.disconnect(this._sockMonitorId);
             this._sockMonitorId = null;

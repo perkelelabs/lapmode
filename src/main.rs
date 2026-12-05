@@ -3,6 +3,7 @@ mod energy;
 mod linux;
 mod policy;
 mod topology;
+mod tui;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
@@ -45,6 +46,10 @@ fn main() {
             run_status(&cfg_path);
         }
         "energy" | "battery" => run_energy(),
+        "monitor" | "watch" | "top" => {
+            let cfg_path = parse_config_flag(&args[2..]);
+            run_monitor_cmd(&cfg_path);
+        }
         "check" => {
             let cfg_path = parse_config_flag(&args[2..]);
             run_check(&cfg_path);
@@ -90,7 +95,9 @@ fn print_usage() {
     println!("  lapmode --full -- <CMD...>               Run a command with all-core Full Send lease");
     println!("  lapmode turbo <DURATION|off>             Temporary Full Send across all cores (e.g. 5m, off)");
     println!("  lapmode status [--config PATH]           Show active profile, focus target, battery, CPU MHz & EPP");
+    println!("  lapmode monitor [--config PATH]          Live colorful dashboard of core MHz, power, and transitions");
     println!("  lapmode energy                           Show battery ETA, RAPL power breakdown, and top app consumers");
+    println!("  lapmode vip                              Interactive arrow-key picker for always-VIP apps");
     println!("  lapmode check  [--config PATH]           Show per-process classification, CPU affinity, uclamp");
     println!("  lapmode vip [list|add|remove] [--save]   Manage optional always-VIP background exceptions");
     println!("  lapmode focus <PID> [TOKENS...]          Report focused window to daemon (for compositor hooks)");
@@ -274,8 +281,31 @@ fn run_vip(args: &[String]) {
     let sub = args
         .first()
         .filter(|a| !a.starts_with('-'))
-        .map(|s| s.as_str())
-        .unwrap_or("list");
+        .map(|s| s.as_str());
+
+    // Bare `lapmode vip` on an interactive terminal launches the arrow-key TUI picker!
+    if sub.is_none() && !want_json && tui::is_interactive_tty() {
+        let cfg = load_config(DEFAULT_CONFIG_PATH);
+        let mut ov = RuntimeOverlays {
+            persisted: load_overrides(DEFAULT_CONFIG_PATH),
+            ..Default::default()
+        };
+        let live_json = linux::send_control_command("STATUS").ok();
+        let always_vip = live_json
+            .as_deref()
+            .and_then(|j| extract_json_string_array(j, "always_vip"))
+            .unwrap_or_else(|| ov.always_vip_patterns(&cfg));
+        let focused = live_json
+            .as_deref()
+            .and_then(|j| extract_json_string(j, "focused"));
+        if let Err(e) = tui::run_interactive_vip(&cfg, &ov, focused.as_deref(), &always_vip) {
+            eprintln!("lapmode: interactive vip error: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+
+    let sub = sub.unwrap_or("list");
     match sub {
         "list" => {
             let live_json = linux::send_control_command("STATUS").ok();
@@ -377,6 +407,19 @@ fn run_vip(args: &[String]) {
             eprintln!("lapmode: unknown vip subcommand '{other}' (expected list, add, remove)");
             process::exit(2);
         }
+    }
+}
+
+fn run_monitor_cmd(config_path: &str) {
+    let cfg = load_config(config_path);
+    let ov = RuntimeOverlays {
+        persisted: load_overrides(config_path),
+        ..Default::default()
+    };
+    let topo = linux::detect_topology();
+    if let Err(e) = tui::run_monitor(&cfg, &ov, &topo) {
+        eprintln!("lapmode: monitor error: {e}");
+        process::exit(1);
     }
 }
 
