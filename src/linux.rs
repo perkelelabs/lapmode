@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::mem;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::config::PowerProfile;
+use crate::energy::{BatterySample, BatteryStatus, RaplSample};
 use crate::policy::{DesiredSysfs, ProcessSnapshot, ThreadKey, ThreadTarget};
 use crate::topology::{CpuInfo, CpuTopology};
 
@@ -201,6 +202,116 @@ fn write_sysfs_if_changed(path: &Path, desired: &str) -> bool {
     }
 }
 
+pub fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Read primary laptop battery telemetry from `/sys/class/power_supply/BAT*`.
+/// Supports both energy-reporting batteries (`energy_now`/`power_now`) and
+/// charge-reporting batteries (`charge_now`/`current_now` + `voltage_now`).
+pub fn read_battery_sample() -> BatterySample {
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return BatterySample::default();
+    };
+    let mut bat_dirs: Vec<_> = entries
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("BAT"))
+        })
+        .map(|e| e.path())
+        .collect();
+    bat_dirs.sort();
+
+    let Some(dir) = bat_dirs.into_iter().next() else {
+        return BatterySample::default();
+    };
+
+    let read_u64 = |name: &str| -> Option<u64> {
+        fs::read_to_string(dir.join(name))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+
+    let status = fs::read_to_string(dir.join("status"))
+        .ok()
+        .map(|s| BatteryStatus::parse(&s));
+    let capacity_pct = read_u64("capacity").unwrap_or(0).min(100) as u8;
+    let voltage_uv = read_u64("voltage_now").unwrap_or(0);
+
+    let energy_now_uwh = read_u64("energy_now").unwrap_or_else(|| {
+        let charge_uah = read_u64("charge_now").unwrap_or(0);
+        (charge_uah as u128 * voltage_uv as u128 / 1_000_000) as u64
+    });
+    let energy_full_uwh = read_u64("energy_full").unwrap_or_else(|| {
+        let charge_uah = read_u64("charge_full").unwrap_or(0);
+        (charge_uah as u128 * voltage_uv as u128 / 1_000_000) as u64
+    });
+    let power_now_uw = read_u64("power_now").unwrap_or_else(|| {
+        let current_ua = read_u64("current_now").unwrap_or(0);
+        (current_ua as u128 * voltage_uv as u128 / 1_000_000) as u64
+    });
+
+    BatterySample {
+        present: true,
+        status,
+        capacity_pct,
+        energy_now_uwh,
+        energy_full_uwh,
+        power_now_uw,
+    }
+}
+
+/// Read Intel/AMD RAPL energy counters from `/sys/class/powercap/intel-rapl:0*`.
+pub fn read_rapl_sample() -> RaplSample {
+    let mut sample = RaplSample::default();
+    let root = Path::new("/sys/class/powercap/intel-rapl:0");
+    if !root.exists() {
+        return sample;
+    }
+
+    let read_u64 = |p: &Path| -> Option<u64> {
+        fs::read_to_string(p)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+
+    sample.package_uj = read_u64(&root.join("energy_uj"));
+    sample.package_max_uj = read_u64(&root.join("max_energy_range_uj"));
+
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(name) = fs::read_to_string(path.join("name")) else {
+                continue;
+            };
+            let energy = read_u64(&path.join("energy_uj"));
+            let max_r = read_u64(&path.join("max_energy_range_uj"));
+            match name.trim() {
+                "core" => {
+                    sample.core_uj = energy;
+                    sample.core_max_uj = max_r;
+                }
+                "uncore" => {
+                    sample.uncore_uj = energy;
+                    sample.uncore_max_uj = max_r;
+                }
+                "dram" => {
+                    sample.dram_uj = energy;
+                    sample.dram_max_uj = max_r;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    sample
+}
+
 /// Return `/dev/pts/<minor>` numbers that received keyboard input (`atime`) within `max_age_secs`.
 /// Only returns the most recently typed-in PTY (plus any tied within 1 second) so background tabs
 /// that only emit output (`mtime`) are excluded.
@@ -285,6 +396,7 @@ impl ProcScanCache {
                 reused.tty_nr = parsed.tty_nr;
                 reused.tpgid = parsed.tpgid;
                 reused.num_threads = parsed.num_threads;
+                reused.cpu_ticks = parsed.cpu_ticks;
                 reused
             } else {
                 let (exe_name, cgroup) = if is_kthread {
@@ -309,6 +421,7 @@ impl ProcScanCache {
                     tpgid: parsed.tpgid,
                     starttime: parsed.starttime,
                     num_threads: parsed.num_threads,
+                    cpu_ticks: parsed.cpu_ticks,
                     comm: parsed.comm,
                     exe_name,
                     cgroup,
@@ -376,6 +489,7 @@ struct ParsedStat {
     tty_nr: i32,
     tpgid: i32,
     flags: u64,
+    cpu_ticks: u64,
     nice: i32,
     num_threads: u32,
     starttime: u64,
@@ -398,6 +512,8 @@ fn parse_proc_stat(raw: &str) -> Option<ParsedStat> {
     let tty_nr = fields[4].parse::<i32>().ok()?;
     let tpgid = fields[5].parse::<i32>().ok()?;
     let flags = fields[6].parse::<u64>().ok()?;
+    let utime = fields[11].parse::<u64>().unwrap_or(0);
+    let stime = fields[12].parse::<u64>().unwrap_or(0);
     let nice = fields[16].parse::<i32>().ok()?;
     let num_threads = fields[17].parse::<u32>().ok()?;
     let starttime = fields[19].parse::<u64>().ok()?;
@@ -408,6 +524,7 @@ fn parse_proc_stat(raw: &str) -> Option<ParsedStat> {
         tty_nr,
         tpgid,
         flags,
+        cpu_ticks: utime.saturating_add(stime),
         nice,
         num_threads,
         starttime,
@@ -575,6 +692,21 @@ pub fn send_control_command(cmd: &str) -> Result<String, String> {
         .read_line(&mut line)
         .map_err(|e| format!("read error: {e}"))?;
     Ok(line.trim().to_string())
+}
+
+pub fn send_control_command_multiline(cmd: &str) -> Result<String, String> {
+    let mut stream = UnixStream::connect(SOCKET_PATH)
+        .map_err(|e| format!("cannot connect to {SOCKET_PATH} (is lapmode.service running?): {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    stream
+        .write_all(format!("{cmd}\n").as_bytes())
+        .map_err(|e| format!("write error: {e}"))?;
+    let mut buf = String::new();
+    stream
+        .read_to_string(&mut buf)
+        .map_err(|e| format!("read error: {e}"))?;
+    Ok(buf)
 }
 
 pub struct EventWatcher {

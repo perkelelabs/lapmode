@@ -38,10 +38,16 @@ Standard Linux power modes are blunt global switches:
    lapmode turbo 5m
    lapmode turbo off
 
-   # Live inspection
+   # Live inspection & macOS-style battery / energy breakdown
    lapmode status
+   lapmode energy
    lapmode check
    ```
+
+4. **Built-in Energy Monitor (`lapmode energy`):**
+   - Reads battery sysfs + root-only Intel/AMD **RAPL** counters (`core`, `uncore`/iGPU, `dram`) plus `/proc/<pid>/stat` CPU time with zero extra `/proc` reads.
+   - Gives smoothed **battery time-remaining estimates** (5-minute average, session pace since unplug, and projected full-charge life) so estimates do not jump wildly on short spikes.
+   - Breaks down **per-app mWh & average Watts** weighted by P-core vs LP-E lane, plus a 12-hour power sparkline persisted in `/var/lib/lapmode/history.tsv`.
 
 ## Compositor Focus Hooks
 

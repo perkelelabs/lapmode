@@ -1,4 +1,5 @@
 mod config;
+mod energy;
 mod linux;
 mod policy;
 mod topology;
@@ -14,12 +15,14 @@ use std::process::{self, Command};
 use std::time::{Duration, Instant};
 
 use config::{Config, PowerProfile, VipOverrides, normalize_vip_pattern, parse_duration_secs};
+use energy::{BatteryStatus, EnergyTracker, format_duration};
 use linux::{EventWatcher, ProcScanCache, WakeEvent};
 use policy::{FocusTarget, PolicyState, ProcessClass, RuntimeOverlays, ThreadKey, classify_processes};
 use topology::{CpuTopology, format_cpu_list};
 
 const DEFAULT_CONFIG_PATH: &str = "/etc/lapmode/config.toml";
 const OVERRIDE_FILENAME: &str = "vip-override.toml";
+const ENERGY_HISTORY_PATH: &str = "/var/lib/lapmode/history.tsv";
 
 fn main() {
     // Allow piping CLI output (e.g. `lapmode status | head`) without Rust SIGPIPE panics.
@@ -41,6 +44,7 @@ fn main() {
             let cfg_path = parse_config_flag(&args[2..]);
             run_status(&cfg_path);
         }
+        "energy" | "battery" => run_energy(),
         "check" => {
             let cfg_path = parse_config_flag(&args[2..]);
             run_check(&cfg_path);
@@ -85,7 +89,8 @@ fn print_usage() {
     println!("  lapmode -- <CMD...>                      Run a command at full speed (zero sudo)");
     println!("  lapmode --full -- <CMD...>               Run a command with all-core Full Send lease");
     println!("  lapmode turbo <DURATION|off>             Temporary Full Send across all cores (e.g. 5m, off)");
-    println!("  lapmode status [--config PATH]           Show active profile, focus target, CPU MHz & EPP");
+    println!("  lapmode status [--config PATH]           Show active profile, focus target, battery, CPU MHz & EPP");
+    println!("  lapmode energy                           Show battery ETA, RAPL power breakdown, and top app consumers");
     println!("  lapmode check  [--config PATH]           Show per-process classification, CPU affinity, uclamp");
     println!("  lapmode vip [list|add|remove] [--save]   Manage optional always-VIP background exceptions");
     println!("  lapmode focus <PID> [TOKENS...]          Report focused window to daemon (for compositor hooks)");
@@ -375,6 +380,29 @@ fn run_vip(args: &[String]) {
     }
 }
 
+fn run_energy() {
+    match linux::send_control_command_multiline("ENERGY") {
+        Ok(report) if !report.trim().is_empty() => {
+            print!("{report}");
+        }
+        _ => {
+            // Fallback when daemon is offline: show live battery readout from sysfs
+            let bat = linux::read_battery_sample();
+            let rapl = linux::read_rapl_sample();
+            let mut tracker = EnergyTracker::default();
+            tracker.record_sample(
+                linux::unix_now_secs(),
+                bat,
+                rapl,
+                &[],
+                &HashMap::new(),
+            );
+            print!("{}", tracker.format_report(linux::unix_now_secs()));
+            println!("(lapmode.service offline: per-app RAPL attribution requires the running daemon)");
+        }
+    }
+}
+
 fn run_status(config_path: &str) {
     let cfg = load_config(config_path);
     let mut ov = RuntimeOverlays {
@@ -446,6 +474,38 @@ fn run_status(config_path: &str) {
             "fallback list (enable GNOME focus bridge for automatic focus-follows-power)".to_string()
         }
     );
+    let bat = linux::read_battery_sample();
+    if bat.present {
+        let st = bat.status.unwrap_or(BatteryStatus::Unknown);
+        let now_w = bat.power_now_uw as f64 / 1_000_000.0;
+        let energy_now_wh = bat.energy_now_uwh as f64 / 1_000_000.0;
+        let energy_full_wh = bat.energy_full_uwh as f64 / 1_000_000.0;
+        let avg5_w = live_info
+            .as_deref()
+            .and_then(|j| extract_json_u64(j, "avg5_mw"))
+            .map(|mw| mw as f64 / 1000.0)
+            .filter(|&w| w > 0.2)
+            .unwrap_or(now_w);
+        let eta = match st {
+            BatteryStatus::Discharging if avg5_w > 0.2 => format!(
+                " | ~{} left (@ {:.1} W)",
+                format_duration(((energy_now_wh / avg5_w) * 3600.0) as u64),
+                avg5_w
+            ),
+            BatteryStatus::Charging if now_w > 0.5 && energy_full_wh > energy_now_wh => format!(
+                " | ~{} to full (+{:.1} W)",
+                format_duration((((energy_full_wh - energy_now_wh) / now_w) * 3600.0) as u64),
+                now_w
+            ),
+            _ => String::new(),
+        };
+        println!(
+            "Battery        : {}% {}{}",
+            bat.capacity_pct,
+            st.as_str(),
+            eta
+        );
+    }
     println!(
         "CPU topology   : {} (P-cores: {}, E/LP-E cores: {})",
         if topo.is_hybrid { "hybrid" } else { "symmetric" },
@@ -673,8 +733,11 @@ struct DaemonCtx {
     proc_cache: ProcScanCache,
     applied_pids: HashMap<i32, AppliedPidStamp>,
     state: PolicyState,
+    energy: EnergyTracker,
     last_effective: Option<PowerProfile>,
     last_full_sweep: Instant,
+    last_energy_ts: u64,
+    last_history_save: Instant,
 }
 
 fn run_daemon(config_path: &str) {
@@ -710,12 +773,20 @@ fn run_daemon(config_path: &str) {
         }
     };
 
+    let mut energy = EnergyTracker::default();
+    if let Ok(raw_hist) = fs::read_to_string(ENERGY_HISTORY_PATH) {
+        energy.load_history(&raw_hist);
+    }
+
     let mut ctx = DaemonCtx {
         proc_cache: ProcScanCache::default(),
         applied_pids: HashMap::with_capacity(512),
         state: PolicyState::default(),
+        energy,
         last_effective: None,
         last_full_sweep: Instant::now(),
+        last_energy_ts: 0,
+        last_history_save: Instant::now(),
     };
     let mut settle_deadline: Option<Instant> = None;
 
@@ -755,6 +826,7 @@ fn run_daemon(config_path: &str) {
                     "lapmode: shutting down, restoring {} modified threads",
                     ctx.state.tracked_count()
                 );
+                save_energy_history(&ctx.energy);
                 restore_all(&mut ctx.state, &topo);
                 let _ = fs::remove_file(linux::SOCKET_PATH);
                 break;
@@ -835,12 +907,15 @@ fn handle_client(
                 Some(lbl) => format!("\"{}\"", json_escape(&lbl)),
                 None => "null".to_string(),
             };
+            let (avg5_w, _, _, _, _) = ctx.energy.avg_5m_watts();
+            let avg5_mw = (avg5_w * 1000.0).round().max(0.0) as u64;
             let resp = format!(
-                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"focus_active\":{},\"focused\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"focus_active\":{},\"focused\":{},\"avg5_mw\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
                 eff.as_str(),
                 overlays.focus_active,
                 focused_json,
+                avg5_mw,
                 overlays.turbo_remaining_secs(now),
                 overlays.full_lease_pids.len(),
                 overlays.boosted_pids.len(),
@@ -848,6 +923,10 @@ fn handle_client(
                 vip_json.join(","),
             );
             let _ = writeln!(stream, "{resp}");
+        }
+        "ENERGY" => {
+            let report = ctx.energy.format_report(linux::unix_now_secs());
+            let _ = stream.write_all(report.as_bytes());
         }
         "FOCUS" => {
             let raw_pid = parts.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
@@ -1029,6 +1108,19 @@ fn reconcile_once(
 
     let classes = classify_processes(&procs, cfg, overlays);
 
+    // Record battery + RAPL + per-app CPU energy (at most once per second)
+    let unix_ts = linux::unix_now_secs();
+    if unix_ts > ctx.last_energy_ts {
+        let bat = linux::read_battery_sample();
+        let rapl = linux::read_rapl_sample();
+        ctx.energy.record_sample(unix_ts, bat, rapl, &procs, &classes);
+        ctx.last_energy_ts = unix_ts;
+        if now.duration_since(ctx.last_history_save) >= Duration::from_secs(120) {
+            save_energy_history(&ctx.energy);
+            ctx.last_history_save = now;
+        }
+    }
+
     // Drop dead PIDs from our stamp cache
     ctx.applied_pids.retain(|pid, _| live_pids.contains(pid));
 
@@ -1091,6 +1183,14 @@ fn reconcile_once(
             ctx.state.tracked_count()
         );
     }
+}
+
+fn save_energy_history(energy: &EnergyTracker) {
+    let path = Path::new(ENERGY_HISTORY_PATH);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, energy.serialize_history());
 }
 
 fn restore_all(state: &mut PolicyState, topo: &CpuTopology) {
