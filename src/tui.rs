@@ -586,6 +586,11 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             .as_deref()
             .and_then(|j| extract_u64(j, "avg5_mw"))
             .unwrap_or(0);
+        let pkg_now_mw = live_json
+            .as_deref()
+            .and_then(|j| extract_u64(j, "pkg_now_mw"))
+            .or_else(|| live_json.as_deref().and_then(|j| extract_u64(j, "pkg_mw")))
+            .unwrap_or(0);
         let on_ac = live_json
             .as_deref()
             .map(|j| j.contains("\"on_ac\":true"))
@@ -762,8 +767,13 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
 
         let bat = linux::read_battery_sample();
         let therm = linux::read_thermal_snapshot();
-        let now_w = bat.power_now_uw as f64 / 1_000_000.0;
-        if now_w > 0.1 {
+        let bat_now_w = bat.power_now_uw as f64 / 1_000_000.0;
+        let pkg_now_w = pkg_now_mw as f64 / 1000.0;
+        // On AC charge-threshold hold (`AC (Not charging)`), BAT0/power_now reads 0W;
+        // fall back seamlessly to live Intel RAPL CPU package watts so the graph stays live!
+        let using_pkg_w = bat_now_w <= 0.1 && pkg_now_w > 0.05;
+        let now_w = if using_pkg_w { pkg_now_w } else { bat_now_w };
+        if now_w > 0.05 {
             power_hist.push_back(now_w);
             while power_hist.len() > 40 {
                 power_hist.pop_front();
@@ -833,8 +843,21 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                     "\x1b[1;32m~{} left\x1b[0m (@ {:.1}W avg, {:.1}W now)",
                     format_duration(((energy_now_wh / est_w) * 3600.0) as u64),
                     est_w,
-                    now_w
+                    bat_now_w
                 )
+            } else if st == BatteryStatus::Charging && bat_now_w > 0.5 {
+                let energy_full_wh = bat.energy_full_uwh as f64 / 1_000_000.0;
+                let to_full = if energy_full_wh > energy_now_wh {
+                    format!(
+                        " (~{} to full)",
+                        format_duration((((energy_full_wh - energy_now_wh) / bat_now_w) * 3600.0) as u64)
+                    )
+                } else {
+                    String::new()
+                };
+                format!("\x1b[1;32m+{:.1}W\x1b[0m{to_full}", bat_now_w)
+            } else if using_pkg_w {
+                format!("CPU Pkg \x1b[1m{:.1}W\x1b[0m", pkg_now_w)
             } else {
                 format!("{:.1}W", now_w)
             };
@@ -901,9 +924,10 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         } else {
             "\x1b[32m"
         };
+        let p_label = if using_pkg_w { "CPU W  " } else { "Power  " };
         writeln!(
             out,
-            "\x1b[2K  Power  : {p_col}{p_spark:<40}\x1b[0m  \x1b[1m{now_w:4.1}W\x1b[0m \x1b[2m{p_range}\x1b[0m"
+            "\x1b[2K  {p_label}: {p_col}{p_spark:<40}\x1b[0m  \x1b[1m{now_w:4.1}W\x1b[0m \x1b[2m{p_range}\x1b[0m"
         )?;
         let (t_spark, t_range) = spark_with_range(&pkg_temp_hist, "C");
         let pkg_now = therm.pkg_temp_c.unwrap_or(0.0);

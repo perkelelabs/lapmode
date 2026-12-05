@@ -506,7 +506,7 @@ class LapmodePanelIndicator {
         const batPct = Number(st.bat_pct || 0);
         const nowW = Number(st.bat_now_mw || 0) / 1000.0;
         const avg5W = Number(st.avg5_mw || 0) / 1000.0;
-        const pkgW = Number(st.pkg_mw || 0) / 1000.0;
+        const pkgW = Number(st.pkg_now_mw || st.pkg_mw || 0) / 1000.0;
         const etaSecs = Number(st.bat_eta_secs || 0);
         const etaStr = formatDurationShort(etaSecs);
         const turboSecs = Number(st.turbo_remaining_secs || 0);
