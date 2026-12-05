@@ -70,6 +70,7 @@ pub struct Config {
     pub managed_system_bg: Vec<String>,
     pub power_saver: ProfileSettings,
     pub balanced: ProfileSettings,
+    pub balanced_ac: ProfileSettings,
     pub performance: ProfileSettings,
 }
 
@@ -178,8 +179,13 @@ pub fn parse_duration_secs(raw: &str) -> Result<u64, String> {
 
 impl Config {
     pub fn profile_settings(&self, profile: PowerProfile) -> &ProfileSettings {
+        self.profile_settings_for(profile, false)
+    }
+
+    pub fn profile_settings_for(&self, profile: PowerProfile, on_ac: bool) -> &ProfileSettings {
         match profile {
             PowerProfile::PowerSaver => &self.power_saver,
+            PowerProfile::Balanced if on_ac => &self.balanced_ac,
             PowerProfile::Balanced => &self.balanced,
             PowerProfile::Performance => &self.performance,
         }
@@ -255,6 +261,7 @@ impl Config {
         for (name, p) in [
             ("power-saver", &self.power_saver),
             ("balanced", &self.balanced),
+            ("balanced-ac", &self.balanced_ac),
             ("performance", &self.performance),
         ] {
             if p.vip_uclamp_min > 1024
@@ -362,6 +369,20 @@ impl Default for Config {
                 other_uclamp_min: 0,
                 other_uclamp_max: 256,
                 other_nice: 15,
+            },
+            balanced_ac: ProfileSettings {
+                turbo: true,
+                p_core_epp: "balance_performance".into(),
+                e_core_epp: "balance_power".into(),
+                e_core_max_freq_mhz: 2400,
+                vip_cpus: CpuPool::All,
+                vip_uclamp_min: 768,
+                vip_uclamp_max: 1024,
+                vip_nice: -5,
+                other_cpus: CpuPool::Eff,
+                other_uclamp_min: 0,
+                other_uclamp_max: 512,
+                other_nice: 10,
             },
             performance: ProfileSettings {
                 turbo: true,
@@ -502,6 +523,7 @@ fn apply_scalar(cfg: &mut Config, section: &str, key: &str, val: &str) -> Result
     let profile = match section {
         "profiles.power-saver" => &mut cfg.power_saver,
         "profiles.balanced" => &mut cfg.balanced,
+        "profiles.balanced-ac" => &mut cfg.balanced_ac,
         "profiles.performance" => &mut cfg.performance,
         _ => return Err(format!("unknown key [{section}].{key}")),
     };
@@ -569,6 +591,9 @@ mod tests {
         assert_eq!(cfg.balanced.other_cpus, CpuPool::EffHalf);
         assert_eq!(cfg.balanced.e_core_max_freq_mhz, 1600);
         assert_eq!(cfg.balanced.vip_uclamp_min, 768);
+        assert_eq!(cfg.balanced_ac.other_cpus, CpuPool::Eff);
+        assert_eq!(cfg.balanced_ac.e_core_max_freq_mhz, 2400);
+        assert_eq!(cfg.balanced_ac.other_uclamp_max, 512);
         assert_eq!(cfg.performance.e_core_max_freq_mhz, 0);
         assert_eq!(cfg.performance.other_uclamp_max, 1024);
     }

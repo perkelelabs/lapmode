@@ -98,9 +98,9 @@ other_uclamp_max = 128
 other_nice = 19
 
 [profiles.balanced]
-# Daily Driver (default, clean GNOME top bar with no icon):
+# Daily Driver on battery (default, clean GNOME top bar with no icon):
 # Focused window gets full P-core turbo; background builds/VMs/tabs are capped to half the
-# E/LP-E island (e.g. 2 cores on 4P+4E) at <=1.6 GHz so your laptop stays cool in your lap.
+# E/LP-E island (e.g. 2 cores on 4P+4E) at <=1.6 GHz so your laptop stays cool & silent in your lap.
 # Use `lapmode -- <cmd>` or `lapmode turbo 5m` whenever you want a build to go full speed.
 turbo = true
 p_core_epp = "balance_performance"
@@ -114,6 +114,23 @@ other_cpus = "e-half"
 other_uclamp_min = 0
 other_uclamp_max = 256
 other_nice = 15
+
+[profiles.balanced-ac]
+# Balanced++ when plugged into AC power:
+# Unlocks all E/LP-E cores at <=2.4 GHz (2.5-3x faster background builds & VMs) while keeping
+# P-cores reserved for focused apps so fans stay quiet instead of roaring like full Performance.
+turbo = true
+p_core_epp = "balance_performance"
+e_core_epp = "balance_power"
+e_core_max_freq_mhz = 2400
+vip_cpus = "all"
+vip_uclamp_min = 768
+vip_uclamp_max = 1024
+vip_nice = -5
+other_cpus = "e"
+other_uclamp_min = 0
+other_uclamp_max = 512
+other_nice = 10
 
 [profiles.performance]
 # Full Send (GNOME gauge icon): all processes uncapped on all cores for builds and heavy loads.

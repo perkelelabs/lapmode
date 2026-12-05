@@ -499,12 +499,13 @@ fn run_status(config_path: &str) {
         }
     }
 
+    let on_ac = linux::is_on_ac_power();
     let effective_profile = if turbo_secs > 0 || full_leases > 0 {
         PowerProfile::Performance
     } else {
         base_profile
     };
-    let s = cfg.profile_settings(effective_profile);
+    let s = cfg.profile_settings_for(effective_profile, on_ac);
 
     if effective_profile != base_profile {
         println!(
@@ -512,6 +513,11 @@ fn run_status(config_path: &str) {
             base_profile.as_str(),
             turbo_secs,
             full_leases
+        );
+    } else if effective_profile == PowerProfile::Balanced && on_ac {
+        println!(
+            "Active profile : balanced (AC++, tuned: {})",
+            raw_profile
         );
     } else {
         println!(
@@ -792,6 +798,7 @@ struct AppliedPidStamp {
     num_threads: u32,
     class: ProcessClass,
     profile: PowerProfile,
+    on_ac: bool,
     idle_quiet: bool,
     bg_pool: CpuPool,
 }
@@ -1025,16 +1032,18 @@ fn handle_client(
             };
             let (avg5_w, _, _, _, _) = ctx.energy.avg_5m_watts();
             let avg5_mw = (avg5_w * 1000.0).round().max(0.0) as u64;
-            let bg_pool = overlays.effective_other_cpus(eff, cfg);
+            let on_ac = linux::is_on_ac_power();
+            let bg_pool = overlays.effective_other_cpus(eff, on_ac, cfg);
             let bg_cpus = format_cpu_list(topo.cpus_for_pool(bg_pool));
-            let lpe_max_mhz = overlays.effective_lpe_max_mhz(eff, cfg);
+            let lpe_max_mhz = overlays.effective_lpe_max_mhz(eff, on_ac, cfg);
             let has_override = overlays.bg_pool_override.is_some()
                 || overlays.lpe_max_mhz_override.is_some()
                 || overlays.turbo_override.is_some();
             let resp = format!(
-                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
                 eff.as_str(),
+                on_ac,
                 overlays.focus_active,
                 overlays.user_input_idle,
                 overlays.idle_media_keep,
@@ -1414,8 +1423,10 @@ fn reconcile_once(
         }
     }
 
+    let on_ac = linux::is_on_ac_power();
     let desired_sysfs = PolicyState::desired_sysfs(
         effective,
+        on_ac,
         idle_quiet,
         overlays.lpe_max_mhz_override,
         overlays.turbo_override,
@@ -1423,7 +1434,7 @@ fn reconcile_once(
         topo,
     );
     let sysfs_writes = linux::apply_sysfs(&desired_sysfs);
-    let eff_bg_pool = overlays.effective_other_cpus(effective, cfg);
+    let eff_bg_pool = overlays.effective_other_cpus(effective, on_ac, cfg);
 
     let classes = classify_processes(&procs, cfg, overlays);
 
@@ -1465,12 +1476,13 @@ fn reconcile_once(
             num_threads: p.num_threads,
             class,
             profile: effective,
+            on_ac,
             idle_quiet,
             bg_pool: eff_bg_pool,
         };
 
         // Fast path: skip walking `/proc/<pid>/task` completely if this PID's identity,
-        // thread count, classification, active profile, idle state, and BG pool are unchanged.
+        // thread count, classification, active profile, AC state, idle state, and BG pool are unchanged.
         if !do_prune_threads && ctx.applied_pids.get(&p.pid) == Some(&stamp) {
             continue;
         }
@@ -1485,6 +1497,7 @@ fn reconcile_once(
                 class,
                 t.nice,
                 effective,
+                on_ac,
                 idle_quiet,
                 overlays.bg_pool_override,
                 cfg,

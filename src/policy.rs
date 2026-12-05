@@ -107,21 +107,21 @@ impl RuntimeOverlays {
         !self.user_input_idle || self.idle_media_keep
     }
 
-    pub fn effective_other_cpus(&self, profile: PowerProfile, cfg: &Config) -> CpuPool {
+    pub fn effective_other_cpus(&self, profile: PowerProfile, on_ac: bool, cfg: &Config) -> CpuPool {
         if profile == PowerProfile::Performance {
             CpuPool::All
         } else {
             self.bg_pool_override
-                .unwrap_or(cfg.profile_settings(profile).other_cpus)
+                .unwrap_or(cfg.profile_settings_for(profile, on_ac).other_cpus)
         }
     }
 
-    pub fn effective_lpe_max_mhz(&self, profile: PowerProfile, cfg: &Config) -> u64 {
+    pub fn effective_lpe_max_mhz(&self, profile: PowerProfile, on_ac: bool, cfg: &Config) -> u64 {
         if profile == PowerProfile::Performance {
             0
         } else {
             self.lpe_max_mhz_override
-                .unwrap_or(cfg.profile_settings(profile).e_core_max_freq_mhz)
+                .unwrap_or(cfg.profile_settings_for(profile, on_ac).e_core_max_freq_mhz)
         }
     }
 
@@ -772,13 +772,14 @@ pub struct DesiredSysfs {
 impl PolicyState {
     pub fn desired_sysfs(
         profile: PowerProfile,
+        on_ac: bool,
         idle_quiet: bool,
         lpe_max_mhz_override: Option<u64>,
         turbo_override: Option<bool>,
         cfg: &Config,
         topo: &CpuTopology,
     ) -> DesiredSysfs {
-        let s = cfg.profile_settings(profile);
+        let s = cfg.profile_settings_for(profile, on_ac);
         let eff_lpe_mhz = if profile == PowerProfile::Performance {
             0
         } else {
@@ -819,11 +820,12 @@ impl PolicyState {
         class: ProcessClass,
         current_nice: i32,
         profile: PowerProfile,
+        on_ac: bool,
         idle_quiet: bool,
         bg_pool_override: Option<CpuPool>,
         cfg: &Config,
     ) -> Option<ThreadTarget> {
-        let s = cfg.profile_settings(profile);
+        let s = cfg.profile_settings_for(profile, on_ac);
 
         if class == ProcessClass::Exempt || profile == PowerProfile::Performance {
             if let Some(orig_nice) = self.original_nice.remove(&key) {
@@ -1218,25 +1220,34 @@ mod tests {
         let other = ThreadKey { tid: 400, starttime: 2 };
 
         let t_vip = st
-            .plan_thread(vip, ProcessClass::Vip, 0, PowerProfile::Balanced, false, None, &cfg)
+            .plan_thread(vip, ProcessClass::Vip, 0, PowerProfile::Balanced, false, false, None, &cfg)
             .unwrap();
         assert_eq!(t_vip.uclamp_min, 768);
         assert_eq!(t_vip.nice, Some(-5));
 
         let t_other = st
-            .plan_thread(other, ProcessClass::Other, 0, PowerProfile::Balanced, false, None, &cfg)
+            .plan_thread(other, ProcessClass::Other, 0, PowerProfile::Balanced, false, false, None, &cfg)
             .unwrap();
         assert_eq!(t_other.cpu_pool, CpuPool::EffHalf);
         assert_eq!(t_other.uclamp_max, 256);
         assert_eq!(t_other.nice, Some(15));
+
+        // On AC power in Balanced, background unlocks all LP-E cores (`Eff`) at higher uclamp
+        let t_other_ac = st
+            .plan_thread(other, ProcessClass::Other, 15, PowerProfile::Balanced, true, false, None, &cfg)
+            .unwrap();
+        assert_eq!(t_other_ac.cpu_pool, CpuPool::Eff);
+        assert_eq!(t_other_ac.uclamp_max, 512);
+        assert_eq!(t_other_ac.nice, Some(10));
 
         // Live BG pool override moves BG thread immediately without changing profile
         let t_other_1 = st
             .plan_thread(
                 other,
                 ProcessClass::Other,
-                15,
+                10,
                 PowerProfile::Balanced,
+                true,
                 false,
                 Some(CpuPool::EffSingle),
                 &cfg,
@@ -1245,11 +1256,11 @@ mod tests {
         assert_eq!(t_other_1.cpu_pool, CpuPool::EffSingle);
 
         let r_vip = st
-            .plan_thread(vip, ProcessClass::Vip, -5, PowerProfile::Performance, false, None, &cfg)
+            .plan_thread(vip, ProcessClass::Vip, -5, PowerProfile::Performance, false, false, None, &cfg)
             .unwrap();
         assert_eq!(r_vip.nice, Some(0));
         let r_other = st
-            .plan_thread(other, ProcessClass::Other, 15, PowerProfile::Performance, false, None, &cfg)
+            .plan_thread(other, ProcessClass::Other, 15, PowerProfile::Performance, false, false, None, &cfg)
             .unwrap();
         assert_eq!(r_other.cpu_pool, CpuPool::All);
         assert_eq!(r_other.nice, Some(0));
@@ -1265,7 +1276,7 @@ mod tests {
 
         // A child thread spawned while its parent had vip_nice = -5 must still demote to LP-E!
         let t_tab = st
-            .plan_thread(leaked_tab, ProcessClass::Other, -5, PowerProfile::Balanced, false, None, &cfg)
+            .plan_thread(leaked_tab, ProcessClass::Other, -5, PowerProfile::Balanced, false, false, None, &cfg)
             .expect("previously VIP -5 thread must be demoted when backgrounded");
         assert_eq!(t_tab.cpu_pool, CpuPool::EffHalf);
         assert_eq!(t_tab.uclamp_min, 0);
@@ -1274,7 +1285,7 @@ mod tests {
 
         // Genuine high-priority audio thread (nice -11) stays untouched
         assert!(
-            st.plan_thread(audio_thread, ProcessClass::Other, -11, PowerProfile::Balanced, false, None, &cfg)
+            st.plan_thread(audio_thread, ProcessClass::Other, -11, PowerProfile::Balanced, false, false, None, &cfg)
                 .is_none()
         );
     }
@@ -1283,7 +1294,7 @@ mod tests {
     fn desired_sysfs_and_compositor_uclamp_relax_during_idle_quiet() {
         let cfg = Config::default();
         let topo = sample_topo();
-        let sys_bal = PolicyState::desired_sysfs(PowerProfile::Balanced, false, None, None, &cfg, &topo);
+        let sys_bal = PolicyState::desired_sysfs(PowerProfile::Balanced, false, false, None, None, &cfg, &topo);
         assert!(!sys_bal.no_turbo);
         assert_eq!(
             sys_bal.per_cpu_epp,
@@ -1304,7 +1315,28 @@ mod tests {
             ]
         );
 
-        let sys_override = PolicyState::desired_sysfs(PowerProfile::Balanced, false, Some(1300), Some(false), &cfg, &topo);
+        let sys_bal_ac = PolicyState::desired_sysfs(PowerProfile::Balanced, true, false, None, None, &cfg, &topo);
+        assert!(!sys_bal_ac.no_turbo);
+        assert_eq!(
+            sys_bal_ac.per_cpu_epp,
+            vec![
+                (0, "balance_performance".into()),
+                (1, "balance_performance".into()),
+                (4, "balance_power".into()),
+                (5, "balance_power".into()),
+            ]
+        );
+        assert_eq!(
+            sys_bal_ac.per_cpu_max_khz,
+            vec![
+                (0, None),
+                (1, None),
+                (4, Some(2_400_000)),
+                (5, Some(2_400_000)),
+            ]
+        );
+
+        let sys_override = PolicyState::desired_sysfs(PowerProfile::Balanced, false, false, Some(1300), Some(false), &cfg, &topo);
         assert!(sys_override.no_turbo);
         assert_eq!(
             sys_override.per_cpu_max_khz,
@@ -1316,7 +1348,7 @@ mod tests {
             ]
         );
 
-        let sys_idle = PolicyState::desired_sysfs(PowerProfile::Balanced, true, None, None, &cfg, &topo);
+        let sys_idle = PolicyState::desired_sysfs(PowerProfile::Balanced, false, true, None, None, &cfg, &topo);
         assert!(sys_idle.no_turbo);
         assert_eq!(
             sys_idle.per_cpu_epp,
@@ -1332,17 +1364,17 @@ mod tests {
         let mut st = PolicyState::default();
         let comp = ThreadKey { tid: 700, starttime: 30 };
         let t_active = st
-            .plan_thread(comp, ProcessClass::Vip, 0, PowerProfile::Balanced, false, None, &cfg)
+            .plan_thread(comp, ProcessClass::Vip, 0, PowerProfile::Balanced, false, false, None, &cfg)
             .unwrap();
         assert_eq!(t_active.uclamp_min, 768);
         let t_idle = st
-            .plan_thread(comp, ProcessClass::Vip, -5, PowerProfile::Balanced, true, None, &cfg)
+            .plan_thread(comp, ProcessClass::Vip, -5, PowerProfile::Balanced, false, true, None, &cfg)
             .unwrap();
         assert_eq!(t_idle.cpu_pool, CpuPool::All);
         assert_eq!(t_idle.uclamp_min, 0);
         assert_eq!(t_idle.nice, Some(0));
 
-        let sys_eco = PolicyState::desired_sysfs(PowerProfile::PowerSaver, false, None, None, &cfg, &topo);
+        let sys_eco = PolicyState::desired_sysfs(PowerProfile::PowerSaver, false, false, None, None, &cfg, &topo);
         assert!(sys_eco.no_turbo);
         assert_eq!(
             sys_eco.per_cpu_max_khz,
@@ -1354,10 +1386,10 @@ mod tests {
             ]
         );
 
-        let sys_eco_turbo = PolicyState::desired_sysfs(PowerProfile::PowerSaver, false, None, Some(true), &cfg, &topo);
+        let sys_eco_turbo = PolicyState::desired_sysfs(PowerProfile::PowerSaver, false, false, None, Some(true), &cfg, &topo);
         assert!(!sys_eco_turbo.no_turbo);
 
-        let sys_perf = PolicyState::desired_sysfs(PowerProfile::Performance, false, Some(1000), None, &cfg, &topo);
+        let sys_perf = PolicyState::desired_sysfs(PowerProfile::Performance, true, false, Some(1000), None, &cfg, &topo);
         assert!(!sys_perf.no_turbo);
         assert_eq!(
             sys_perf.per_cpu_max_khz,

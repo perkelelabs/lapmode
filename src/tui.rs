@@ -530,6 +530,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
     let mut events: VecDeque<String> = VecDeque::with_capacity(14);
     let mut prev_focus: Option<String> = None;
     let mut prev_profile: Option<String> = None;
+    let mut prev_on_ac: Option<bool> = None;
     let mut prev_idle: Option<(bool, bool)> = None;
     let mut prev_boosted: BTreeSet<String> = BTreeSet::new();
     let mut initialized_boosted = false;
@@ -585,26 +586,32 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             .as_deref()
             .and_then(|j| extract_u64(j, "avg5_mw"))
             .unwrap_or(0);
+        let on_ac = live_json
+            .as_deref()
+            .map(|j| j.contains("\"on_ac\":true"))
+            .unwrap_or_else(linux::is_on_ac_power);
         let bg_pool_str = live_json
             .as_deref()
             .and_then(|j| extract_str(j, "bg_pool"))
             .unwrap_or_else(|| {
                 let pe = PowerProfile::parse_any(&eff_prof).unwrap_or(PowerProfile::Balanced);
-                cfg.profile_settings(pe).other_cpus.as_str().to_string()
+                cfg.profile_settings_for(pe, on_ac).other_cpus.as_str().to_string()
             });
         let bg_cpus_str = live_json
             .as_deref()
             .and_then(|j| extract_str(j, "bg_cpus"))
             .unwrap_or_else(|| {
                 let pe = PowerProfile::parse_any(&eff_prof).unwrap_or(PowerProfile::Balanced);
-                crate::topology::format_cpu_list(topo.cpus_for_pool(cfg.profile_settings(pe).other_cpus))
+                crate::topology::format_cpu_list(
+                    topo.cpus_for_pool(cfg.profile_settings_for(pe, on_ac).other_cpus),
+                )
             });
         let lpe_max_mhz = live_json
             .as_deref()
             .and_then(|j| extract_u64(j, "lpe_max_mhz"))
             .unwrap_or_else(|| {
                 let pe = PowerProfile::parse_any(&eff_prof).unwrap_or(PowerProfile::Balanced);
-                cfg.profile_settings(pe).e_core_max_freq_mhz
+                cfg.profile_settings_for(pe, on_ac).e_core_max_freq_mhz
             });
         let has_override = live_json
             .as_deref()
@@ -674,6 +681,18 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             );
         }
         prev_profile = Some(eff_prof.clone());
+
+        if let Some(prev_ac) = prev_on_ac
+            && prev_ac != on_ac
+        {
+            let msg = if on_ac {
+                format!("\x1b[2m{ts}\x1b[0m  \x1b[1;36m⚡ POWER  \x1b[0m  AC plugged in -> BG {bg_cpus_str} @ {lpe_max_mhz} MHz")
+            } else {
+                format!("\x1b[2m{ts}\x1b[0m  \x1b[1;32m🔋 POWER  \x1b[0m  On battery -> cool-lap BG {bg_cpus_str} @ {lpe_max_mhz} MHz")
+            };
+            push_event(&mut events, msg);
+        }
+        prev_on_ac = Some(on_ac);
 
         if let Some(pf) = &prev_focus
             && *pf != focused
@@ -773,6 +792,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         let prof_badge = match PowerProfile::parse_any(&eff_prof) {
             Some(PowerProfile::PowerSaver) => "\x1b[1;30;46m POWER-SAVER \x1b[0m",
             Some(PowerProfile::Performance) => "\x1b[1;37;41m PERFORMANCE \x1b[0m",
+            _ if on_ac => "\x1b[1;30;42m BALANCED AC++ \x1b[0m",
             _ => "\x1b[1;30;42m BALANCED \x1b[0m",
         };
         let turbo_str = match no_turbo {

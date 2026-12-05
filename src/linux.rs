@@ -415,6 +415,42 @@ pub fn set_ppd_profile(profile: PowerProfile) -> Result<(), String> {
     }
 }
 
+/// Returns true when mains/AC power is connected (or on a desktop with no battery).
+pub fn is_on_ac_power() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return false;
+    };
+    let mut saw_battery = false;
+    let mut bat_non_discharging = false;
+    for entry in entries.flatten() {
+        let base = entry.path();
+        let kind = fs::read_to_string(base.join("type"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if kind.eq_ignore_ascii_case("Mains") {
+            if fs::read_to_string(base.join("online"))
+                .map(|s| s.trim() == "1")
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        } else if kind.eq_ignore_ascii_case("Battery") {
+            saw_battery = true;
+            let st = fs::read_to_string(base.join("status"))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(st.as_str(), "charging" | "full" | "not charging") {
+                bat_non_discharging = true;
+            }
+        }
+    }
+    if !saw_battery {
+        true
+    } else {
+        bat_non_discharging
+    }
+}
+
 /// Read primary laptop battery telemetry from `/sys/class/power_supply/BAT*`.
 /// Supports both energy-reporting batteries (`energy_now`/`power_now`) and
 /// charge-reporting batteries (`charge_now`/`current_now` + `voltage_now`).
