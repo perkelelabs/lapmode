@@ -98,6 +98,8 @@ pub struct RuntimeOverlays {
     pub bg_pool_override: Option<CpuPool>,
     /// Live runtime override for LP-E max frequency in MHz (`LPE_MAX` command; `Some(0)` = uncapped).
     pub lpe_max_mhz_override: Option<u64>,
+    /// Live runtime override for CPU turbo boost (`TURBO_BOOST on|off` from `lapmode monitor`).
+    pub turbo_override: Option<bool>,
 }
 
 impl RuntimeOverlays {
@@ -126,6 +128,7 @@ impl RuntimeOverlays {
     pub fn clear_tuning_overrides(&mut self) {
         self.bg_pool_override = None;
         self.lpe_max_mhz_override = None;
+        self.turbo_override = None;
     }
 
     /// Update the currently focused window, moving the prior window into the grace window.
@@ -771,6 +774,7 @@ impl PolicyState {
         profile: PowerProfile,
         idle_quiet: bool,
         lpe_max_mhz_override: Option<u64>,
+        turbo_override: Option<bool>,
         cfg: &Config,
         topo: &CpuTopology,
     ) -> DesiredSysfs {
@@ -780,6 +784,7 @@ impl PolicyState {
         } else {
             lpe_max_mhz_override.unwrap_or(s.e_core_max_freq_mhz)
         };
+        let want_turbo = turbo_override.unwrap_or(s.turbo);
         let mut per_cpu_epp = Vec::with_capacity(topo.all_cpus.len());
         let mut per_cpu_max_khz = Vec::with_capacity(topo.all_cpus.len());
         for &cpu in &topo.all_cpus {
@@ -802,7 +807,7 @@ impl PolicyState {
             per_cpu_max_khz.push((cpu, max_khz));
         }
         DesiredSysfs {
-            no_turbo: !s.turbo || (idle_quiet && profile != PowerProfile::Performance),
+            no_turbo: !want_turbo || (idle_quiet && profile != PowerProfile::Performance),
             per_cpu_epp,
             per_cpu_max_khz,
         }
@@ -1278,7 +1283,7 @@ mod tests {
     fn desired_sysfs_and_compositor_uclamp_relax_during_idle_quiet() {
         let cfg = Config::default();
         let topo = sample_topo();
-        let sys_bal = PolicyState::desired_sysfs(PowerProfile::Balanced, false, None, &cfg, &topo);
+        let sys_bal = PolicyState::desired_sysfs(PowerProfile::Balanced, false, None, None, &cfg, &topo);
         assert!(!sys_bal.no_turbo);
         assert_eq!(
             sys_bal.per_cpu_epp,
@@ -1299,7 +1304,8 @@ mod tests {
             ]
         );
 
-        let sys_override = PolicyState::desired_sysfs(PowerProfile::Balanced, false, Some(1300), &cfg, &topo);
+        let sys_override = PolicyState::desired_sysfs(PowerProfile::Balanced, false, Some(1300), Some(false), &cfg, &topo);
+        assert!(sys_override.no_turbo);
         assert_eq!(
             sys_override.per_cpu_max_khz,
             vec![
@@ -1310,7 +1316,7 @@ mod tests {
             ]
         );
 
-        let sys_idle = PolicyState::desired_sysfs(PowerProfile::Balanced, true, None, &cfg, &topo);
+        let sys_idle = PolicyState::desired_sysfs(PowerProfile::Balanced, true, None, None, &cfg, &topo);
         assert!(sys_idle.no_turbo);
         assert_eq!(
             sys_idle.per_cpu_epp,
@@ -1336,7 +1342,7 @@ mod tests {
         assert_eq!(t_idle.uclamp_min, 0);
         assert_eq!(t_idle.nice, Some(0));
 
-        let sys_eco = PolicyState::desired_sysfs(PowerProfile::PowerSaver, false, None, &cfg, &topo);
+        let sys_eco = PolicyState::desired_sysfs(PowerProfile::PowerSaver, false, None, None, &cfg, &topo);
         assert!(sys_eco.no_turbo);
         assert_eq!(
             sys_eco.per_cpu_max_khz,
@@ -1348,7 +1354,10 @@ mod tests {
             ]
         );
 
-        let sys_perf = PolicyState::desired_sysfs(PowerProfile::Performance, false, Some(1000), &cfg, &topo);
+        let sys_eco_turbo = PolicyState::desired_sysfs(PowerProfile::PowerSaver, false, None, Some(true), &cfg, &topo);
+        assert!(!sys_eco_turbo.no_turbo);
+
+        let sys_perf = PolicyState::desired_sysfs(PowerProfile::Performance, false, Some(1000), None, &cfg, &topo);
         assert!(!sys_perf.no_turbo);
         assert_eq!(
             sys_perf.per_cpu_max_khz,

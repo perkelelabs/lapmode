@@ -1028,8 +1028,9 @@ fn handle_client(
             let bg_pool = overlays.effective_other_cpus(eff, cfg);
             let bg_cpus = format_cpu_list(topo.cpus_for_pool(bg_pool));
             let lpe_max_mhz = overlays.effective_lpe_max_mhz(eff, cfg);
-            let has_override =
-                overlays.bg_pool_override.is_some() || overlays.lpe_max_mhz_override.is_some();
+            let has_override = overlays.bg_pool_override.is_some()
+                || overlays.lpe_max_mhz_override.is_some()
+                || overlays.turbo_override.is_some();
             let resp = format!(
                 "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
@@ -1197,6 +1198,23 @@ fn handle_client(
             overlays.set_turbo_seconds(now, clamped);
             reconcile_once(cfg, overlays, topo, ctx, false);
             let _ = writeln!(stream, "OK {clamped}");
+        }
+        "TURBO_BOOST" => {
+            let Some(raw) = parts.get(1) else {
+                let _ = writeln!(stream, "ERR missing_state");
+                return;
+            };
+            match raw.to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" => overlays.turbo_override = Some(true),
+                "off" | "0" | "false" => overlays.turbo_override = Some(false),
+                "default" | "reset" => overlays.turbo_override = None,
+                _ => {
+                    let _ = writeln!(stream, "ERR bad_state");
+                    return;
+                }
+            }
+            reconcile_once(cfg, overlays, topo, ctx, false);
+            let _ = writeln!(stream, "OK {}", raw.to_ascii_lowercase());
         }
         "PROFILE" => {
             let Some(raw) = parts.get(1) else {
@@ -1400,6 +1418,7 @@ fn reconcile_once(
         effective,
         idle_quiet,
         overlays.lpe_max_mhz_override,
+        overlays.turbo_override,
         cfg,
         topo,
     );

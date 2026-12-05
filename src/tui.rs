@@ -1004,18 +1004,18 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
         writeln!(
             out,
-            "\x1b[2K  \x1b[1;36m[1]\x1b[0m Eco  \x1b[1;32m[2]\x1b[0m Bal  \x1b[1;31m[3]\x1b[0m Perf  |  \x1b[1;33m[b]\x1b[0m BG cores  \x1b[1;33m[f]\x1b[0m LP-E MHz  \x1b[1;36m[w]\x1b[0m Fan  \x1b[1;35m[t]\x1b[0m Turbo"
+            "\x1b[2K  \x1b[1;36m[1]\x1b[0m Eco  \x1b[1;32m[2]\x1b[0m Bal  \x1b[1;31m[3]\x1b[0m Perf  |  \x1b[1;33m[t]\x1b[0m Turbo  \x1b[1;33m[b]\x1b[0m BG cores  \x1b[1;33m[f]\x1b[0m LP-E MHz  \x1b[1;36m[w]\x1b[0m Fan"
         )?;
         if toast_ticks > 0 && !toast_msg.is_empty() {
             writeln!(
                 out,
-                "\x1b[2K  \x1b[1;36m-> {toast_msg}\x1b[0m   \x1b[2m([r] reset  [c] clear  [q] quit)\x1b[0m"
+                "\x1b[2K  \x1b[1;36m-> {toast_msg}\x1b[0m   \x1b[2m([s] 5m Full  [r] reset  [c] clear  [q] quit)\x1b[0m"
             )?;
             toast_ticks = toast_ticks.saturating_sub(1);
         } else {
             writeln!(
                 out,
-                "\x1b[2K  \x1b[2m[r] reset overrides & fan   [c] clear log   [q] quit\x1b[0m"
+                "\x1b[2K  \x1b[2m[s] 5m Full Send   [r] reset overrides & fan   [c] clear log   [q] quit\x1b[0m"
             )?;
         }
         out.flush()?;
@@ -1085,11 +1085,21 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                     acted = Some(msg);
                 }
                 b't' | b'T' => {
+                    let turn_off = no_turbo == Some(false);
+                    let cmd = if turn_off { "TURBO_BOOST off" } else { "TURBO_BOOST on" };
+                    let lbl = if turn_off {
+                        "CPU Turbo Boost -> OFF (stays in current mode)"
+                    } else {
+                        "CPU Turbo Boost -> ON (stays in current mode)"
+                    };
+                    acted = Some(send_tui_cmd(cmd, lbl));
+                }
+                b's' | b'S' => {
                     let cmd = if turbo_secs > 0 { "TURBO 0" } else { "TURBO 300" };
                     let lbl = if turbo_secs > 0 {
-                        "Full Send turbo OFF"
+                        "5m Full Send OFF"
                     } else {
-                        "Full Send turbo ON (5m)"
+                        "5m Full Send ON (all cores)"
                     };
                     acted = Some(send_tui_cmd(cmd, lbl));
                 }
