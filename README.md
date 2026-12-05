@@ -86,7 +86,7 @@ sudo ./uninstall.sh
 
 ## Overview Deck
 
-See [docs/perkele-labs-lapmode.pdf](docs/perkele-labs-lapmode.pdf) for the 5-slide product overview and real ThinkPad X1 Carbon Gen 14 telemetry.
+See [docs/perkele-labs-lapmode.pdf](docs/perkele-labs-lapmode.pdf) for the 6-slide product overview and real ThinkPad X1 Carbon Gen 14 telemetry.
 
 ## License
 

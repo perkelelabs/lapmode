@@ -800,8 +800,8 @@
       <div class="spec-strip-v">Focus-Follows-Power</div>
     </div>
     <div class="spec-strip-item">
-      <div class="spec-strip-k">TERMINAL AWARE</div>
-      <div class="spec-strip-v">Active PTY Only</div>
+      <div class="spec-strip-k">ENERGY</div>
+      <div class="spec-strip-v" style="color:#10D994;">RAPL + Per-App ETA</div>
     </div>
     <div class="spec-strip-item">
       <div class="spec-strip-k">ON-DEMAND</div>
@@ -889,7 +889,7 @@
 
   <div class="chrome-bot">
     <div><strong>PERKELE LABS</strong> // github.com/perkelelabs/lapmode</div>
-    <div>02 / 05</div>
+    <div>02 / 06</div>
   </div>
 </section>
 
@@ -991,7 +991,7 @@
 
   <div class="chrome-bot">
     <div><strong>Compositor agnostic:</strong> Bundled GNOME 46-51 bridge + <span class="mono-chip-dark">lapmode focus</span> hook for Sway, Hyprland, KDE</div>
-    <div>03 / 05</div>
+    <div>03 / 06</div>
   </div>
 </section>
 
@@ -1094,19 +1094,114 @@
 
   <div class="chrome-bot">
     <div><strong>Seamless rollback:</strong> Switching to Performance or stopping <span class="mono-chip-light">lapmode.service</span> restores every modified thread</div>
-    <div>04 / 05</div>
+    <div>04 / 06</div>
   </div>
 </section>
 
 <!-- ====================================================================== -->
-<!-- SLIDE 5: REAL SILICON PROOF & PERKELE LABS CLOSING                     -->
+<!-- SLIDE 5: BUILT-IN ENERGY MONITOR (lapmode energy)                      -->
+<!-- ====================================================================== -->
+<section class="slide slide-charcoal">
+  <div class="reg-grid-dark"></div>
+
+  <div class="chrome-top">
+    <div class="brand-mark"><span class="sq"></span> PERKELE LABS // LAPMODE</div>
+    <div>05 // ENERGY MONITOR</div>
+    <div>INTEL RAPL + PER-APP ATTRIBUTION</div>
+  </div>
+
+  <div class="s3-head">
+    <div>
+      <div class="s3-kicker">MACOS-STYLE ENERGY IMPACT &amp; BATTERY ETA FOR LINUX</div>
+      <div class="s3-title" style="font-size: 21.5pt;">See where every watt goes, and how long you have left.</div>
+    </div>
+    <span class="tag tag-emerald-dark" style="white-space: nowrap;">ZERO EXTRA /PROC READS</span>
+  </div>
+
+  <div class="s5-grid" style="margin: 3.5mm 0 2.5mm 0;">
+    <!-- Left: Simulated live lapmode energy terminal readout -->
+    <div class="term-box" style="font-size: 7.25pt; line-height: 1.44; padding: 3.8mm 4.4mm;"><span class="t-g">$</span> <span class="t-w">lapmode energy</span>
+<span class="t-d">Battery        :</span> <span class="t-w">71% Discharging</span> (41.48 / 58.03 Wh)
+<span class="t-d">Estimated left :</span> <span class="t-g">~4h 38m</span>  (@ 8.9 W 5m avg; 9.1 W right now)
+<span class="t-d">Full-charge est:</span> <span class="t-w">~6h 31m</span>  at this pace
+<span class="t-d">Since unplug   :</span> 1h 12m  (80% -&gt; 71%, -5.22 Wh, avg 8.4 W) -&gt; <span class="t-g">~4h 56m left</span>
+
+<span class="t-d">Power breakdown (5m avg):</span>
+  CPU Cores    :  <span class="t-r">1.45 W</span>   (Package total: 2.35 W)
+  iGPU/Uncore  :  <span class="t-c">0.62 W</span>   (SoC/Ring: 0.28 W)
+  DRAM         :  <span class="t-w">0.54 W</span>
+  Display/Rest :  <span class="t-g">6.01 W</span>   (screen, Wi-Fi, NVMe, chassis)
+
+<span class="t-d">Top energy consumers (this session, 1h 12m):</span>
+  <span class="t-d">APP                    LANE     AVG W  USED mWh   SHARE  CPU TIME (FG/BG)</span>
+  firefox                <span class="t-r">P+E</span>      1.12W    1344.0   38.4%  9m12s (6m40s/2m32s)
+  podman (containers)    <span class="t-g">LP-E</span>     0.58W     696.0   19.9%  11m04s (0s/11m04s)
+  agy                    <span class="t-r">P+E</span>      0.41W     492.0   14.1%  4m18s (2m50s/1m28s)
+  gnome-shell            <span class="t-r">P</span>        0.29W     348.0    9.9%  2m45s (2m45s/0s)
+  kukka                  <span class="t-r">P</span>        0.18W     216.0    6.2%  1m52s (1m52s/0s)
+
+<span class="t-d">Power history (48m, 79% -&gt; 71%, 6.8-11.4 W):</span>
+  <span class="t-g">▃▂▃▄▆▅▃▂▂▂▃▄▃▂▂▃▅▇▆▄▃▂▂▂▂▃▃▄▃▂▂▂▃▄▃▂▂▃▃▂▁▂▂▃▄▃▂▂</span></div>
+
+    <!-- Right: SVG Power Breakdown Bar + 3 Technical Highlights -->
+    <div class="s5-right">
+      <div class="cmd-card" style="padding: 4mm 4.5mm;">
+        <div class="pillar-num" style="margin-bottom: 2.2mm;">HARDWARE POWER ATTRIBUTION (RAPL + BAT0)</div>
+        <svg viewBox="0 0 340 84" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+          <!-- Stacked horizontal bar -->
+          <rect x="0" y="6" width="56" height="22" rx="3" fill="#E83828"/>
+          <rect x="59" y="6" width="26" height="22" rx="3" fill="#25A4E8"/>
+          <rect x="88" y="6" width="22" height="22" rx="3" fill="#A6ACB8"/>
+          <rect x="113" y="6" width="227" height="22" rx="3" fill="#10D994"/>
+
+          <!-- Legend -->
+          <g font-family="Liberation Mono, monospace" font-size="8.5">
+            <rect x="0" y="42" width="8" height="8" rx="1.5" fill="#E83828"/>
+            <text x="13" y="49" fill="#F8F7F4">CPU Cores (1.5W)</text>
+
+            <rect x="155" y="42" width="8" height="8" rx="1.5" fill="#25A4E8"/>
+            <text x="168" y="49" fill="#F8F7F4">iGPU/Uncore (0.6W)</text>
+
+            <rect x="0" y="62" width="8" height="8" rx="1.5" fill="#A6ACB8"/>
+            <text x="13" y="69" fill="#F8F7F4">DRAM (0.5W)</text>
+
+            <rect x="155" y="62" width="8" height="8" rx="1.5" fill="#10D994"/>
+            <text x="168" y="69" fill="#F8F7F4">Display &amp; Platform (6.0W)</text>
+          </g>
+        </svg>
+      </div>
+
+      <div class="cmd-card" style="padding: 3.6mm 4.5mm;">
+        <div class="pillar-num" style="color:var(--emerald-bright);">CALM, HONEST BATTERY ETA</div>
+        <div class="pillar-desc" style="margin-top:1.2mm;">
+          Computes smoothed <strong>5-minute rolling ETA</strong>, <strong>session-pace ETA since unplug</strong>, and <strong>projected full-charge life</strong> so one page load never makes your remaining time jump from 6h to 2h.
+        </div>
+      </div>
+
+      <div class="cmd-card" style="padding: 3.6mm 4.5mm;">
+        <div class="pillar-num" style="color:#54C2FF;">P-CORE VS LP-E WEIGHTED COST</div>
+        <div class="pillar-desc" style="margin-top:1.2mm;">
+          Because <span class="mono-chip-dark">lapmode</span> runs as root and already reads <span class="mono-chip-dark">/proc/pid/stat</span>, it splits live Intel RAPL microjoules across apps weighted by P vs LP-E lane, and persists 12h history in <span class="mono-chip-dark">/var/lib/lapmode/</span>.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="chrome-bot">
+    <div><strong>Also in <span class="mono-chip-dark">lapmode status</span>:</strong> Live battery % and smoothed ETA right alongside CPU MHz &amp; EPP</div>
+    <div>05 / 06</div>
+  </div>
+</section>
+
+<!-- ====================================================================== -->
+<!-- SLIDE 6: REAL SILICON PROOF & PERKELE LABS CLOSING                     -->
 <!-- ====================================================================== -->
 <section class="slide slide-dark">
   <div class="reg-grid-dark"></div>
 
   <div class="chrome-top">
     <div class="brand-mark"><span class="sq"></span> PERKELE LABS // LAPMODE</div>
-    <div>05 // TELEMETRY &amp; DEPLOY</div>
+    <div>06 // TELEMETRY &amp; DEPLOY</div>
     <div>THINKPAD X1 CARBON GEN 14</div>
   </div>
 
@@ -1174,7 +1269,7 @@ lapmode turbo 5m</div>
         <div class="closing-presents">PERKELE LABS PRESENTS // MIT OPEN SOURCE</div>
         <div class="closing-url">github.com/perkelelabs/lapmode</div>
         <div class="closing-sub">
-          Fast foreground. Cool lap. Long battery. Pure Rust + libc. 17 unit tests.
+          Fast foreground. Cool lap. Long battery. Pure Rust + libc. 20 unit tests.
         </div>
       </div>
     </div>
@@ -1182,7 +1277,7 @@ lapmode turbo 5m</div>
 
   <div class="chrome-bot">
     <div><strong>PERKELE LABS</strong> // Helsinki, Finland</div>
-    <div>05 / 05</div>
+    <div>06 / 06</div>
   </div>
 </section>
 
