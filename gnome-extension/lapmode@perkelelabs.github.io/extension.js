@@ -209,6 +209,7 @@ class LapmodePanelIndicator {
         const btn = new St.Button({
             label,
             style_class: 'lapmode-pill',
+            reactive: true,
             can_focus: true,
         });
         btn.connect('clicked', onClick);

@@ -1,7 +1,7 @@
 {
   "uuid": "lapmode@perkelelabs.github.io",
   "name": "lapmode",
-  "description": "Wayland focus bridge and minimal top-bar battery wattage / ETA indicator for lapmode.",
+  "description": "Wayland focus bridge and live top-bar monitor (watts, ETA, graphs, per-core bars, dual-fan & mode controls) for lapmode.",
   "shell-version": [
     "46",
     "47",
@@ -11,5 +11,5 @@
     "51"
   ],
   "url": "https://github.com/perkelelabs/lapmode",
-  "version-name": "0.2.0"
+  "version-name": "0.3.0"
 }
