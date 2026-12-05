@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::PowerProfile;
@@ -359,18 +360,27 @@ pub fn read_thermal_snapshot() -> ThermalSnapshot {
     }
     let mut fans = if !tp_fans.is_empty() { tp_fans } else { other_fans };
     fans.sort_by(|a, b| a.0.cmp(&b.0));
-    snap.fan_rpms = fans.into_iter().map(|(_, rpm)| rpm).collect();
+    snap.fan_rpms = fans
+        .into_iter()
+        .map(|(_, rpm)| if rpm == 65535 { 0 } else { rpm })
+        .collect();
 
     let dual_base = Path::new("/sys/kernel/lapmode_fan");
     if dual_base.join("fan1").exists() && dual_base.join("fan2").exists() {
         snap.dual_fan_available = true;
         snap.fan_control_enabled = true;
-        snap.fan1_level = fs::read_to_string(dual_base.join("fan1"))
+        let raw_f1 = fs::read_to_string(dual_base.join("fan1"))
             .ok()
             .map(|s| s.trim().to_string());
-        snap.fan2_level = fs::read_to_string(dual_base.join("fan2"))
+        let raw_f2 = fs::read_to_string(dual_base.join("fan2"))
             .ok()
             .map(|s| s.trim().to_string());
+        let (f1, f2) = fan_shadow()
+            .lock()
+            .map(|mut s| s.resolve(raw_f1.as_deref(), raw_f2.as_deref()))
+            .unwrap_or((raw_f1, raw_f2));
+        snap.fan1_level = f1;
+        snap.fan2_level = f2;
         if let (Some(f1), Some(f2)) = (&snap.fan1_level, &snap.fan2_level) {
             snap.fan_level = Some(if f1 == f2 {
                 f1.clone()
@@ -382,12 +392,12 @@ pub fn read_thermal_snapshot() -> ThermalSnapshot {
             if let Ok(r1) = fs::read_to_string(dual_base.join("fan1_rpm"))
                 && let Ok(v1) = r1.trim().parse::<u32>()
             {
-                snap.fan_rpms.push(v1);
+                snap.fan_rpms.push(if v1 == 65535 { 0 } else { v1 });
             }
             if let Ok(r2) = fs::read_to_string(dual_base.join("fan2_rpm"))
                 && let Ok(v2) = r2.trim().parse::<u32>()
             {
-                snap.fan_rpms.push(v2);
+                snap.fan_rpms.push(if v2 == 65535 { 0 } else { v2 });
             }
         }
     } else {
@@ -438,6 +448,73 @@ pub fn set_thinkpad_fan_level(level: &str) -> Result<(), String> {
         .map_err(|e| format!("write /proc/acpi/ibm/fan failed: {e}"))
 }
 
+/// Pure per-fan target shadow state for ThinkPad dual-fan ECs whose `0x2F` readback
+/// echoes only the last written byte regardless of `0x31` bit 0.
+///
+/// Automatically resyncs when:
+/// - The kernel module already reports distinct `(raw_f1, raw_f2)` values, or
+/// - An external writer (BIOS suspend/resume or `thinkpad_acpi`) changes `0x2F` away from
+///   `last_written`.
+#[derive(Debug, Clone, Default)]
+struct FanLevelShadow {
+    fan1: Option<String>,
+    fan2: Option<String>,
+    last_written: Option<String>,
+}
+
+impl FanLevelShadow {
+    fn record_write(&mut self, fan_idx: u8, level: &str) {
+        if self.fan1.is_none() {
+            self.fan1 = Some("auto".to_string());
+        }
+        if self.fan2.is_none() {
+            self.fan2 = Some("auto".to_string());
+        }
+        match fan_idx {
+            1 => self.fan1 = Some(level.to_string()),
+            2 => self.fan2 = Some(level.to_string()),
+            _ => {}
+        }
+        self.last_written = Some(level.to_string());
+    }
+
+    fn resolve(
+        &mut self,
+        raw_f1: Option<&str>,
+        raw_f2: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        let (Some(r1), Some(r2)) = (raw_f1, raw_f2) else {
+            return (
+                raw_f1.map(str::to_string).or_else(|| self.fan1.clone()),
+                raw_f2.map(str::to_string).or_else(|| self.fan2.clone()),
+            );
+        };
+        if r1 != r2 {
+            // Kernel module already tracks per-fan state natively.
+            self.fan1 = Some(r1.to_string());
+            self.fan2 = Some(r2.to_string());
+            return (self.fan1.clone(), self.fan2.clone());
+        }
+        if self.last_written.as_deref() == Some(r1)
+            && self.fan1.is_some()
+            && self.fan2.is_some()
+        {
+            // Raw EC readback is echoing our last write; return the latched targets.
+            return (self.fan1.clone(), self.fan2.clone());
+        }
+        // External change (e.g. BIOS resume or thinkpad_acpi reset to auto).
+        self.fan1 = Some(r1.to_string());
+        self.fan2 = Some(r2.to_string());
+        self.last_written = None;
+        (self.fan1.clone(), self.fan2.clone())
+    }
+}
+
+fn fan_shadow() -> &'static Mutex<FanLevelShadow> {
+    static SHADOW: OnceLock<Mutex<FanLevelShadow>> = OnceLock::new();
+    SHADOW.get_or_init(|| Mutex::new(FanLevelShadow::default()))
+}
+
 /// Set Fan 1 and Fan 2 levels independently via `/sys/kernel/lapmode_fan` when loaded,
 /// or fall back to single-register `/proc/acpi/ibm/fan` when both levels match.
 pub fn set_dual_fan_levels(f1: &str, f2: &str) -> Result<(), String> {
@@ -447,8 +524,14 @@ pub fn set_dual_fan_levels(f1: &str, f2: &str) -> Result<(), String> {
     let p1 = dual_base.join("fan1");
     let p2 = dual_base.join("fan2");
     if p1.exists() && p2.exists() {
-        fs::write(&p2, format!("{n2}\n")).map_err(|e| format!("write fan2 failed: {e}"))?;
         fs::write(&p1, format!("{n1}\n")).map_err(|e| format!("write fan1 failed: {e}"))?;
+        if let Ok(mut sh) = fan_shadow().lock() {
+            sh.record_write(1, &n1);
+        }
+        fs::write(&p2, format!("{n2}\n")).map_err(|e| format!("write fan2 failed: {e}"))?;
+        if let Ok(mut sh) = fan_shadow().lock() {
+            sh.record_write(2, &n2);
+        }
         return Ok(());
     }
     if n1 == n2 {
@@ -468,7 +551,11 @@ pub fn set_single_fan_level(fan_idx: u8, level: &str) -> Result<(), String> {
     if !path.exists() {
         return Err("dual_fan_unavailable".to_string());
     }
-    fs::write(path, format!("{norm}\n")).map_err(|e| format!("write fan{fan_idx} failed: {e}"))
+    fs::write(path, format!("{norm}\n")).map_err(|e| format!("write fan{fan_idx} failed: {e}"))?;
+    if let Ok(mut sh) = fan_shadow().lock() {
+        sh.record_write(fan_idx, &norm);
+    }
+    Ok(())
 }
 
 /// Switch GNOME / `tuned-ppd` active power profile via UPower PowerProfiles D-Bus API.
@@ -1667,5 +1754,50 @@ B: KEY=17fffffffffffff ffffffffffffffff ffffffffffffffff fffffffffffffffe
         for bad in ["", "8", "-1", "disengaged", "full-speed", "0x40", "1; rm"] {
             assert!(validate_fan_level(bad).is_err(), "must reject '{bad}'");
         }
+    }
+
+    #[test]
+    fn fan_level_shadow_handles_thinkpad_ec_echo_and_external_resets() {
+        let mut sh = FanLevelShadow::default();
+
+        // Initial EC state auto/auto
+        assert_eq!(
+            sh.resolve(Some("auto"), Some("auto")),
+            (Some("auto".into()), Some("auto".into()))
+        );
+
+        // Set Fan 1 = 0, Fan 2 = 1; raw EC echoes last written ("1", "1")
+        sh.record_write(1, "0");
+        sh.record_write(2, "1");
+        assert_eq!(
+            sh.resolve(Some("1"), Some("1")),
+            (Some("0".into()), Some("1".into()))
+        );
+
+        // Update only Fan 1 -> 2; raw EC echoes ("2", "2"), Fan 2 stays "1"
+        sh.record_write(1, "2");
+        assert_eq!(
+            sh.resolve(Some("2"), Some("2")),
+            (Some("2".into()), Some("1".into()))
+        );
+
+        // Update only Fan 2 -> 0; raw EC echoes ("0", "0"), Fan 1 stays "2"
+        sh.record_write(2, "0");
+        assert_eq!(
+            sh.resolve(Some("0"), Some("0")),
+            (Some("2".into()), Some("0".into()))
+        );
+
+        // External BIOS suspend/resume resets EC to ("auto", "auto") != last_written ("0")
+        assert_eq!(
+            sh.resolve(Some("auto"), Some("auto")),
+            (Some("auto".into()), Some("auto".into()))
+        );
+
+        // Native kmod shadow reporting distinct ("0", "1") is trusted directly
+        assert_eq!(
+            sh.resolve(Some("0"), Some("1")),
+            (Some("0".into()), Some("1".into()))
+        );
     }
 }

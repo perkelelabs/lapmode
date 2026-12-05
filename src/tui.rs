@@ -870,8 +870,16 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         let pkg_s = fmt_temp(therm.pkg_temp_c, 50.0, 68.0);
         let skin_s = fmt_temp(therm.skin_temp_c, 40.0, 46.0);
         let wifi_s = fmt_temp(therm.wifi_temp_c, 52.0, 62.0);
-        let f1_lvl = therm.fan1_level.as_deref().unwrap_or("auto");
-        let f2_lvl = therm.fan2_level.as_deref().unwrap_or("auto");
+        let daemon_f1 = live_json.as_deref().and_then(|j| extract_str(j, "fan1_level"));
+        let daemon_f2 = live_json.as_deref().and_then(|j| extract_str(j, "fan2_level"));
+        let f1_lvl = daemon_f1
+            .as_deref()
+            .or(therm.fan1_level.as_deref())
+            .unwrap_or("auto");
+        let f2_lvl = daemon_f2
+            .as_deref()
+            .or(therm.fan2_level.as_deref())
+            .unwrap_or("auto");
         let fmt_lvl = |l: &str| {
             if l == "auto" {
                 "\x1b[2m[A]\x1b[0m".to_string()
@@ -1407,9 +1415,11 @@ mod tests {
 
     #[test]
     fn status_json_extractors_parse_live_daemon_payload() {
-        let json = r#"{"base_profile":"balanced","effective_profile":"balanced","on_ac":true,"pkg_mw":4820,"pkg_now_mw":6150,"bat_status":"AC (Not charging)","bg_pool":"e","bg_cpus":"4-7","lpe_max_mhz":2400,"vip_patterns":["dev.kukka.kukka","kukka"]}"#;
+        let json = r#"{"base_profile":"balanced","effective_profile":"balanced","on_ac":true,"pkg_mw":4820,"pkg_now_mw":6150,"bat_status":"AC (Not charging)","fan1_level":"0","fan2_level":"1","bg_pool":"e","bg_cpus":"4-7","lpe_max_mhz":2400,"vip_patterns":["dev.kukka.kukka","kukka"]}"#;
         assert_eq!(extract_str(json, "effective_profile").as_deref(), Some("balanced"));
         assert_eq!(extract_str(json, "bat_status").as_deref(), Some("AC (Not charging)"));
+        assert_eq!(extract_str(json, "fan1_level").as_deref(), Some("0"));
+        assert_eq!(extract_str(json, "fan2_level").as_deref(), Some("1"));
         assert_eq!(extract_str(json, "bg_cpus").as_deref(), Some("4-7"));
         assert_eq!(extract_u64(json, "pkg_now_mw"), Some(6150));
         assert_eq!(extract_u64(json, "lpe_max_mhz"), Some(2400));

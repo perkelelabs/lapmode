@@ -25,6 +25,17 @@
 static DEFINE_MUTEX(lapmode_fan_lock);
 static struct kobject *lapmode_fan_kobj;
 
+/*
+ * ThinkPad dual-fan ECs (e.g. X1 Carbon Gen 14 N4OHT43W) latch separate targets
+ * per fan when writing 0x2F under 0x31 bit 0, but reading 0x2F always echoes
+ * the last byte written regardless of 0x31 bit 0. Shadow both per-fan targets
+ * and resync automatically if an external writer (BIOS resume / thinkpad_acpi)
+ * changes 0x2F away from last_ec_ctrl.
+ */
+static u8 fan_target[2] = { EC_FAN_AUTO, EC_FAN_AUTO };
+static u8 last_ec_ctrl = EC_FAN_AUTO;
+static bool shadow_valid;
+
 static int select_fan(int fan)
 {
 	u8 val;
@@ -43,14 +54,20 @@ static int select_fan(int fan)
 
 static int read_fan_reg(int fan, u8 *out)
 {
+	u8 raw = 0;
 	int rc;
 
 	mutex_lock(&lapmode_fan_lock);
-	rc = select_fan(fan);
-	if (!rc)
-		rc = ec_read(EC_REG_FAN_CTRL, out);
-	if (fan == 2)
-		select_fan(1);
+	rc = ec_read(EC_REG_FAN_CTRL, &raw);
+	if (!rc) {
+		if (!shadow_valid || raw != last_ec_ctrl) {
+			fan_target[0] = raw;
+			fan_target[1] = raw;
+			last_ec_ctrl = raw;
+			shadow_valid = true;
+		}
+		*out = fan_target[fan == 2 ? 1 : 0];
+	}
 	mutex_unlock(&lapmode_fan_lock);
 
 	return rc;
@@ -64,6 +81,15 @@ static int write_fan_reg(int fan, u8 val)
 	rc = select_fan(fan);
 	if (!rc)
 		rc = ec_write(EC_REG_FAN_CTRL, val);
+	if (!rc) {
+		if (!shadow_valid) {
+			fan_target[0] = EC_FAN_AUTO;
+			fan_target[1] = EC_FAN_AUTO;
+			shadow_valid = true;
+		}
+		fan_target[fan == 2 ? 1 : 0] = val;
+		last_ec_ctrl = val;
+	}
 	if (fan == 2)
 		select_fan(1);
 	mutex_unlock(&lapmode_fan_lock);
@@ -86,8 +112,12 @@ static int read_fan_rpm(int fan, unsigned int *rpm)
 		select_fan(1);
 	mutex_unlock(&lapmode_fan_lock);
 
-	if (!rc)
-		*rpm = ((unsigned int)hi << 8) | lo;
+	if (!rc) {
+		unsigned int raw = ((unsigned int)hi << 8) | lo;
+
+		/* EC transiently reports 0xFFFF while a stopped fan spins up. */
+		*rpm = (raw == 0xffff) ? 0 : raw;
+	}
 
 	return rc;
 }
@@ -203,7 +233,17 @@ static const struct attribute_group lapmode_fan_group = {
 
 static int __init lapmode_fan_init(void)
 {
+	u8 raw = EC_FAN_AUTO;
 	int rc;
+
+	mutex_lock(&lapmode_fan_lock);
+	if (ec_read(EC_REG_FAN_CTRL, &raw) == 0) {
+		fan_target[0] = raw;
+		fan_target[1] = raw;
+		last_ec_ctrl = raw;
+		shadow_valid = true;
+	}
+	mutex_unlock(&lapmode_fan_lock);
 
 	lapmode_fan_kobj = kobject_create_and_add("lapmode_fan", kernel_kobj);
 	if (!lapmode_fan_kobj)
@@ -221,8 +261,8 @@ static int __init lapmode_fan_init(void)
 
 static void __exit lapmode_fan_exit(void)
 {
-	write_fan_reg(2, EC_FAN_AUTO);
 	write_fan_reg(1, EC_FAN_AUTO);
+	write_fan_reg(2, EC_FAN_AUTO);
 
 	sysfs_remove_group(lapmode_fan_kobj, &lapmode_fan_group);
 	kobject_put(lapmode_fan_kobj);
