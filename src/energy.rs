@@ -716,6 +716,128 @@ fn sparkline(values: &[f64]) -> String {
         .collect()
 }
 
+/// Rolling time-bucketed telemetry history for TUI and GNOME Shell sparklines.
+///
+/// Averages incoming live samples into fixed `bucket_secs` (10s) windows so graphs
+/// scroll smoothly over 8 minutes (`48 * 10s`) instead of racing across on every tick.
+#[derive(Debug, Clone)]
+pub struct TelemetryHistory {
+    bucket_secs: u64,
+    max_buckets: usize,
+    power_dw: VecDeque<u16>,
+    pkg_c: VecDeque<u16>,
+    skin_c: VecDeque<u16>,
+    cur_bucket: Option<u64>,
+    power_sum: u64,
+    power_cnt: u32,
+    pkg_sum: u64,
+    pkg_cnt: u32,
+    skin_sum: u64,
+    skin_cnt: u32,
+}
+
+impl Default for TelemetryHistory {
+    fn default() -> Self {
+        Self::new(10, 48)
+    }
+}
+
+impl TelemetryHistory {
+    pub fn new(bucket_secs: u64, max_buckets: usize) -> Self {
+        Self {
+            bucket_secs: bucket_secs.max(1),
+            max_buckets: max_buckets.max(2),
+            power_dw: VecDeque::new(),
+            pkg_c: VecDeque::new(),
+            skin_c: VecDeque::new(),
+            cur_bucket: None,
+            power_sum: 0,
+            power_cnt: 0,
+            pkg_sum: 0,
+            pkg_cnt: 0,
+            skin_sum: 0,
+            skin_cnt: 0,
+        }
+    }
+
+    pub fn bucket_secs(&self) -> u64 {
+        self.bucket_secs
+    }
+
+    pub fn push(&mut self, unix_ts: u64, power_w: Option<f64>, pkg_c: Option<f64>, skin_c: Option<f64>) {
+        let bucket = unix_ts / self.bucket_secs;
+        if let Some(prev) = self.cur_bucket
+            && bucket != prev
+        {
+            self.flush_current();
+        }
+        self.cur_bucket = Some(bucket);
+
+        if let Some(w) = power_w
+            && w > 0.05
+        {
+            self.power_sum += (w * 10.0).round().clamp(0.0, u16::MAX as f64) as u64;
+            self.power_cnt += 1;
+        }
+        if let Some(t) = pkg_c
+            && t > 0.0
+        {
+            self.pkg_sum += t.round().clamp(0.0, u16::MAX as f64) as u64;
+            self.pkg_cnt += 1;
+        }
+        if let Some(t) = skin_c
+            && t > 0.0
+        {
+            self.skin_sum += t.round().clamp(0.0, u16::MAX as f64) as u64;
+            self.skin_cnt += 1;
+        }
+    }
+
+    fn flush_current(&mut self) {
+        let limit = self.max_buckets.saturating_sub(1);
+        if self.power_cnt > 0 {
+            self.power_dw.push_back((self.power_sum / self.power_cnt as u64) as u16);
+            while self.power_dw.len() > limit {
+                self.power_dw.pop_front();
+            }
+        }
+        if self.pkg_cnt > 0 {
+            self.pkg_c.push_back((self.pkg_sum / self.pkg_cnt as u64) as u16);
+            while self.pkg_c.len() > limit {
+                self.pkg_c.pop_front();
+            }
+        }
+        if self.skin_cnt > 0 {
+            self.skin_c.push_back((self.skin_sum / self.skin_cnt as u64) as u16);
+            while self.skin_c.len() > limit {
+                self.skin_c.pop_front();
+            }
+        }
+        self.power_sum = 0;
+        self.power_cnt = 0;
+        self.pkg_sum = 0;
+        self.pkg_cnt = 0;
+        self.skin_sum = 0;
+        self.skin_cnt = 0;
+    }
+
+    pub fn snapshot(&self) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+        let mut p: Vec<u16> = self.power_dw.iter().copied().collect();
+        if self.power_cnt > 0 {
+            p.push((self.power_sum / self.power_cnt as u64) as u16);
+        }
+        let mut t: Vec<u16> = self.pkg_c.iter().copied().collect();
+        if self.pkg_cnt > 0 {
+            t.push((self.pkg_sum / self.pkg_cnt as u64) as u16);
+        }
+        let mut s: Vec<u16> = self.skin_c.iter().copied().collect();
+        if self.skin_cnt > 0 {
+            s.push((self.skin_sum / self.skin_cnt as u64) as u16);
+        }
+        (p, t, s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,5 +944,32 @@ mod tests {
         assert_eq!(format_duration(3661), "1h 01m");
         assert_eq!(format_duration(125), "2m");
         assert_eq!(format_duration(42), "42s");
+    }
+
+    #[test]
+    fn telemetry_history_buckets_by_10s_averages_in_bucket_and_caps_at_max() {
+        let mut h = TelemetryHistory::new(10, 4);
+
+        // Multiple samples within bucket 100 (t=1000..1009) average into a single bar
+        h.push(1001, Some(6.0), Some(48.0), Some(38.0));
+        h.push(1005, Some(8.0), Some(52.0), Some(40.0));
+        let (p, t, s) = h.snapshot();
+        assert_eq!(p, vec![70]); // 7.0W average in tenths
+        assert_eq!(t, vec![50]);
+        assert_eq!(s, vec![39]);
+
+        // Crossing into buckets 101..105 finalizes previous bars and caps total at 4
+        for step in 1..=5u64 {
+            h.push(
+                1000 + step * 10,
+                Some(10.0 + step as f64),
+                Some(50.0 + step as f64),
+                Some(40.0 + step as f64),
+            );
+        }
+        let (p2, t2, s2) = h.snapshot();
+        assert_eq!(p2, vec![120, 130, 140, 150]);
+        assert_eq!(t2, vec![52, 53, 54, 55]);
+        assert_eq!(s2, vec![42, 43, 44, 45]);
     }
 }

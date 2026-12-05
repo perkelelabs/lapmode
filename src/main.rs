@@ -16,7 +16,9 @@ use std::process::{self, Command};
 use std::time::{Duration, Instant};
 
 use config::{Config, PowerProfile, VipOverrides, normalize_vip_pattern, parse_duration_secs};
-use energy::{BatteryStatus, EnergyTracker, app_group_name, format_duration, rapl_delta_uj};
+use energy::{
+    BatteryStatus, EnergyTracker, TelemetryHistory, app_group_name, format_duration, rapl_delta_uj,
+};
 use linux::{EventWatcher, InputIdleMonitor, ProcScanCache, WakeEvent};
 use policy::{FocusTarget, PolicyState, ProcessClass, RuntimeOverlays, ThreadKey, classify_processes};
 use topology::{CpuPool, CpuTopology, format_cpu_list};
@@ -823,6 +825,7 @@ struct DaemonCtx {
     last_rapl_pkg_max_uj: Option<u64>,
     last_rapl_ts: Option<Instant>,
     last_pkg_now_mw: u64,
+    telemetry: TelemetryHistory,
     last_p_apps: Vec<String>,
     last_e_apps: Vec<String>,
 }
@@ -889,6 +892,7 @@ fn run_daemon(config_path: &str) {
         last_rapl_pkg_max_uj: None,
         last_rapl_ts: None,
         last_pkg_now_mw: 0,
+        telemetry: TelemetryHistory::default(),
         last_p_apps: Vec::new(),
         last_e_apps: Vec::new(),
     };
@@ -1181,6 +1185,23 @@ fn handle_client(
                 .collect();
 
             let on_ac = linux::is_on_ac_power();
+            let graph_w = if now_w > 0.1 {
+                Some(now_w)
+            } else if pkg_now_mw > 50 {
+                Some(pkg_now_mw as f64 / 1000.0)
+            } else {
+                None
+            };
+            ctx.telemetry.push(
+                linux::unix_now_secs(),
+                graph_w,
+                therm.pkg_temp_c,
+                therm.skin_temp_c,
+            );
+            let (hist_p, hist_t, hist_s) = ctx.telemetry.snapshot();
+            let join_u16 = |v: &[u16]| -> String {
+                v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")
+            };
             let bg_pool = overlays.effective_other_cpus(eff, on_ac, cfg);
             let bg_cpus = format_cpu_list(topo.cpus_for_pool(bg_pool));
             let lpe_max_mhz = overlays.effective_lpe_max_mhz(eff, on_ac, cfg);
@@ -1188,7 +1209,7 @@ fn handle_client(
                 || overlays.lpe_max_mhz_override.is_some()
                 || overlays.turbo_override.is_some();
             let resp = format!(
-                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"pkg_now_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"pkg_now_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"hist_step_secs\":{},\"hist_power_dw\":[{}],\"hist_pkg_c\":[{}],\"hist_skin_c\":[{}],\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
                 eff.as_str(),
                 on_ac,
@@ -1222,6 +1243,10 @@ fn handle_client(
                 overlays.turbo_remaining_secs(now),
                 overlays.full_lease_pids.len(),
                 overlays.boosted_pids.len(),
+                ctx.telemetry.bucket_secs(),
+                join_u16(&hist_p),
+                join_u16(&hist_t),
+                join_u16(&hist_s),
                 cpus_json.join(","),
                 p_apps_json.join(","),
                 e_apps_json.join(","),
@@ -1674,7 +1699,36 @@ fn reconcile_once(
     if unix_ts > ctx.last_energy_ts {
         let bat = linux::read_battery_sample();
         let rapl = linux::read_rapl_sample();
+        if let (Some(prev_ts), Some(cur_uj)) = (ctx.last_rapl_ts, rapl.package_uj) {
+            let dt = now.duration_since(prev_ts).as_secs_f64();
+            if dt >= 0.3 && dt <= 60.0 {
+                let d_uj = rapl_delta_uj(
+                    ctx.last_rapl_pkg_uj,
+                    Some(cur_uj),
+                    rapl.package_max_uj.or(ctx.last_rapl_pkg_max_uj),
+                );
+                if d_uj > 0 {
+                    ctx.last_pkg_now_mw = ((d_uj as f64 / dt) / 1000.0).round() as u64;
+                }
+            }
+        }
+        if rapl.package_uj.is_some() {
+            ctx.last_rapl_pkg_uj = rapl.package_uj;
+            ctx.last_rapl_pkg_max_uj = rapl.package_max_uj;
+            ctx.last_rapl_ts = Some(now);
+        }
         ctx.energy.record_sample(unix_ts, bat, rapl, &procs, &classes);
+        // Keep 8-minute rolling sparkline history warm in the background
+        let therm_bg = linux::read_thermal_snapshot();
+        let bat_w = bat.power_now_uw as f64 / 1_000_000.0;
+        let bg_w = if bat_w > 0.1 {
+            Some(bat_w)
+        } else if ctx.last_pkg_now_mw > 50 {
+            Some(ctx.last_pkg_now_mw as f64 / 1000.0)
+        } else {
+            None
+        };
+        ctx.telemetry.push(unix_ts, bg_w, therm_bg.pkg_temp_c, therm_bg.skin_temp_c);
         ctx.last_energy_ts = unix_ts;
         if now.duration_since(ctx.last_history_save) >= Duration::from_secs(120) {
             save_energy_history(&ctx.energy);

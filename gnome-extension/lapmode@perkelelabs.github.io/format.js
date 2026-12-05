@@ -1,7 +1,7 @@
 // Pure, GNOME-Shell-free formatting helpers for the lapmode panel indicator & popover.
 // Unit-tested directly via `gjs -m tests/test_gnome_format.js`.
 
-export const GRAPH_LEN = 28;
+export const GRAPH_LEN = 36;
 const SPARK_BARS = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 export function formatDurationShort(secs) {
@@ -18,15 +18,16 @@ export function formatDurationShort(secs) {
 export function makeSpark(arr, unit, len = GRAPH_LEN) {
     if (!arr.length)
         return {bars: '·'.padEnd(len, ' '), range: ''};
+    const slice = arr.length > len ? arr.slice(arr.length - len) : arr;
     let min = Infinity;
     let max = -Infinity;
-    for (const v of arr) {
+    for (const v of slice) {
         if (v < min) min = v;
         if (v > max) max = v;
     }
     const span = Math.max(max - min, 1.0);
     let bars = '';
-    for (const v of arr) {
+    for (const v of slice) {
         const idx = Math.max(0, Math.min(7, Math.round(((v - min) / span) * 7)));
         bars += SPARK_BARS[idx];
     }
@@ -35,6 +36,24 @@ export function makeSpark(arr, unit, len = GRAPH_LEN) {
         ? `(${min.toFixed(1)}-${max.toFixed(1)}W)`
         : `(${Math.round(min)}-${Math.round(max)}°C)`;
     return {bars, range};
+}
+
+/**
+ * Resolve sparkline series from daemon 10s-bucketed history when present,
+ * falling back to local samples when talking to an older daemon.
+ */
+export function resolveGraphSeries(st, fallbackArr, kind, len = GRAPH_LEN) {
+    const key = kind === 'power'
+        ? 'hist_power_dw'
+        : (kind === 'pkg' ? 'hist_pkg_c' : 'hist_skin_c');
+    const raw = st && Array.isArray(st[key]) ? st[key] : null;
+    if (raw && raw.length > 0) {
+        const scaled = kind === 'power'
+            ? raw.map(dw => Number(dw) / 10.0)
+            : raw.map(v => Number(v));
+        return scaled.length > len ? scaled.slice(scaled.length - len) : scaled;
+    }
+    return fallbackArr.length > len ? fallbackArr.slice(fallbackArr.length - len) : fallbackArr;
 }
 
 export function makeCpuBar(pct, width = 6) {

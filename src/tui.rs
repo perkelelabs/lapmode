@@ -504,6 +504,23 @@ fn extract_arr(json: &str, key: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+fn extract_u16_arr(json: &str, key: &str) -> Option<Vec<u16>> {
+    let pat = format!("\"{key}\":[");
+    let start = json.find(&pat)? + pat.len();
+    let end = json[start..].find(']')?;
+    let inner = json[start..start + end].trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for tok in inner.split(',') {
+        if let Ok(v) = tok.trim().parse::<u16>() {
+            out.push(v);
+        }
+    }
+    Some(out)
+}
+
 struct AltScreenGuard;
 
 impl AltScreenGuard {
@@ -535,9 +552,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
     let mut prev_boosted: BTreeSet<String> = BTreeSet::new();
     let mut initialized_boosted = false;
     let mut prev_turbo: u64 = 0;
-    let mut power_hist: VecDeque<f64> = VecDeque::with_capacity(44);
-    let mut pkg_temp_hist: VecDeque<f64> = VecDeque::with_capacity(44);
-    let mut skin_temp_hist: VecDeque<f64> = VecDeque::with_capacity(44);
+    let mut local_hist = crate::energy::TelemetryHistory::default();
     let mut prev_cpu_stat = linux::read_per_cpu_stat();
     let mut proc_cache = linux::ProcScanCache::default();
     let mut tick_count: u64 = 0;
@@ -770,24 +785,35 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         let bat_now_w = bat.power_now_uw as f64 / 1_000_000.0;
         let pkg_now_w = pkg_now_mw as f64 / 1000.0;
         let (now_w, using_pkg_w, p_label) = resolve_monitor_power(bat_now_w, pkg_now_w);
-        if now_w > 0.05 {
-            power_hist.push_back(now_w);
-            while power_hist.len() > 40 {
-                power_hist.pop_front();
-            }
-        }
-        if let Some(pkg_c) = therm.pkg_temp_c {
-            pkg_temp_hist.push_back(pkg_c);
-            while pkg_temp_hist.len() > 40 {
-                pkg_temp_hist.pop_front();
-            }
-        }
-        if let Some(skin_c) = therm.skin_temp_c {
-            skin_temp_hist.push_back(skin_c);
-            while skin_temp_hist.len() > 40 {
-                skin_temp_hist.pop_front();
-            }
-        }
+        local_hist.push(
+            now_ts,
+            if now_w > 0.05 { Some(now_w) } else { None },
+            therm.pkg_temp_c,
+            therm.skin_temp_c,
+        );
+        let hist_step_secs = live_json
+            .as_deref()
+            .and_then(|j| extract_u64(j, "hist_step_secs"))
+            .unwrap_or_else(|| local_hist.bucket_secs());
+        let (local_p, local_t, local_s) = local_hist.snapshot();
+        let hist_p_raw = live_json
+            .as_deref()
+            .and_then(|j| extract_u16_arr(j, "hist_power_dw"))
+            .filter(|v| !v.is_empty())
+            .unwrap_or(local_p);
+        let hist_t_raw = live_json
+            .as_deref()
+            .and_then(|j| extract_u16_arr(j, "hist_pkg_c"))
+            .filter(|v| !v.is_empty())
+            .unwrap_or(local_t);
+        let hist_s_raw = live_json
+            .as_deref()
+            .and_then(|j| extract_u16_arr(j, "hist_skin_c"))
+            .filter(|v| !v.is_empty())
+            .unwrap_or(local_s);
+        let power_hist: Vec<f64> = hist_p_raw.iter().map(|&dw| dw as f64 / 10.0).collect();
+        let pkg_temp_hist: Vec<f64> = hist_t_raw.iter().map(|&c| c as f64).collect();
+        let skin_temp_hist: Vec<f64> = hist_s_raw.iter().map(|&c| c as f64).collect();
         let cpus = linux::read_cpu_runtime_status(topo);
         let cur_cpu_stat = linux::read_per_cpu_stat();
         let no_turbo = linux::read_no_turbo();
@@ -920,7 +946,12 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             "\x1b[2K  BG lane: \x1b[1;32mcpus {bg_cpus_str}\x1b[0m (\x1b[32m{bg_pool_str}\x1b[0m)  |  LP-E cap: \x1b[1m{lpe_cap_str}\x1b[0m{ov_tag}"
         )?;
 
-        // Live rolling graphs: Power (W) and Temperature (pkg / skin C)
+        // Live rolling graphs: 48 buckets * hist_step_secs (default 8m @ 10s/bar)
+        let span_mins = (48 * hist_step_secs) / 60;
+        writeln!(
+            out,
+            "\x1b[2K\x1b[2m── HISTORY ({span_mins}m, {hist_step_secs}s/bar) ────────────────────────────────────────────────────\x1b[0m"
+        )?;
         let (p_spark, p_range) = spark_with_range(&power_hist, "W");
         let p_col = if now_w >= 14.0 {
             "\x1b[31m"
@@ -931,7 +962,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         };
         writeln!(
             out,
-            "\x1b[2K  {p_label}: {p_col}{p_spark:<40}\x1b[0m  \x1b[1m{now_w:4.1}W\x1b[0m \x1b[2m{p_range}\x1b[0m"
+            "\x1b[2K  {p_label}: {p_col}{p_spark:<48}\x1b[0m \x1b[1m{now_w:4.1}W\x1b[0m \x1b[2m{p_range}\x1b[0m"
         )?;
         let (t_spark, t_range) = spark_with_range(&pkg_temp_hist, "C");
         let pkg_now = therm.pkg_temp_c.unwrap_or(0.0);
@@ -953,11 +984,11 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         };
         writeln!(
             out,
-            "\x1b[2K  CPU °C : {t_col}{t_spark:<40}\x1b[0m  \x1b[1m{pkg_now:4.0}°C\x1b[0m \x1b[2m{t_range}\x1b[0m"
+            "\x1b[2K  CPU °C : {t_col}{t_spark:<48}\x1b[0m \x1b[1m{pkg_now:4.0}°C\x1b[0m \x1b[2m{t_range}\x1b[0m"
         )?;
         writeln!(
             out,
-            "\x1b[2K  Skin°C : {s_col}{s_spark:<40}\x1b[0m  \x1b[1m{skin_now:4.0}°C\x1b[0m \x1b[2m{s_range}\x1b[0m"
+            "\x1b[2K  Skin°C : {s_col}{s_spark:<48}\x1b[0m \x1b[1m{skin_now:4.0}°C\x1b[0m \x1b[2m{s_range}\x1b[0m"
         )?;
 
         writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
@@ -1055,7 +1086,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         }
         out.flush()?;
 
-        if let Some(key) = wait_key_timeout(600) {
+        if let Some(key) = wait_key_timeout(1000) {
             let mut acted: Option<String> = None;
             match key {
                 b'q' | b'Q' | 3 | 27 => break,
@@ -1278,7 +1309,7 @@ fn fmt_temp(val: Option<f64>, warn: f64, hot: f64) -> String {
     }
 }
 
-fn spark_with_range(values: &VecDeque<f64>, unit: &str) -> (String, String) {
+fn spark_with_range(values: &[f64], unit: &str) -> (String, String) {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     if values.is_empty() {
         return ("·".to_string(), String::new());
@@ -1415,7 +1446,7 @@ mod tests {
 
     #[test]
     fn status_json_extractors_parse_live_daemon_payload() {
-        let json = r#"{"base_profile":"balanced","effective_profile":"balanced","on_ac":true,"pkg_mw":4820,"pkg_now_mw":6150,"bat_status":"AC (Not charging)","fan1_level":"0","fan2_level":"1","bg_pool":"e","bg_cpus":"4-7","lpe_max_mhz":2400,"vip_patterns":["dev.kukka.kukka","kukka"]}"#;
+        let json = r#"{"base_profile":"balanced","effective_profile":"balanced","on_ac":true,"pkg_mw":4820,"pkg_now_mw":6150,"bat_status":"AC (Not charging)","fan1_level":"0","fan2_level":"1","bg_pool":"e","bg_cpus":"4-7","lpe_max_mhz":2400,"hist_step_secs":10,"hist_power_dw":[52,61,74],"hist_pkg_c":[46,48,50],"vip_patterns":["dev.kukka.kukka","kukka"]}"#;
         assert_eq!(extract_str(json, "effective_profile").as_deref(), Some("balanced"));
         assert_eq!(extract_str(json, "bat_status").as_deref(), Some("AC (Not charging)"));
         assert_eq!(extract_str(json, "fan1_level").as_deref(), Some("0"));
@@ -1423,6 +1454,9 @@ mod tests {
         assert_eq!(extract_str(json, "bg_cpus").as_deref(), Some("4-7"));
         assert_eq!(extract_u64(json, "pkg_now_mw"), Some(6150));
         assert_eq!(extract_u64(json, "lpe_max_mhz"), Some(2400));
+        assert_eq!(extract_u64(json, "hist_step_secs"), Some(10));
+        assert_eq!(extract_u16_arr(json, "hist_power_dw"), Some(vec![52, 61, 74]));
+        assert_eq!(extract_u16_arr(json, "hist_pkg_c"), Some(vec![46, 48, 50]));
         assert_eq!(
             extract_arr(json, "vip_patterns"),
             Some(vec!["dev.kukka.kukka".into(), "kukka".into()])
@@ -1431,16 +1465,16 @@ mod tests {
 
     #[test]
     fn sparkline_with_range_handles_empty_flat_and_varying_series() {
-        let mut q = VecDeque::new();
+        let mut q: Vec<f64> = Vec::new();
         assert_eq!(spark_with_range(&q, "W"), ("·".into(), "".into()));
 
-        q.push_back(7.0);
-        q.push_back(7.0);
+        q.push(7.0);
+        q.push(7.0);
         let (s_flat, r_flat) = spark_with_range(&q, "W");
         assert_eq!(s_flat.chars().count(), 2);
         assert_eq!(r_flat, "(7.0-7.0W)");
 
-        q.push_back(14.0);
+        q.push(14.0);
         let (s_var, r_var) = spark_with_range(&q, "W");
         assert_eq!(s_var.chars().next(), Some('▁'));
         assert_eq!(s_var.chars().last(), Some('█'));

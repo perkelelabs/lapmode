@@ -1,8 +1,10 @@
 import {
+    GRAPH_LEN,
     computePanelDisplay,
     formatDurationShort,
     makeCpuBar,
     makeSpark,
+    resolveGraphSeries,
 } from '../gnome-extension/lapmode@perkelelabs.github.io/format.js';
 
 function assert(cond, msg) {
@@ -115,4 +117,26 @@ const sp = makeSpark([5.0, 10.0], 'W', 4);
 assertEq(sp.bars, '▁█  ', 'spark padded');
 assertEq(sp.range, '(5.0-10.0W)', 'spark range');
 
-print('ALL GNOME FORMAT TESTS PASSED (6 suites, exhaustive status matrix OK)');
+// 7. Daemon-backed 10s-bucketed history resolution & slicing
+{
+    assertEq(GRAPH_LEN, 36, 'popover graph width is 36 bars (6m @ 10s)');
+    const st = {
+        hist_power_dw: [50, 62, 74, 88],
+        hist_pkg_c: [45, 48, 52, 55],
+        hist_skin_c: [38, 39, 40, 41],
+    };
+    const p = resolveGraphSeries(st, [1.0], 'power', 3);
+    assertEq(p.length, 3, 'sliced to requested length');
+    assert(Math.abs(p[0] - 6.2) < 0.01 && Math.abs(p[2] - 8.8) < 0.01, 'power scaled from tenths of watt');
+
+    const t = resolveGraphSeries(st, [99], 'pkg', 4);
+    assertEq(t[0], 45, 'pkg history from daemon');
+    assertEq(t[3], 55, 'pkg latest from daemon');
+
+    // Fallback when talking to older daemon without hist_* fields
+    const fb = resolveGraphSeries({}, [4.5, 5.5], 'power', 4);
+    assertEq(fb.length, 2, 'fallback used when daemon has no hist_power_dw');
+    assert(Math.abs(fb[1] - 5.5) < 0.01, 'fallback preserves local values');
+}
+
+print('ALL GNOME FORMAT TESTS PASSED (7 suites, exhaustive status matrix OK)');
