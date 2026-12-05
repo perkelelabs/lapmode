@@ -16,7 +16,7 @@ use std::process::{self, Command};
 use std::time::{Duration, Instant};
 
 use config::{Config, PowerProfile, VipOverrides, normalize_vip_pattern, parse_duration_secs};
-use energy::{BatteryStatus, EnergyTracker, format_duration};
+use energy::{BatteryStatus, EnergyTracker, app_group_name, format_duration};
 use linux::{EventWatcher, InputIdleMonitor, ProcScanCache, WakeEvent};
 use policy::{FocusTarget, PolicyState, ProcessClass, RuntimeOverlays, ThreadKey, classify_processes};
 use topology::{CpuPool, CpuTopology, format_cpu_list};
@@ -816,6 +816,11 @@ struct DaemonCtx {
     last_energy_ts: u64,
     last_history_save: Instant,
     manual_fan_override: bool,
+    last_cpu_stat: HashMap<usize, (u64, u64)>,
+    last_cpu_stat_ts: Option<Instant>,
+    last_cpu_busy: HashMap<usize, u8>,
+    last_p_apps: Vec<String>,
+    last_e_apps: Vec<String>,
 }
 
 fn run_daemon(config_path: &str) {
@@ -873,6 +878,11 @@ fn run_daemon(config_path: &str) {
         last_energy_ts: 0,
         last_history_save: Instant::now(),
         manual_fan_override: false,
+        last_cpu_stat: linux::read_per_cpu_stat(),
+        last_cpu_stat_ts: Some(Instant::now()),
+        last_cpu_busy: HashMap::new(),
+        last_p_apps: Vec::new(),
+        last_e_apps: Vec::new(),
     };
     let mut settle_deadline: Option<Instant> = None;
 
@@ -1030,8 +1040,9 @@ fn handle_client(
                 Some(lbl) => format!("\"{}\"", json_escape(&lbl)),
                 None => "null".to_string(),
             };
-            let (avg5_w, _, _, _, _) = ctx.energy.avg_5m_watts();
+            let (avg5_w, avg5_pkg_w, _, _, _) = ctx.energy.avg_5m_watts();
             let avg5_mw = (avg5_w * 1000.0).round().max(0.0) as u64;
+            let pkg_mw = (avg5_pkg_w * 1000.0).round().max(0.0) as u64;
             let bat = linux::read_battery_sample();
             let bat_st = bat.status.unwrap_or(BatteryStatus::Unknown);
             let bat_now_mw = bat.power_now_uw / 1000;
@@ -1061,7 +1072,66 @@ fn handle_client(
             let therm = linux::read_thermal_snapshot();
             let pkg_temp_c = therm.pkg_temp_c.map(|c| c.round() as i64).unwrap_or(0);
             let skin_temp_c = therm.skin_temp_c.map(|c| c.round() as i64).unwrap_or(0);
+            let wifi_temp_c = therm.wifi_temp_c.map(|c| c.round() as i64).unwrap_or(0);
             let fan_rpm = therm.fan_rpms.iter().copied().max().unwrap_or(0);
+            let fan_rpms_json: Vec<String> = therm.fan_rpms.iter().map(|r| r.to_string()).collect();
+            let fan_level_json = match &therm.fan_level {
+                Some(l) => format!("\"{}\"", json_escape(l)),
+                None => "null".to_string(),
+            };
+            let no_turbo = linux::read_no_turbo().unwrap_or(false);
+
+            // Refresh per-CPU C0 busy% (at most once per 400ms to keep samples smooth)
+            if ctx
+                .last_cpu_stat_ts
+                .is_none_or(|ts| now.duration_since(ts) >= Duration::from_millis(400))
+            {
+                let cur_stat = linux::read_per_cpu_stat();
+                for (&cid, &(t2, i2)) in &cur_stat {
+                    if let Some(&(t1, i1)) = ctx.last_cpu_stat.get(&cid) {
+                        let dt = t2.saturating_sub(t1);
+                        let di = i2.saturating_sub(i1);
+                        let pct = if dt > 0 {
+                            ((dt.saturating_sub(di) as f64 / dt as f64) * 100.0)
+                                .round()
+                                .clamp(0.0, 100.0) as u8
+                        } else {
+                            0
+                        };
+                        ctx.last_cpu_busy.insert(cid, pct);
+                    }
+                }
+                ctx.last_cpu_stat = cur_stat;
+                ctx.last_cpu_stat_ts = Some(now);
+            }
+            let cpu_rt = linux::read_cpu_runtime_status(topo);
+            let cpus_json: Vec<String> = cpu_rt
+                .iter()
+                .map(|c| {
+                    let kind = if topo.is_hybrid && topo.eff_cpus.contains(&c.id) {
+                        "E"
+                    } else {
+                        "P"
+                    };
+                    let busy = ctx.last_cpu_busy.get(&c.id).copied().unwrap_or(0);
+                    let mhz = c.cur_freq_khz.unwrap_or(0) / 1000;
+                    let max_mhz = c.max_freq_khz.unwrap_or(0) / 1000;
+                    format!(
+                        "{{\"id\":{},\"kind\":\"{}\",\"busy\":{},\"mhz\":{},\"max\":{}}}",
+                        c.id, kind, busy, mhz, max_mhz
+                    )
+                })
+                .collect();
+            let p_apps_json: Vec<String> = ctx
+                .last_p_apps
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect();
+            let e_apps_json: Vec<String> = ctx
+                .last_e_apps
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect();
 
             let on_ac = linux::is_on_ac_power();
             let bg_pool = overlays.effective_other_cpus(eff, on_ac, cfg);
@@ -1071,15 +1141,17 @@ fn handle_client(
                 || overlays.lpe_max_mhz_override.is_some()
                 || overlays.turbo_override.is_some();
             let resp = format!(
-                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"fan_rpm\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
                 eff.as_str(),
                 on_ac,
+                no_turbo,
                 overlays.focus_active,
                 overlays.user_input_idle,
                 overlays.idle_media_keep,
                 focused_json,
                 avg5_mw,
+                pkg_mw,
                 bat.present,
                 bat.capacity_pct,
                 bat_st.as_str(),
@@ -1087,7 +1159,11 @@ fn handle_client(
                 bat_eta_secs,
                 pkg_temp_c,
                 skin_temp_c,
+                wifi_temp_c,
                 fan_rpm,
+                fan_rpms_json.join(","),
+                fan_level_json,
+                therm.fan_control_enabled,
                 bg_pool.as_str(),
                 json_escape(&bg_cpus),
                 lpe_max_mhz,
@@ -1095,6 +1171,9 @@ fn handle_client(
                 overlays.turbo_remaining_secs(now),
                 overlays.full_lease_pids.len(),
                 overlays.boosted_pids.len(),
+                cpus_json.join(","),
+                p_apps_json.join(","),
+                e_apps_json.join(","),
                 always_json.join(","),
                 vip_json.join(","),
             );
@@ -1476,6 +1555,49 @@ fn reconcile_once(
     let eff_bg_pool = overlays.effective_other_cpus(effective, on_ac, cfg);
 
     let classes = classify_processes(&procs, cfg, overlays);
+
+    // Cache clean P-core / LP-E app lists for zero-overhead STATUS / GNOME monitor queries
+    {
+        let mut p_groups: BTreeMap<String, usize> = BTreeMap::new();
+        let mut e_groups: BTreeMap<String, usize> = BTreeMap::new();
+        let is_perf = effective == PowerProfile::Performance;
+        for p in &procs {
+            if p.is_kernel_thread {
+                continue;
+            }
+            let name = app_group_name(p);
+            if tui::is_noise_app(&name, cfg) {
+                continue;
+            }
+            match classes.get(&p.pid).copied().unwrap_or(ProcessClass::Exempt) {
+                ProcessClass::Vip => {
+                    *p_groups.entry(name).or_default() += 1;
+                }
+                ProcessClass::Other => {
+                    if is_perf {
+                        *p_groups.entry(name).or_default() += 1;
+                    } else {
+                        *e_groups.entry(name).or_default() += 1;
+                    }
+                }
+                ProcessClass::Exempt => {}
+            }
+        }
+        let fmt_groups = |map: BTreeMap<String, usize>, limit: usize| -> Vec<String> {
+            let mut out: Vec<String> = map
+                .into_iter()
+                .map(|(k, v)| if v > 1 { format!("{k}({v})") } else { k })
+                .collect();
+            if out.len() > limit {
+                let extra = out.len() - limit;
+                out.truncate(limit);
+                out.push(format!("+{extra}"));
+            }
+            out
+        };
+        ctx.last_p_apps = fmt_groups(p_groups, 6);
+        ctx.last_e_apps = fmt_groups(e_groups, 6);
+    }
 
     // Record battery + RAPL + per-app CPU energy (at most once per second)
     let unix_ts = linux::unix_now_secs();

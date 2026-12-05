@@ -11,7 +11,10 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 const SOCKET_PATH = '/run/lapmode/control.sock';
 const INPUT_IDLE_MS = 10000;
-const STATUS_POLL_SEC = 3;
+const CLOSED_POLL_SEC = 3;
+const OPEN_POLL_SEC = 1;
+const GRAPH_LEN = 28;
+const SPARK_BARS = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 function sanitizeToken(raw) {
     if (!raw)
@@ -65,6 +68,33 @@ function formatDurationShort(secs) {
     if (h > 0)
         return `${h}h ${m}m`;
     return `${m}m`;
+}
+
+function makeSpark(arr, unit) {
+    if (!arr.length)
+        return {bars: '·'.padEnd(GRAPH_LEN, ' '), range: ''};
+    let min = Infinity;
+    let max = -Infinity;
+    for (const v of arr) {
+        if (v < min) min = v;
+        if (v > max) max = v;
+    }
+    const span = Math.max(max - min, 1.0);
+    let bars = '';
+    for (const v of arr) {
+        const idx = Math.max(0, Math.min(7, Math.round(((v - min) / span) * 7)));
+        bars += SPARK_BARS[idx];
+    }
+    bars = bars.padEnd(GRAPH_LEN, ' ');
+    const range = unit === 'W'
+        ? `(${min.toFixed(1)}-${max.toFixed(1)}W)`
+        : `(${Math.round(min)}-${Math.round(max)}°C)`;
+    return {bars, range};
+}
+
+function makeCpuBar(pct, width = 6) {
+    const filled = Math.max(0, Math.min(width, Math.round((pct / 100) * width)));
+    return '█'.repeat(filled) + '░'.repeat(width - filled);
 }
 
 function sendCommandAsync(payload, cancellable, callback = null) {
@@ -122,90 +152,265 @@ class LapmodePanelIndicator {
     constructor(cancellable) {
         this._cancellable = cancellable;
         this._timerId = 0;
+        this._isOpen = false;
         this._lastStatus = null;
+        this._powerHist = [];
+        this._pkgHist = [];
+        this._skinHist = [];
+        this._buttons = {};
 
-        this.button = new PanelMenu.Button(0.0, 'lapmode', false);
+        this.button = new PanelMenu.Button(0.5, 'lapmode', false);
         this.menu = this.button.menu;
 
-        const box = new St.BoxLayout({
+        const panelBox = new St.BoxLayout({
             style_class: 'panel-status-menu-box lapmode-box',
         });
 
+        this._icon = new St.Icon({
+            icon_name: 'power-profile-balanced-symbolic',
+            style_class: 'system-status-icon lapmode-icon',
+        });
+
         this._label = new St.Label({
-            text: '',
+            text: 'lapmode',
             y_align: Clutter.ActorAlign.CENTER,
             style_class: 'lapmode-label',
         });
 
-        box.add_child(this._label);
-        this.button.add_child(box);
+        panelBox.add_child(this._icon);
+        panelBox.add_child(this._label);
+        this.button.add_child(panelBox);
 
-        this._headerItem = new PopupMenu.PopupMenuItem('lapmode: connecting...', {
-            reactive: false,
-            can_focus: false,
-        });
-        this._headerItem.label.add_style_class_name('lapmode-header');
-        this.menu.addMenuItem(this._headerItem);
-
-        this._batteryItem = new PopupMenu.PopupMenuItem('', {
-            reactive: false,
-            can_focus: false,
-        });
-        this._batteryItem.label.add_style_class_name('lapmode-detail');
-        this.menu.addMenuItem(this._batteryItem);
-
-        this._thermalItem = new PopupMenu.PopupMenuItem('', {
-            reactive: false,
-            can_focus: false,
-        });
-        this._thermalItem.label.add_style_class_name('lapmode-detail');
-        this.menu.addMenuItem(this._thermalItem);
-
-        this._laneItem = new PopupMenu.PopupMenuItem('', {
-            reactive: false,
-            can_focus: false,
-        });
-        this._laneItem.label.add_style_class_name('lapmode-detail');
-        this.menu.addMenuItem(this._laneItem);
-
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-
-        this._ecoItem = new PopupMenu.PopupMenuItem('Power Saver (Eco)');
-        this._ecoItem.connect('activate', () => this._runAction('PROFILE power-saver'));
-        this.menu.addMenuItem(this._ecoItem);
-
-        this._balItem = new PopupMenu.PopupMenuItem('Balanced');
-        this._balItem.connect('activate', () => this._runAction('PROFILE balanced'));
-        this.menu.addMenuItem(this._balItem);
-
-        this._perfItem = new PopupMenu.PopupMenuItem('Performance (Full Send)');
-        this._perfItem.connect('activate', () => this._runAction('PROFILE performance'));
-        this.menu.addMenuItem(this._perfItem);
-
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-
-        this._turboItem = new PopupMenu.PopupMenuItem('5m Full Send Turbo');
-        this._turboItem.connect('activate', () => {
-            const active = (this._lastStatus?.turbo_remaining_secs || 0) > 0;
-            this._runAction(active ? 'TURBO 0' : 'TURBO 300');
-        });
-        this.menu.addMenuItem(this._turboItem);
+        this._buildMenu();
 
         this._menuOpenId = this.menu.connect('open-state-changed', (_menu, isOpen) => {
+            this._isOpen = isOpen;
+            this._rescheduleTimer();
             if (isOpen)
                 this.refresh();
         });
 
         this.refresh();
-        this._timerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, STATUS_POLL_SEC, () => {
+        this._rescheduleTimer();
+    }
+
+    _addContainerRow(child) {
+        const item = new PopupMenu.PopupBaseMenuItem({
+            reactive: false,
+            can_focus: false,
+            style_class: 'lapmode-popover-item',
+        });
+        item.add_child(child);
+        this.menu.addMenuItem(item);
+        return item;
+    }
+
+    _makePill(label, onClick) {
+        const btn = new St.Button({
+            label,
+            style_class: 'lapmode-pill',
+            can_focus: true,
+        });
+        btn.connect('clicked', onClick);
+        return btn;
+    }
+
+    _buildMenu() {
+        // Header row: title + mode badge + turbo
+        const hdrBox = new St.BoxLayout({style_class: 'lapmode-header-row', x_expand: true});
+        this._headerTitle = new St.Label({
+            text: 'lapmode',
+            y_align: Clutter.ActorAlign.CENTER,
+            style_class: 'lapmode-header',
+        });
+        this._modeBadge = new St.Label({
+            text: 'BALANCED',
+            y_align: Clutter.ActorAlign.CENTER,
+            style_class: 'lapmode-badge',
+        });
+        this._turboBadge = new St.Label({
+            text: 'turbo:ON',
+            y_align: Clutter.ActorAlign.CENTER,
+            x_expand: true,
+            x_align: Clutter.ActorAlign.END,
+            style_class: 'lapmode-mono-dim',
+        });
+        hdrBox.add_child(this._headerTitle);
+        hdrBox.add_child(this._modeBadge);
+        hdrBox.add_child(this._turboBadge);
+        this._addContainerRow(hdrBox);
+
+        // Telemetry lines
+        this._batLine = new St.Label({text: 'Connecting...', style_class: 'lapmode-detail'});
+        this._addContainerRow(this._batLine);
+
+        this._thermLine = new St.Label({text: '', style_class: 'lapmode-detail'});
+        this._addContainerRow(this._thermLine);
+
+        this._laneLine = new St.Label({text: '', style_class: 'lapmode-mono-dim'});
+        this._addContainerRow(this._laneLine);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        // Live rolling graphs
+        this._powerGraphLbl = new St.Label({text: 'Power  ·', style_class: 'lapmode-graph-power'});
+        this._addContainerRow(this._powerGraphLbl);
+
+        this._cpuGraphLbl = new St.Label({text: 'CPU °C ·', style_class: 'lapmode-graph-cpu'});
+        this._addContainerRow(this._cpuGraphLbl);
+
+        this._skinGraphLbl = new St.Label({text: 'Skin°C ·', style_class: 'lapmode-graph-skin'});
+        this._addContainerRow(this._skinGraphLbl);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        // Live per-CPU bars (2 columns: P-cores left, LP-E right)
+        this._cpuHeaderLbl = new St.Label({
+            text: 'P-CORES [0-3]              LP-E [4-7]',
+            style_class: 'lapmode-mono-dim',
+        });
+        this._addContainerRow(this._cpuHeaderLbl);
+
+        this._cpuRowLabels = [];
+        for (let i = 0; i < 4; i++) {
+            const lbl = new St.Label({text: '', style_class: 'lapmode-mono'});
+            this._addContainerRow(lbl);
+            this._cpuRowLabels.push(lbl);
+        }
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        // Active apps
+        this._pAppsLbl = new St.Label({text: '▲ P-CORE: -', style_class: 'lapmode-pcore-txt'});
+        this._addContainerRow(this._pAppsLbl);
+        this._eAppsLbl = new St.Label({text: '▼ LP-E  : -', style_class: 'lapmode-ecore-txt'});
+        this._addContainerRow(this._eAppsLbl);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        // Controls row 1: Modes
+        const modeRow = new St.BoxLayout({style_class: 'lapmode-ctrl-row'});
+        modeRow.add_child(new St.Label({text: 'Mode', y_align: Clutter.ActorAlign.CENTER, style_class: 'lapmode-ctrl-label'}));
+        this._buttons.eco = this._makePill('Eco', () => this._runAction('PROFILE power-saver', 'Mode -> Power Saver'));
+        this._buttons.bal = this._makePill('Balanced', () => this._runAction('PROFILE balanced', 'Mode -> Balanced'));
+        this._buttons.perf = this._makePill('Perf', () => this._runAction('PROFILE performance', 'Mode -> Performance'));
+        modeRow.add_child(this._buttons.eco);
+        modeRow.add_child(this._buttons.bal);
+        modeRow.add_child(this._buttons.perf);
+        this._addContainerRow(modeRow);
+
+        // Controls row 2: CPU Turbo & 5m Full Send
+        const boostRow = new St.BoxLayout({style_class: 'lapmode-ctrl-row'});
+        boostRow.add_child(new St.Label({text: 'Boost', y_align: Clutter.ActorAlign.CENTER, style_class: 'lapmode-ctrl-label'}));
+        this._buttons.turboOn = this._makePill('Turbo ON', () => this._runAction('TURBO_BOOST on', 'CPU Turbo -> ON'));
+        this._buttons.turboOff = this._makePill('Turbo OFF', () => this._runAction('TURBO_BOOST off', 'CPU Turbo -> OFF'));
+        this._buttons.full5m = this._makePill('5m Send', () => {
+            const active = (this._lastStatus?.turbo_remaining_secs || 0) > 0;
+            this._runAction(active ? 'TURBO 0' : 'TURBO 300', active ? '5m Full Send OFF' : '5m Full Send ON');
+        });
+        boostRow.add_child(this._buttons.turboOn);
+        boostRow.add_child(this._buttons.turboOff);
+        boostRow.add_child(this._buttons.full5m);
+        this._addContainerRow(boostRow);
+
+        // Controls row 3: BG LP-E Cores
+        const bgRow = new St.BoxLayout({style_class: 'lapmode-ctrl-row'});
+        bgRow.add_child(new St.Label({text: 'BG LP-E', y_align: Clutter.ActorAlign.CENTER, style_class: 'lapmode-ctrl-label'}));
+        this._buttons.bg1 = this._makePill('1 Core', () => this._runAction('BG_POOL e-1', 'BG -> 1 LP-E core'));
+        this._buttons.bgHalf = this._makePill('Half', () => this._runAction('BG_POOL e-half', 'BG -> half LP-E cores'));
+        this._buttons.bgAll = this._makePill('All E', () => this._runAction('BG_POOL e', 'BG -> all LP-E cores'));
+        bgRow.add_child(this._buttons.bg1);
+        bgRow.add_child(this._buttons.bgHalf);
+        bgRow.add_child(this._buttons.bgAll);
+        this._addContainerRow(bgRow);
+
+        // Controls row 4: LP-E Max MHz
+        const freqRow = new St.BoxLayout({style_class: 'lapmode-ctrl-row'});
+        freqRow.add_child(new St.Label({text: 'LP-E MHz', y_align: Clutter.ActorAlign.CENTER, style_class: 'lapmode-ctrl-label'}));
+        this._buttons.f1000 = this._makePill('1000', () => this._runAction('LPE_MAX 1000', 'LP-E cap -> 1000 MHz'));
+        this._buttons.f1300 = this._makePill('1300', () => this._runAction('LPE_MAX 1300', 'LP-E cap -> 1300 MHz'));
+        this._buttons.f1600 = this._makePill('1600', () => this._runAction('LPE_MAX 1600', 'LP-E cap -> 1600 MHz'));
+        this._buttons.f2400 = this._makePill('2400', () => this._runAction('LPE_MAX 2400', 'LP-E cap -> 2400 MHz'));
+        this._buttons.fMax = this._makePill('Max', () => this._runAction('LPE_MAX 0', 'LP-E cap -> max'));
+        freqRow.add_child(this._buttons.f1000);
+        freqRow.add_child(this._buttons.f1300);
+        freqRow.add_child(this._buttons.f1600);
+        freqRow.add_child(this._buttons.f2400);
+        freqRow.add_child(this._buttons.fMax);
+        this._addContainerRow(freqRow);
+
+        // Controls row 5: Fan
+        const fanRow = new St.BoxLayout({style_class: 'lapmode-ctrl-row'});
+        fanRow.add_child(new St.Label({text: 'Fan', y_align: Clutter.ActorAlign.CENTER, style_class: 'lapmode-ctrl-label'}));
+        this._buttons.fanAuto = this._makePill('Auto', () => this._runFan('auto'));
+        this._buttons.fan0 = this._makePill('0', () => this._runFan('0'));
+        this._buttons.fan1 = this._makePill('1', () => this._runFan('1'));
+        this._buttons.fan2 = this._makePill('2', () => this._runFan('2'));
+        this._buttons.fan3 = this._makePill('3', () => this._runFan('3'));
+        fanRow.add_child(this._buttons.fanAuto);
+        fanRow.add_child(this._buttons.fan0);
+        fanRow.add_child(this._buttons.fan1);
+        fanRow.add_child(this._buttons.fan2);
+        fanRow.add_child(this._buttons.fan3);
+        this._addContainerRow(fanRow);
+
+        // Footer: Reset + toast
+        const footRow = new St.BoxLayout({style_class: 'lapmode-ctrl-row', x_expand: true});
+        this._buttons.reset = this._makePill('Reset Defaults', () => this._runAction('RESET_TUNING', 'Reset overrides & fan'));
+        this._toastLbl = new St.Label({
+            text: '',
+            y_align: Clutter.ActorAlign.CENTER,
+            x_expand: true,
+            x_align: Clutter.ActorAlign.END,
+            style_class: 'lapmode-toast',
+        });
+        footRow.add_child(this._buttons.reset);
+        footRow.add_child(this._toastLbl);
+        this._addContainerRow(footRow);
+    }
+
+    _rescheduleTimer() {
+        if (this._timerId) {
+            GLib.source_remove(this._timerId);
+            this._timerId = 0;
+        }
+        const secs = this._isOpen ? OPEN_POLL_SEC : CLOSED_POLL_SEC;
+        this._timerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, secs, () => {
             this.refresh();
             return GLib.SOURCE_CONTINUE;
         });
     }
 
-    _runAction(cmd) {
-        sendCommandAsync(cmd, this._cancellable, () => {
+    _runAction(cmd, toastText) {
+        sendCommandAsync(cmd, this._cancellable, (err, line) => {
+            if (err || !line) {
+                this._toastLbl.set_text('Daemon error');
+                return;
+            }
+            if (line.startsWith('OK'))
+                this._toastLbl.set_text(toastText);
+            else
+                this._toastLbl.set_text(line);
             GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+                this.refresh();
+                return GLib.SOURCE_REMOVE;
+            });
+        });
+    }
+
+    _runFan(lvl) {
+        sendCommandAsync(`FAN ${lvl}`, this._cancellable, (err, line) => {
+            if (err || !line) {
+                this._toastLbl.set_text('Fan error');
+                return;
+            }
+            if (line.startsWith('OK'))
+                this._toastLbl.set_text(`Fan -> ${lvl} (auto >=75°C)`);
+            else if (line.includes('fan_control_disabled'))
+                this._toastLbl.set_text('Enable thinkpad_acpi fan_control=1');
+            else
+                this._toastLbl.set_text(line);
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
                 this.refresh();
                 return GLib.SOURCE_REMOVE;
             });
@@ -233,141 +438,220 @@ class LapmodePanelIndicator {
             : 'lapmode-label';
     }
 
+    _setPillActive(btn, activeClass) {
+        btn.style_class = activeClass ? `lapmode-pill ${activeClass}` : 'lapmode-pill';
+    }
+
     _setOffline() {
         this._lastStatus = null;
-        this._label.set_text('');
+        this._icon.icon_name = 'power-profile-balanced-symbolic';
+        this._label.set_text('off');
         this._setLabelStyle('lapmode-label-offline');
-        this._headerItem.label.set_text('lapmode: daemon offline');
-        this._batteryItem.label.set_text('');
-        this._thermalItem.label.set_text('');
-        this._laneItem.label.set_text('');
+        this._modeBadge.set_text('OFFLINE');
+        this._batLine.set_text('lapmode.service is not running');
+    }
+
+    _pushHist(arr, val) {
+        if (val > 0) {
+            arr.push(val);
+            while (arr.length > GRAPH_LEN)
+                arr.shift();
+        }
     }
 
     _applyStatus(st) {
         this._lastStatus = st;
         const prof = st.effective_profile || 'balanced';
+        const baseProf = st.base_profile || prof;
         const onAc = Boolean(st.on_ac);
+        const noTurbo = Boolean(st.no_turbo);
         const batPresent = Boolean(st.bat_present);
-        const batStatus = st.bat_status || 'Unknown';
+        const batStatus = String(st.bat_status || 'Unknown');
         const batPct = Number(st.bat_pct || 0);
         const nowW = Number(st.bat_now_mw || 0) / 1000.0;
         const avg5W = Number(st.avg5_mw || 0) / 1000.0;
+        const pkgW = Number(st.pkg_mw || 0) / 1000.0;
         const etaSecs = Number(st.bat_eta_secs || 0);
         const etaStr = formatDurationShort(etaSecs);
         const turboSecs = Number(st.turbo_remaining_secs || 0);
+        const pkgC = Number(st.pkg_temp_c || 0);
+        const skinC = Number(st.skin_temp_c || 0);
+        const wifiC = Number(st.wifi_temp_c || 0);
 
-        // Top-bar label: concise battery ETA + watts on battery, or +watts + time-to-full on AC
+        // Effective live watts for graph (battery watts when charging/discharging, RAPL pkg when AC hold)
+        const graphW = nowW > 0.2 ? nowW : (pkgW > 0.2 ? pkgW : avg5W);
+        this._pushHist(this._powerHist, graphW);
+        this._pushHist(this._pkgHist, pkgC);
+        this._pushHist(this._skinHist, skinC);
+
+        // Top-bar icon dynamically matches profile
+        if (prof === 'power-saver')
+            this._icon.icon_name = 'power-profile-power-saver-symbolic';
+        else if (prof === 'performance')
+            this._icon.icon_name = 'power-profile-performance-symbolic';
+        else
+            this._icon.icon_name = 'power-profile-balanced-symbolic';
+
+        // Top-bar label: NEVER empty!
         let barText = '';
         let tint = '';
+        const isCharging = batStatus === 'Charging';
+        const isDischarging = batStatus === 'Discharging';
 
-        if (batPresent) {
-            if (batStatus === 'Charging') {
-                const wPart = nowW > 0.2 ? `+${nowW.toFixed(1)}W` : 'AC';
-                barText = etaStr ? `${wPart} · ${etaStr}` : wPart;
-                tint = 'lapmode-label-charging';
-            } else if (batStatus === 'Discharging') {
-                const dispW = nowW > 0.2 ? nowW : avg5W;
-                const wPart = dispW > 0.2 ? `${dispW.toFixed(1)}W` : '';
-                if (etaStr && wPart)
-                    barText = `${etaStr} · ${wPart}`;
-                else
-                    barText = etaStr || wPart;
-
-                if (prof === 'performance' || dispW >= 18.0)
-                    tint = 'lapmode-label-hot';
-                else if (dispW >= 11.0)
-                    tint = 'lapmode-label-warm';
-                else if (prof === 'power-saver')
-                    tint = 'lapmode-label-eco';
-            } else if (batStatus === 'Full' || batStatus === 'Not charging') {
-                barText = nowW > 0.3 ? `AC · ${nowW.toFixed(1)}W` : 'AC';
-                tint = 'lapmode-label-charging';
-            }
+        if (batPresent && isCharging) {
+            const wPart = nowW > 0.2 ? `+${nowW.toFixed(1)}W` : 'AC';
+            barText = etaStr ? `${wPart} · ${etaStr}` : wPart;
+            tint = 'lapmode-label-charging';
+        } else if (batPresent && isDischarging) {
+            const dispW = nowW > 0.2 ? nowW : avg5W;
+            const wPart = dispW > 0.2 ? `${dispW.toFixed(1)}W` : '';
+            barText = (etaStr && wPart) ? `${etaStr} · ${wPart}` : (etaStr || wPart || `${batPct}%`);
+            if (prof === 'performance' || dispW >= 18.0)
+                tint = 'lapmode-label-hot';
+            else if (dispW >= 11.0)
+                tint = 'lapmode-label-warm';
+            else if (prof === 'power-saver')
+                tint = 'lapmode-label-eco';
         } else {
-            barText = prof === 'performance' ? 'Perf' : '';
+            // AC (Not charging / charge threshold / Full / Desktop)
+            const wDisp = nowW > 0.3 ? nowW : pkgW;
+            barText = wDisp > 0.2 ? `AC · ${wDisp.toFixed(1)}W` : 'AC';
+            tint = prof === 'performance' ? 'lapmode-label-hot' : 'lapmode-label-charging';
         }
 
-        if (turboSecs > 0 && barText)
+        if (turboSecs > 0)
             barText = `⚡ ${barText}`;
 
         this._label.set_text(barText);
         this._setLabelStyle(tint);
 
-        // Popup menu details
-        let profLabel = 'Balanced';
-        if (prof === 'power-saver')
-            profLabel = 'Power Saver (Eco)';
-        else if (prof === 'performance')
-            profLabel = turboSecs > 0 ? `Full Send (${turboSecs}s)` : 'Performance';
-        else if (onAc)
-            profLabel = 'Balanced (AC++)';
-
-        this._headerItem.label.set_text(`lapmode · ${profLabel}`);
-
-        if (batPresent) {
-            if (batStatus === 'Charging') {
-                const etaTxt = etaStr ? ` · ~${etaStr} to full` : '';
-                this._batteryItem.label.set_text(
-                    `Charging ${batPct}% · +${nowW.toFixed(1)} W${etaTxt}`
-                );
-            } else if (batStatus === 'Discharging') {
-                const avgTxt = avg5W > 0.2 ? ` (${avg5W.toFixed(1)} W avg)` : '';
-                const etaTxt = etaStr ? ` · ~${etaStr} left` : '';
-                this._batteryItem.label.set_text(
-                    `Battery ${batPct}% · ${nowW.toFixed(1)} W${avgTxt}${etaTxt}`
-                );
-            } else {
-                this._batteryItem.label.set_text(
-                    `Battery ${batPct}% (${batStatus})`
-                );
-            }
+        // Header badge & turbo
+        if (prof === 'power-saver') {
+            this._modeBadge.set_text('ECO');
+            this._modeBadge.style_class = 'lapmode-badge lapmode-badge-eco';
+        } else if (prof === 'performance') {
+            this._modeBadge.set_text(turboSecs > 0 ? `FULL SEND ${turboSecs}s` : 'PERFORMANCE');
+            this._modeBadge.style_class = 'lapmode-badge lapmode-badge-perf';
         } else {
-            this._batteryItem.label.set_text('AC Power');
+            this._modeBadge.set_text(onAc ? 'BALANCED AC++' : 'BALANCED');
+            this._modeBadge.style_class = 'lapmode-badge';
+        }
+        this._turboBadge.set_text(noTurbo ? 'turbo:OFF' : 'turbo:ON');
+
+        // Battery line
+        if (batPresent && isCharging) {
+            const etaTxt = etaStr ? ` · ~${etaStr} to full` : '';
+            this._batLine.set_text(`Charging ${batPct}% · +${nowW.toFixed(1)}W${etaTxt}`);
+        } else if (batPresent && isDischarging) {
+            const avgTxt = avg5W > 0.2 ? ` (${avg5W.toFixed(1)}W avg)` : '';
+            const etaTxt = etaStr ? ` · ~${etaStr} left` : '';
+            this._batLine.set_text(`Battery ${batPct}% · ${nowW.toFixed(1)}W${avgTxt}${etaTxt}`);
+        } else if (batPresent) {
+            const pkgTxt = pkgW > 0.1 ? ` · CPU Pkg ${pkgW.toFixed(1)}W` : '';
+            this._batLine.set_text(`${batStatus} ${batPct}%${pkgTxt}`);
+        } else {
+            this._batLine.set_text(`AC Power · CPU Pkg ${pkgW.toFixed(1)}W`);
         }
 
-        const pkgC = Number(st.pkg_temp_c || 0);
-        const skinC = Number(st.skin_temp_c || 0);
-        const fanRpm = Number(st.fan_rpm || 0);
+        // Thermal & Fan line
+        const fanRpms = Array.isArray(st.fan_rpms) && st.fan_rpms.length
+            ? st.fan_rpms.join('/')
+            : String(st.fan_rpm || 0);
+        const fanLvl = st.fan_level || 'auto';
         const thermParts = [];
-        if (pkgC > 0)
-            thermParts.push(`CPU ${pkgC}°C`);
-        if (skinC > 0)
-            thermParts.push(`Skin ${skinC}°C`);
-        thermParts.push(`Fan ${fanRpm} RPM`);
-        this._thermalItem.label.set_text(thermParts.join(' · '));
+        if (pkgC > 0) thermParts.push(`CPU ${pkgC}°C`);
+        if (skinC > 0) thermParts.push(`Skin ${skinC}°C`);
+        if (wifiC > 0) thermParts.push(`WiFi ${wifiC}°C`);
+        thermParts.push(`Fan ${fanRpms} RPM [${fanLvl}]`);
+        this._thermLine.set_text(thermParts.join(' · '));
 
+        // Focus & BG lane
         const focusLabel = st.focused || 'fallback';
-        const idleTxt = st.input_idle
-            ? (st.idle_media_keep ? ' [media]' : ' [idle]')
-            : '';
+        const idleTxt = st.input_idle ? (st.idle_media_keep ? ' [media]' : ' [idle]') : '';
         const bgCpus = st.bg_cpus || '4-5';
+        const bgPool = st.bg_pool || 'e-half';
         const lpeMhz = Number(st.lpe_max_mhz || 0);
-        const lpeTxt = lpeMhz > 0 ? `${lpeMhz} MHz` : 'max';
-        this._laneItem.label.set_text(
-            `Focus: ${focusLabel}${idleTxt} · BG: ${bgCpus} (${lpeTxt})`
+        const lpeTxt = lpeMhz > 0 ? `${lpeMhz}MHz` : 'max';
+        const ovTxt = st.has_override ? ' *' : '';
+        this._laneLine.set_text(`Focus: ${focusLabel}${idleTxt}  |  BG: ${bgCpus} (${lpeTxt})${ovTxt}`);
+
+        // Live graphs
+        const pg = makeSpark(this._powerHist, 'W');
+        this._powerGraphLbl.set_text(`Power  ${pg.bars} ${graphW.toFixed(1).padStart(4)}W ${pg.range}`);
+        this._powerGraphLbl.style_class = graphW >= 18.0
+            ? 'lapmode-graph-power lapmode-graph-hot'
+            : (graphW >= 11.0 ? 'lapmode-graph-power lapmode-graph-warm' : 'lapmode-graph-power');
+
+        const cg = makeSpark(this._pkgHist, 'C');
+        this._cpuGraphLbl.set_text(`CPU °C ${cg.bars} ${String(pkgC).padStart(4)}°C ${cg.range}`);
+        this._cpuGraphLbl.style_class = pkgC >= 70
+            ? 'lapmode-graph-cpu lapmode-graph-hot'
+            : (pkgC >= 55 ? 'lapmode-graph-cpu lapmode-graph-warm' : 'lapmode-graph-cpu');
+
+        const sg = makeSpark(this._skinHist, 'C');
+        this._skinGraphLbl.set_text(`Skin°C ${sg.bars} ${String(skinC).padStart(4)}°C ${sg.range}`);
+        this._skinGraphLbl.style_class = skinC >= 47
+            ? 'lapmode-graph-skin lapmode-graph-hot'
+            : (skinC >= 41 ? 'lapmode-graph-skin lapmode-graph-warm' : 'lapmode-graph-skin');
+
+        // Per-CPU 2-column bars
+        const cpus = Array.isArray(st.cpus) ? st.cpus : [];
+        const pCpus = cpus.filter(c => c.kind === 'P');
+        const eCpus = cpus.filter(c => c.kind === 'E');
+        const rows = Math.max(pCpus.length, eCpus.length, 4);
+        for (let i = 0; i < this._cpuRowLabels.length; i++) {
+            const pc = pCpus[i];
+            const ec = eCpus[i];
+            const left = pc
+                ? `P${pc.id} ${makeCpuBar(pc.busy)} ${String(pc.busy).padStart(3)}% ${String(pc.mhz).padStart(4)}MHz`
+                : '';
+            const right = ec
+                ? `E${ec.id} ${makeCpuBar(ec.busy)} ${String(ec.busy).padStart(3)}% ${String(ec.mhz).padStart(4)}MHz`
+                : '';
+            this._cpuRowLabels[i].set_text(
+                i < rows ? `${left.padEnd(26)}  ${right}` : ''
+            );
+        }
+
+        // Apps summary
+        const pApps = Array.isArray(st.p_apps) ? st.p_apps : [];
+        const eApps = Array.isArray(st.e_apps) ? st.e_apps : [];
+        this._pAppsLbl.set_text(
+            prof === 'performance'
+                ? `▲ P-CORE: ALL (${pApps.join(', ')})`
+                : `▲ P-CORE: ${pApps.length ? pApps.join(', ') : '(compositor only)'}`
+        );
+        this._eAppsLbl.set_text(
+            prof === 'performance'
+                ? '▼ LP-E  : (none pinned - Full Send)'
+                : `▼ LP-E  : ${eApps.length ? eApps.join(', ') : '(none)'}`
         );
 
-        const baseProf = st.base_profile || prof;
-        this._ecoItem.setOrnament(
-            baseProf === 'power-saver' && turboSecs === 0
-                ? PopupMenu.Ornament.DOT
-                : PopupMenu.Ornament.NONE
-        );
-        this._balItem.setOrnament(
-            baseProf === 'balanced' && turboSecs === 0
-                ? PopupMenu.Ornament.DOT
-                : PopupMenu.Ornament.NONE
-        );
-        this._perfItem.setOrnament(
-            baseProf === 'performance' && turboSecs === 0
-                ? PopupMenu.Ornament.DOT
-                : PopupMenu.Ornament.NONE
-        );
-        this._turboItem.label.set_text(
-            turboSecs > 0
-                ? `Cancel Full Send (${turboSecs}s left)`
-                : '5m Full Send Turbo'
-        );
+        // Highlight active control pills
+        this._setPillActive(this._buttons.eco, baseProf === 'power-saver' && turboSecs === 0 ? 'lapmode-pill-active-eco' : '');
+        this._setPillActive(this._buttons.bal, baseProf === 'balanced' && turboSecs === 0 ? 'lapmode-pill-active' : '');
+        this._setPillActive(this._buttons.perf, baseProf === 'performance' && turboSecs === 0 ? 'lapmode-pill-active-perf' : '');
+
+        this._setPillActive(this._buttons.turboOn, !noTurbo ? 'lapmode-pill-active' : '');
+        this._setPillActive(this._buttons.turboOff, noTurbo ? 'lapmode-pill-active-warn' : '');
+        this._setPillActive(this._buttons.full5m, turboSecs > 0 ? 'lapmode-pill-active-perf' : '');
+        this._buttons.full5m.label = turboSecs > 0 ? `Stop (${turboSecs}s)` : '5m Send';
+
+        this._setPillActive(this._buttons.bg1, bgPool === 'e-1' ? 'lapmode-pill-active-eco' : '');
+        this._setPillActive(this._buttons.bgHalf, bgPool === 'e-half' ? 'lapmode-pill-active' : '');
+        this._setPillActive(this._buttons.bgAll, bgPool === 'e' ? 'lapmode-pill-active-warn' : '');
+
+        this._setPillActive(this._buttons.f1000, lpeMhz === 1000 ? 'lapmode-pill-active-eco' : '');
+        this._setPillActive(this._buttons.f1300, lpeMhz === 1300 ? 'lapmode-pill-active' : '');
+        this._setPillActive(this._buttons.f1600, lpeMhz === 1600 ? 'lapmode-pill-active' : '');
+        this._setPillActive(this._buttons.f2400, lpeMhz === 2400 ? 'lapmode-pill-active-warn' : '');
+        this._setPillActive(this._buttons.fMax, lpeMhz === 0 ? 'lapmode-pill-active-perf' : '');
+
+        this._setPillActive(this._buttons.fanAuto, fanLvl === 'auto' ? 'lapmode-pill-active' : '');
+        this._setPillActive(this._buttons.fan0, fanLvl === '0' ? 'lapmode-pill-active-eco' : '');
+        this._setPillActive(this._buttons.fan1, fanLvl === '1' ? 'lapmode-pill-active-warn' : '');
+        this._setPillActive(this._buttons.fan2, fanLvl === '2' ? 'lapmode-pill-active-warn' : '');
+        this._setPillActive(this._buttons.fan3, fanLvl === '3' ? 'lapmode-pill-active-perf' : '');
     }
 
     destroy() {
@@ -403,7 +687,6 @@ export default class LapmodeFocusBridge extends Extension {
             this._reportFocus(false);
         });
 
-        // Event-driven keyboard/mouse idle detection (zero polling)
         try {
             this._idleMonitor = global.backend.get_core_idle_monitor();
             if (this._idleMonitor) {
@@ -417,7 +700,6 @@ export default class LapmodeFocusBridge extends Extension {
             this._idleMonitor = null;
         }
 
-        // Re-sync current focused window automatically whenever lapmode.service restarts
         try {
             const sockFile = Gio.File.new_for_path(SOCKET_PATH);
             this._sockMonitor = sockFile.monitor_file(Gio.FileMonitorFlags.NONE, this._cancellable);
@@ -433,7 +715,6 @@ export default class LapmodeFocusBridge extends Extension {
             this._sockMonitor = null;
         }
 
-        // Also watch /run in case /run/lapmode directory itself is recreated
         try {
             const runDir = Gio.File.new_for_path('/run');
             this._runMonitor = runDir.monitor_directory(Gio.FileMonitorFlags.NONE, this._cancellable);

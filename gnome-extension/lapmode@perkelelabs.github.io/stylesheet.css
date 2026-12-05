@@ -2,11 +2,16 @@
     spacing: 4px;
 }
 
+.lapmode-icon {
+    icon-size: 15px;
+    padding: 0 1px 0 0;
+}
+
 .lapmode-label {
     font-feature-settings: "tnum";
     font-size: 8.5pt;
     font-weight: 500;
-    color: rgba(255, 255, 255, 0.85);
+    color: rgba(255, 255, 255, 0.88);
 }
 
 .lapmode-label-charging {
@@ -29,13 +34,152 @@
     color: rgba(255, 255, 255, 0.45);
 }
 
+.lapmode-popover-item {
+    padding-top: 2px;
+    padding-bottom: 2px;
+}
+
+.lapmode-header-row {
+    spacing: 8px;
+}
+
 .lapmode-header {
     font-weight: bold;
-    color: rgba(255, 255, 255, 0.94);
+    font-size: 10pt;
+    color: rgba(255, 255, 255, 0.96);
+}
+
+.lapmode-badge {
+    font-size: 8pt;
+    font-weight: bold;
+    padding: 1px 7px;
+    border-radius: 99px;
+    background-color: rgba(143, 240, 164, 0.22);
+    color: #8ff0a4;
+}
+
+.lapmode-badge-eco {
+    background-color: rgba(153, 193, 241, 0.22);
+    color: #99c1f1;
+}
+
+.lapmode-badge-perf {
+    background-color: rgba(255, 123, 99, 0.25);
+    color: #ff7b63;
 }
 
 .lapmode-detail {
     font-feature-settings: "tnum";
-    font-size: 0.9em;
-    color: rgba(255, 255, 255, 0.76);
+    font-size: 8.8pt;
+    color: rgba(255, 255, 255, 0.80);
+}
+
+.lapmode-mono {
+    font-family: monospace;
+    font-feature-settings: "tnum";
+    font-size: 8.3pt;
+    color: rgba(255, 255, 255, 0.88);
+}
+
+.lapmode-mono-dim {
+    font-family: monospace;
+    font-feature-settings: "tnum";
+    font-size: 8.1pt;
+    color: rgba(255, 255, 255, 0.62);
+}
+
+.lapmode-graph-power {
+    font-family: monospace;
+    font-feature-settings: "tnum";
+    font-size: 8.5pt;
+    color: #8ff0a4;
+}
+
+.lapmode-graph-warm {
+    color: #f9f06b;
+}
+
+.lapmode-graph-hot {
+    color: #ff7b63;
+}
+
+.lapmode-graph-cpu {
+    font-family: monospace;
+    font-feature-settings: "tnum";
+    font-size: 8.5pt;
+    color: #99c1f1;
+}
+
+.lapmode-graph-skin {
+    font-family: monospace;
+    font-feature-settings: "tnum";
+    font-size: 8.5pt;
+    color: #8ff0a4;
+}
+
+.lapmode-pcore-txt {
+    font-family: monospace;
+    font-feature-settings: "tnum";
+    font-size: 8.2pt;
+    color: #ff9c8a;
+}
+
+.lapmode-ecore-txt {
+    font-family: monospace;
+    font-feature-settings: "tnum";
+    font-size: 8.2pt;
+    color: #8ff0a4;
+}
+
+.lapmode-ctrl-row {
+    spacing: 5px;
+    padding: 1px 0;
+}
+
+.lapmode-ctrl-label {
+    font-size: 8.2pt;
+    color: rgba(255, 255, 255, 0.60);
+    min-width: 58px;
+}
+
+.lapmode-pill {
+    font-size: 8.2pt;
+    font-weight: 500;
+    padding: 3px 8px;
+    border-radius: 6px;
+    background-color: rgba(255, 255, 255, 0.08);
+    color: rgba(255, 255, 255, 0.85);
+}
+
+.lapmode-pill:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+}
+
+.lapmode-pill-active {
+    background-color: rgba(143, 240, 164, 0.25);
+    color: #8ff0a4;
+    font-weight: bold;
+}
+
+.lapmode-pill-active-eco {
+    background-color: rgba(153, 193, 241, 0.28);
+    color: #99c1f1;
+    font-weight: bold;
+}
+
+.lapmode-pill-active-perf {
+    background-color: rgba(255, 123, 99, 0.30);
+    color: #ff7b63;
+    font-weight: bold;
+}
+
+.lapmode-pill-active-warn {
+    background-color: rgba(249, 240, 107, 0.25);
+    color: #f9f06b;
+    font-weight: bold;
+}
+
+.lapmode-toast {
+    font-size: 8.2pt;
+    color: #99c1f1;
 }

@@ -86,7 +86,7 @@ pub fn is_interactive_tty() -> bool {
     unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 }
 }
 
-fn is_noise_app(name: &str, cfg: &Config) -> bool {
+pub(crate) fn is_noise_app(name: &str, cfg: &Config) -> bool {
     let low = name.to_ascii_lowercase();
     if low.starts_with("gsd-")
         || low.starts_with("gvfs")
