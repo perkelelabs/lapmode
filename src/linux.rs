@@ -263,6 +263,158 @@ pub fn read_uptime_ticks() -> Option<u64> {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ThermalSnapshot {
+    pub pkg_temp_c: Option<f64>,
+    pub skin_temp_c: Option<f64>,
+    pub wifi_temp_c: Option<f64>,
+    pub fan_rpms: Vec<u32>,
+    pub fan_level: Option<String>,
+    pub fan_control_enabled: bool,
+}
+
+/// Read live CPU package, chassis skin, Wi-Fi temperatures and fan telemetry from sysfs/procfs.
+pub fn read_thermal_snapshot() -> ThermalSnapshot {
+    let mut snap = ThermalSnapshot::default();
+    let mut tcpu_fallback: Option<f64> = None;
+    let mut acpitz_fallback: Option<f64> = None;
+
+    if let Ok(entries) = fs::read_dir("/sys/class/thermal") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if !name_str.starts_with("thermal_zone") {
+                continue;
+            }
+            let base = entry.path();
+            let Ok(ztype) = fs::read_to_string(base.join("type")) else {
+                continue;
+            };
+            let Ok(temp_raw) = fs::read_to_string(base.join("temp")) else {
+                continue;
+            };
+            let Ok(milli_c) = temp_raw.trim().parse::<i64>() else {
+                continue;
+            };
+            if milli_c <= 0 || milli_c > 125_000 {
+                continue;
+            }
+            let c = milli_c as f64 / 1000.0;
+            let zt = ztype.trim();
+            if zt == "x86_pkg_temp" {
+                snap.pkg_temp_c = Some(c);
+            } else if zt == "TCPU" || zt == "TCPU_PCI" {
+                tcpu_fallback = Some(tcpu_fallback.map_or(c, |prev| prev.max(c)));
+            } else if zt.starts_with("SEN") || zt.eq_ignore_ascii_case("tskin") {
+                snap.skin_temp_c = Some(snap.skin_temp_c.map_or(c, |prev| prev.max(c)));
+            } else if zt == "acpitz" {
+                acpitz_fallback = Some(c);
+            } else if zt.starts_with("iwlwifi") {
+                snap.wifi_temp_c = Some(c);
+            }
+        }
+    }
+
+    if snap.pkg_temp_c.is_none() {
+        snap.pkg_temp_c = tcpu_fallback.or(acpitz_fallback);
+    }
+    if snap.skin_temp_c.is_none() {
+        snap.skin_temp_c = acpitz_fallback;
+    }
+
+    // Fan RPMs from hwmon (prefer thinkpad hwmon; fall back to any hwmon with fan*_input)
+    let mut tp_fans: Vec<(String, u32)> = Vec::new();
+    let mut other_fans: Vec<(String, u32)> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
+        for entry in entries.flatten() {
+            let base = entry.path();
+            let hw_name = fs::read_to_string(base.join("name"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if let Ok(files) = fs::read_dir(&base) {
+                for f in files.flatten() {
+                    let fname = f.file_name();
+                    let Some(fn_str) = fname.to_str() else {
+                        continue;
+                    };
+                    if fn_str.starts_with("fan") && fn_str.ends_with("_input") {
+                        if let Ok(val) = fs::read_to_string(f.path())
+                            && let Ok(rpm) = val.trim().parse::<u32>()
+                        {
+                            if hw_name == "thinkpad" {
+                                tp_fans.push((fn_str.to_string(), rpm));
+                            } else if hw_name != "acpi_fan" {
+                                other_fans.push((fn_str.to_string(), rpm));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut fans = if !tp_fans.is_empty() { tp_fans } else { other_fans };
+    fans.sort_by(|a, b| a.0.cmp(&b.0));
+    snap.fan_rpms = fans.into_iter().map(|(_, rpm)| rpm).collect();
+
+    if let Ok(ibm) = fs::read_to_string("/proc/acpi/ibm/fan") {
+        for line in ibm.lines() {
+            if let Some(rest) = line.strip_prefix("level:") {
+                snap.fan_level = Some(rest.trim().to_string());
+                break;
+            }
+        }
+    }
+    snap.fan_control_enabled = fs::read_to_string("/sys/module/thinkpad_acpi/parameters/fan_control")
+        .map(|s| s.trim().eq_ignore_ascii_case("Y") || s.trim() == "1")
+        .unwrap_or(false);
+
+    snap
+}
+
+/// Set ThinkPad EC fan level (`auto` or `0`..`7`). Requires `thinkpad_acpi fan_control=1`.
+pub fn set_thinkpad_fan_level(level: &str) -> Result<(), String> {
+    let norm = level.trim().to_ascii_lowercase();
+    let valid = norm == "auto" || (norm.len() == 1 && matches!(norm.as_bytes()[0], b'0'..=b'7'));
+    if !valid {
+        return Err(format!("invalid fan level '{level}' (expected auto or 0..7)"));
+    }
+    let fan_path = Path::new("/proc/acpi/ibm/fan");
+    if !fan_path.exists() {
+        return Err("fan_not_supported".to_string());
+    }
+    let ctrl = fs::read_to_string("/sys/module/thinkpad_acpi/parameters/fan_control")
+        .map(|s| s.trim().eq_ignore_ascii_case("Y") || s.trim() == "1")
+        .unwrap_or(false);
+    if !ctrl {
+        return Err("fan_control_disabled".to_string());
+    }
+    fs::write(fan_path, format!("level {norm}\n"))
+        .map_err(|e| format!("write /proc/acpi/ibm/fan failed: {e}"))
+}
+
+/// Switch GNOME / `tuned-ppd` active power profile via UPower PowerProfiles D-Bus API.
+pub fn set_ppd_profile(profile: PowerProfile) -> Result<(), String> {
+    let status = std::process::Command::new("busctl")
+        .args([
+            "set-property",
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.UPower.PowerProfiles",
+            "ActiveProfile",
+            "s",
+            profile.as_str(),
+        ])
+        .status()
+        .map_err(|e| format!("busctl failed: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("busctl exited with {status}"))
+    }
+}
+
 /// Read primary laptop battery telemetry from `/sys/class/power_supply/BAT*`.
 /// Supports both energy-reporting batteries (`energy_now`/`power_now`) and
 /// charge-reporting batteries (`charge_now`/`current_now` + `voltage_now`).

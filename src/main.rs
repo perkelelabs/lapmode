@@ -19,7 +19,7 @@ use config::{Config, PowerProfile, VipOverrides, normalize_vip_pattern, parse_du
 use energy::{BatteryStatus, EnergyTracker, format_duration};
 use linux::{EventWatcher, InputIdleMonitor, ProcScanCache, WakeEvent};
 use policy::{FocusTarget, PolicyState, ProcessClass, RuntimeOverlays, ThreadKey, classify_processes};
-use topology::{CpuTopology, format_cpu_list};
+use topology::{CpuPool, CpuTopology, format_cpu_list};
 
 const DEFAULT_CONFIG_PATH: &str = "/etc/lapmode/config.toml";
 const OVERRIDE_FILENAME: &str = "vip-override.toml";
@@ -793,6 +793,7 @@ struct AppliedPidStamp {
     class: ProcessClass,
     profile: PowerProfile,
     idle_quiet: bool,
+    bg_pool: CpuPool,
 }
 
 struct DaemonCtx {
@@ -807,6 +808,7 @@ struct DaemonCtx {
     last_full_sweep: Instant,
     last_energy_ts: u64,
     last_history_save: Instant,
+    manual_fan_override: bool,
 }
 
 fn run_daemon(config_path: &str) {
@@ -863,6 +865,7 @@ fn run_daemon(config_path: &str) {
         last_full_sweep: Instant::now(),
         last_energy_ts: 0,
         last_history_save: Instant::now(),
+        manual_fan_override: false,
     };
     let mut settle_deadline: Option<Instant> = None;
 
@@ -914,6 +917,9 @@ fn run_daemon(config_path: &str) {
                     ctx.state.tracked_count()
                 );
                 save_energy_history(&ctx.energy);
+                if ctx.manual_fan_override {
+                    let _ = linux::set_thinkpad_fan_level("auto");
+                }
                 restore_all(&mut ctx.state, &topo);
                 let _ = fs::remove_file(linux::SOCKET_PATH);
                 break;
@@ -1019,8 +1025,13 @@ fn handle_client(
             };
             let (avg5_w, _, _, _, _) = ctx.energy.avg_5m_watts();
             let avg5_mw = (avg5_w * 1000.0).round().max(0.0) as u64;
+            let bg_pool = overlays.effective_other_cpus(eff, cfg);
+            let bg_cpus = format_cpu_list(topo.cpus_for_pool(bg_pool));
+            let lpe_max_mhz = overlays.effective_lpe_max_mhz(eff, cfg);
+            let has_override =
+                overlays.bg_pool_override.is_some() || overlays.lpe_max_mhz_override.is_some();
             let resp = format!(
-                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
                 eff.as_str(),
                 overlays.focus_active,
@@ -1028,6 +1039,10 @@ fn handle_client(
                 overlays.idle_media_keep,
                 focused_json,
                 avg5_mw,
+                bg_pool.as_str(),
+                json_escape(&bg_cpus),
+                lpe_max_mhz,
+                has_override,
                 overlays.turbo_remaining_secs(now),
                 overlays.full_lease_pids.len(),
                 overlays.boosted_pids.len(),
@@ -1183,6 +1198,95 @@ fn handle_client(
             reconcile_once(cfg, overlays, topo, ctx, false);
             let _ = writeln!(stream, "OK {clamped}");
         }
+        "PROFILE" => {
+            let Some(raw) = parts.get(1) else {
+                let _ = writeln!(stream, "ERR missing_profile");
+                return;
+            };
+            let Some(target) = PowerProfile::parse_any(raw) else {
+                let _ = writeln!(stream, "ERR bad_profile");
+                return;
+            };
+            if target != PowerProfile::Performance {
+                overlays.set_turbo_seconds(now, 0);
+            }
+            overlays.clear_tuning_overrides();
+            match linux::set_ppd_profile(target) {
+                Ok(()) => {
+                    reconcile_once(cfg, overlays, topo, ctx, false);
+                    let _ = writeln!(stream, "OK {}", target.as_str());
+                }
+                Err(e) => {
+                    let _ = writeln!(stream, "ERR {e}");
+                }
+            }
+        }
+        "BG_POOL" => {
+            let Some(raw) = parts.get(1) else {
+                let _ = writeln!(stream, "ERR missing_pool");
+                return;
+            };
+            if raw.eq_ignore_ascii_case("default") || raw.eq_ignore_ascii_case("reset") {
+                overlays.bg_pool_override = None;
+                reconcile_once(cfg, overlays, topo, ctx, false);
+                let _ = writeln!(stream, "OK default");
+                return;
+            }
+            match CpuPool::parse(raw) {
+                Ok(pool) => {
+                    overlays.bg_pool_override = Some(pool);
+                    reconcile_once(cfg, overlays, topo, ctx, false);
+                    let _ = writeln!(stream, "OK {}", pool.as_str());
+                }
+                Err(e) => {
+                    let _ = writeln!(stream, "ERR {e}");
+                }
+            }
+        }
+        "LPE_MAX" => {
+            let Some(raw) = parts.get(1) else {
+                let _ = writeln!(stream, "ERR missing_mhz");
+                return;
+            };
+            if raw.eq_ignore_ascii_case("default") || raw.eq_ignore_ascii_case("reset") {
+                overlays.lpe_max_mhz_override = None;
+                reconcile_once(cfg, overlays, topo, ctx, false);
+                let _ = writeln!(stream, "OK default");
+                return;
+            }
+            let Ok(mhz) = raw.parse::<u64>() else {
+                let _ = writeln!(stream, "ERR bad_mhz");
+                return;
+            };
+            overlays.lpe_max_mhz_override = Some(mhz.min(6000));
+            reconcile_once(cfg, overlays, topo, ctx, false);
+            let _ = writeln!(stream, "OK {mhz}");
+        }
+        "FAN" => {
+            let Some(raw) = parts.get(1) else {
+                let _ = writeln!(stream, "ERR missing_level");
+                return;
+            };
+            match linux::set_thinkpad_fan_level(raw) {
+                Ok(()) => {
+                    ctx.manual_fan_override = !raw.eq_ignore_ascii_case("auto");
+                    let _ = writeln!(stream, "OK {}", raw.to_ascii_lowercase());
+                }
+                Err(e) => {
+                    let _ = writeln!(stream, "ERR {e}");
+                }
+            }
+        }
+        "RESET_TUNING" => {
+            overlays.clear_tuning_overrides();
+            overlays.set_turbo_seconds(now, 0);
+            if ctx.manual_fan_override {
+                let _ = linux::set_thinkpad_fan_level("auto");
+                ctx.manual_fan_override = false;
+            }
+            reconcile_once(cfg, overlays, topo, ctx, false);
+            let _ = writeln!(stream, "OK");
+        }
         _ => {
             let _ = writeln!(stream, "ERR unknown_command");
         }
@@ -1278,8 +1382,29 @@ fn reconcile_once(
         && overlays.boosted_pids.is_empty()
         && effective != PowerProfile::Performance;
 
-    let desired_sysfs = PolicyState::desired_sysfs(effective, idle_quiet, cfg, topo);
+    // Thermal safety watchdog: if a manual fan override is active and CPU package hits >=75C,
+    // immediately hand fan control back to EC auto to prevent overheating.
+    if ctx.manual_fan_override {
+        let therm = linux::read_thermal_snapshot();
+        if therm.pkg_temp_c.is_some_and(|c| c >= 75.0) {
+            eprintln!(
+                "lapmode: thermal safety triggered (pkg={:.1}C >= 75C), restoring fan to auto",
+                therm.pkg_temp_c.unwrap_or(0.0)
+            );
+            let _ = linux::set_thinkpad_fan_level("auto");
+            ctx.manual_fan_override = false;
+        }
+    }
+
+    let desired_sysfs = PolicyState::desired_sysfs(
+        effective,
+        idle_quiet,
+        overlays.lpe_max_mhz_override,
+        cfg,
+        topo,
+    );
     let sysfs_writes = linux::apply_sysfs(&desired_sysfs);
+    let eff_bg_pool = overlays.effective_other_cpus(effective, cfg);
 
     let classes = classify_processes(&procs, cfg, overlays);
 
@@ -1322,10 +1447,11 @@ fn reconcile_once(
             class,
             profile: effective,
             idle_quiet,
+            bg_pool: eff_bg_pool,
         };
 
         // Fast path: skip walking `/proc/<pid>/task` completely if this PID's identity,
-        // thread count, classification, active profile, and idle state are unchanged.
+        // thread count, classification, active profile, idle state, and BG pool are unchanged.
         if !do_prune_threads && ctx.applied_pids.get(&p.pid) == Some(&stamp) {
             continue;
         }
@@ -1335,10 +1461,15 @@ fn reconcile_once(
             if do_prune_threads {
                 live_keys.insert(t.key);
             }
-            if let Some(target) = ctx
-                .state
-                .plan_thread(t.key, class, t.nice, effective, idle_quiet, cfg)
-                && linux::apply_thread_target(t.key.tid, t.nice, &target, topo)
+            if let Some(target) = ctx.state.plan_thread(
+                t.key,
+                class,
+                t.nice,
+                effective,
+                idle_quiet,
+                overlays.bg_pool_override,
+                cfg,
+            ) && linux::apply_thread_target(t.key.tid, t.nice, &target, topo)
             {
                 updated_threads += 1;
             }

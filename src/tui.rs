@@ -534,10 +534,14 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
     let mut prev_boosted: BTreeSet<String> = BTreeSet::new();
     let mut initialized_boosted = false;
     let mut prev_turbo: u64 = 0;
-    let mut power_hist: VecDeque<f64> = VecDeque::with_capacity(40);
+    let mut power_hist: VecDeque<f64> = VecDeque::with_capacity(44);
+    let mut pkg_temp_hist: VecDeque<f64> = VecDeque::with_capacity(44);
+    let mut skin_temp_hist: VecDeque<f64> = VecDeque::with_capacity(44);
     let mut prev_cpu_stat = linux::read_per_cpu_stat();
     let mut proc_cache = linux::ProcScanCache::default();
     let mut tick_count: u64 = 0;
+    let mut toast_msg = String::new();
+    let mut toast_ticks: u8 = 0;
 
     let push_event = |events: &mut VecDeque<String>, line: String| {
         events.push_front(line);
@@ -581,6 +585,30 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             .as_deref()
             .and_then(|j| extract_u64(j, "avg5_mw"))
             .unwrap_or(0);
+        let bg_pool_str = live_json
+            .as_deref()
+            .and_then(|j| extract_str(j, "bg_pool"))
+            .unwrap_or_else(|| {
+                let pe = PowerProfile::parse_any(&eff_prof).unwrap_or(PowerProfile::Balanced);
+                cfg.profile_settings(pe).other_cpus.as_str().to_string()
+            });
+        let bg_cpus_str = live_json
+            .as_deref()
+            .and_then(|j| extract_str(j, "bg_cpus"))
+            .unwrap_or_else(|| {
+                let pe = PowerProfile::parse_any(&eff_prof).unwrap_or(PowerProfile::Balanced);
+                crate::topology::format_cpu_list(topo.cpus_for_pool(cfg.profile_settings(pe).other_cpus))
+            });
+        let lpe_max_mhz = live_json
+            .as_deref()
+            .and_then(|j| extract_u64(j, "lpe_max_mhz"))
+            .unwrap_or_else(|| {
+                let pe = PowerProfile::parse_any(&eff_prof).unwrap_or(PowerProfile::Balanced);
+                cfg.profile_settings(pe).e_core_max_freq_mhz
+            });
+        let has_override = live_json
+            .as_deref()
+            .is_some_and(|j| j.contains("\"has_override\":true"));
 
         // Classify live processes to detect boosted app transitions
         let mut ov = RuntimeOverlays {
@@ -709,11 +737,24 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         prev_turbo = turbo_secs;
 
         let bat = linux::read_battery_sample();
+        let therm = linux::read_thermal_snapshot();
         let now_w = bat.power_now_uw as f64 / 1_000_000.0;
         if now_w > 0.1 {
             power_hist.push_back(now_w);
-            while power_hist.len() > 36 {
+            while power_hist.len() > 40 {
                 power_hist.pop_front();
+            }
+        }
+        if let Some(pkg_c) = therm.pkg_temp_c {
+            pkg_temp_hist.push_back(pkg_c);
+            while pkg_temp_hist.len() > 40 {
+                pkg_temp_hist.pop_front();
+            }
+        }
+        if let Some(skin_c) = therm.skin_temp_c {
+            skin_temp_hist.push_back(skin_c);
+            while skin_temp_hist.len() > 40 {
+                skin_temp_hist.pop_front();
             }
         }
         let cpus = linux::read_cpu_runtime_status(topo);
@@ -772,14 +813,100 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             } else {
                 format!("{:.1}W", now_w)
             };
-            let spark = mini_spark(&power_hist);
             writeln!(
                 out,
-                "\x1b[2K  Battery: \x1b[1m{}%\x1b[0m {}  |  {eta_str}   \x1b[32m{spark}\x1b[0m",
+                "\x1b[2K  Battery: \x1b[1m{}%\x1b[0m {}  |  {eta_str}",
                 bat.capacity_pct,
                 st.as_str()
             )?;
         }
+
+        // Thermal + Fan + BG lane status
+        let pkg_s = fmt_temp(therm.pkg_temp_c, 50.0, 68.0);
+        let skin_s = fmt_temp(therm.skin_temp_c, 40.0, 46.0);
+        let wifi_s = fmt_temp(therm.wifi_temp_c, 52.0, 62.0);
+        let fan_rpm_str = if therm.fan_rpms.is_empty() {
+            "n/a".to_string()
+        } else {
+            let joined = therm
+                .fan_rpms
+                .iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("{joined} RPM")
+        };
+        let fan_lvl_str = therm
+            .fan_level
+            .as_deref()
+            .map(|l| {
+                if l == "auto" {
+                    format!(" \x1b[2m[{l}]\x1b[0m")
+                } else {
+                    format!(" \x1b[1;36m[lvl:{l}]\x1b[0m")
+                }
+            })
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "\x1b[2K  Thermal: pkg {pkg_s}  skin {skin_s}  wifi {wifi_s}  |  Fan: \x1b[1m{fan_rpm_str}\x1b[0m{fan_lvl_str}"
+        )?;
+
+        let lpe_cap_str = if lpe_max_mhz == 0 {
+            "max".to_string()
+        } else {
+            format!("{lpe_max_mhz} MHz")
+        };
+        let ov_tag = if has_override {
+            "  \x1b[1;33m[live override]\x1b[0m"
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "\x1b[2K  BG lane: \x1b[1;32mcpus {bg_cpus_str}\x1b[0m (\x1b[32m{bg_pool_str}\x1b[0m)  |  LP-E cap: \x1b[1m{lpe_cap_str}\x1b[0m{ov_tag}"
+        )?;
+
+        // Live rolling graphs: Power (W) and Temperature (pkg / skin C)
+        let (p_spark, p_range) = spark_with_range(&power_hist, "W");
+        let p_col = if now_w >= 14.0 {
+            "\x1b[31m"
+        } else if now_w >= 9.0 {
+            "\x1b[33m"
+        } else {
+            "\x1b[32m"
+        };
+        writeln!(
+            out,
+            "\x1b[2K  Power  : {p_col}{p_spark:<40}\x1b[0m  \x1b[1m{now_w:4.1}W\x1b[0m \x1b[2m{p_range}\x1b[0m"
+        )?;
+        let (t_spark, t_range) = spark_with_range(&pkg_temp_hist, "C");
+        let pkg_now = therm.pkg_temp_c.unwrap_or(0.0);
+        let skin_now = therm.skin_temp_c.unwrap_or(0.0);
+        let t_col = if pkg_now >= 65.0 {
+            "\x1b[31m"
+        } else if pkg_now >= 50.0 {
+            "\x1b[33m"
+        } else {
+            "\x1b[36m"
+        };
+        let (s_spark, s_range) = spark_with_range(&skin_temp_hist, "C");
+        let s_col = if skin_now >= 46.0 {
+            "\x1b[31m"
+        } else if skin_now >= 40.0 {
+            "\x1b[33m"
+        } else {
+            "\x1b[32m"
+        };
+        writeln!(
+            out,
+            "\x1b[2K  CPU °C : {t_col}{t_spark:<40}\x1b[0m  \x1b[1m{pkg_now:4.0}°C\x1b[0m \x1b[2m{t_range}\x1b[0m"
+        )?;
+        writeln!(
+            out,
+            "\x1b[2K  Skin°C : {s_col}{s_spark:<40}\x1b[0m  \x1b[1m{skin_now:4.0}°C\x1b[0m \x1b[2m{s_range}\x1b[0m"
+        )?;
+
         writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
 
         // Per-CPU live C0 busy% bars + clock speed (2 columns: P-cores left, E-cores right)
@@ -857,14 +984,14 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             }
         )?;
         writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
-        writeln!(out, "\x1b[2K  \x1b[1mLIVE TRANSITIONS\x1b[0m  \x1b[2m(switch windows or run `lapmode -- cmd` to watch live)\x1b[0m")?;
+        writeln!(out, "\x1b[2K  \x1b[1mLIVE TRANSITIONS\x1b[0m  \x1b[2m(switch windows or use hotkeys below)\x1b[0m")?;
         if events.is_empty() {
-            writeln!(out, "\x1b[2K  \x1b[2m(waiting for focus, app, or profile changes...)\x1b[0m")?;
-            for _ in 0..7 {
+            writeln!(out, "\x1b[2K  \x1b[2m(waiting for focus, app, or tuning changes...)\x1b[0m")?;
+            for _ in 0..5 {
                 writeln!(out, "\x1b[2K")?;
             }
         } else {
-            for i in 0..8 {
+            for i in 0..6 {
                 if let Some(ev) = events.get(i) {
                     writeln!(out, "\x1b[2K  {ev}")?;
                 } else {
@@ -872,21 +999,110 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                 }
             }
         }
+        writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
         writeln!(
             out,
-            "\x1b[2K\x1b[2m[t] toggle 5m Full Send   [c] clear log   [q] quit\x1b[0m"
+            "\x1b[2K  \x1b[1;36m[1]\x1b[0m Eco  \x1b[1;32m[2]\x1b[0m Bal  \x1b[1;31m[3]\x1b[0m Perf  |  \x1b[1;33m[b]\x1b[0m BG cores  \x1b[1;33m[f]\x1b[0m LP-E MHz  \x1b[1;36m[w]\x1b[0m Fan  \x1b[1;35m[t]\x1b[0m Turbo"
         )?;
+        if toast_ticks > 0 && !toast_msg.is_empty() {
+            writeln!(
+                out,
+                "\x1b[2K  \x1b[1;36m-> {toast_msg}\x1b[0m   \x1b[2m([r] reset  [c] clear  [q] quit)\x1b[0m"
+            )?;
+            toast_ticks = toast_ticks.saturating_sub(1);
+        } else {
+            writeln!(
+                out,
+                "\x1b[2K  \x1b[2m[r] reset overrides & fan   [c] clear log   [q] quit\x1b[0m"
+            )?;
+        }
         out.flush()?;
 
-        if let Some(key) = wait_key_timeout(500) {
+        if let Some(key) = wait_key_timeout(600) {
+            let mut acted: Option<String> = None;
             match key {
                 b'q' | b'Q' | 3 | 27 => break,
                 b'c' | b'C' => events.clear(),
+                b'1' => {
+                    acted = Some(send_tui_cmd("PROFILE power-saver", "Mode -> Power Saver (Eco)"));
+                }
+                b'2' => {
+                    acted = Some(send_tui_cmd("PROFILE balanced", "Mode -> Balanced"));
+                }
+                b'3' => {
+                    acted = Some(send_tui_cmd("PROFILE performance", "Mode -> Performance (Full Send)"));
+                }
+                b'b' | b'B' => {
+                    let next = match bg_pool_str.as_str() {
+                        "e-1" => "e-half",
+                        "e-half" => "e",
+                        _ => "e-1",
+                    };
+                    let label = match next {
+                        "e-1" => "BG pool -> 1 LP-E core (e-1)",
+                        "e-half" => "BG pool -> half LP-E cores (e-half)",
+                        _ => "BG pool -> all LP-E cores (e)",
+                    };
+                    acted = Some(send_tui_cmd(&format!("BG_POOL {next}"), label));
+                }
+                b'f' | b'F' => {
+                    let next = match lpe_max_mhz {
+                        1..=1000 => 1300,
+                        1001..=1300 => 1600,
+                        1301..=1600 => 2400,
+                        2401..=3000 => 0,
+                        _ => 1000,
+                    };
+                    let label = if next == 0 {
+                        "LP-E cap -> uncapped (max MHz)".to_string()
+                    } else {
+                        format!("LP-E cap -> {next} MHz")
+                    };
+                    acted = Some(send_tui_cmd(&format!("LPE_MAX {next}"), &label));
+                }
+                b'w' | b'W' => {
+                    let cur = therm.fan_level.as_deref().unwrap_or("auto");
+                    let next = match cur {
+                        "auto" => "1",
+                        "1" => "2",
+                        "2" => "3",
+                        "3" => "0",
+                        _ => "auto",
+                    };
+                    let resp = linux::send_control_command(&format!("FAN {next}"));
+                    let msg = match resp {
+                        Ok(r) if r.starts_with("OK") => {
+                            format!("Fan -> level {next} (auto-safety >=75C)")
+                        }
+                        Ok(r) if r.contains("fan_control_disabled") => {
+                            "Fan control locked (enable thinkpad_acpi fan_control=1)".to_string()
+                        }
+                        Ok(r) => format!("Fan error: {r}"),
+                        Err(e) => format!("Daemon error: {e}"),
+                    };
+                    acted = Some(msg);
+                }
                 b't' | b'T' => {
                     let cmd = if turbo_secs > 0 { "TURBO 0" } else { "TURBO 300" };
-                    let _ = linux::send_control_command(cmd);
+                    let lbl = if turbo_secs > 0 {
+                        "Full Send turbo OFF"
+                    } else {
+                        "Full Send turbo ON (5m)"
+                    };
+                    acted = Some(send_tui_cmd(cmd, lbl));
+                }
+                b'r' | b'R' => {
+                    acted = Some(send_tui_cmd("RESET_TUNING", "Reset BG pool, LP-E cap & fan to defaults"));
                 }
                 _ => {}
+            }
+            if let Some(msg) = acted {
+                push_event(
+                    &mut events,
+                    format!("\x1b[2m{ts}\x1b[0m  \x1b[1;36m⚙ TUNE   \x1b[0m  {msg}"),
+                );
+                toast_msg = msg;
+                toast_ticks = 5;
             }
         }
     }
@@ -894,21 +1110,44 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
     Ok(())
 }
 
-fn mini_spark(values: &VecDeque<f64>) -> String {
+fn send_tui_cmd(cmd: &str, ok_label: &str) -> String {
+    match linux::send_control_command(cmd) {
+        Ok(r) if r.starts_with("OK") => ok_label.to_string(),
+        Ok(r) => format!("Error: {r}"),
+        Err(e) => format!("Daemon error: {e}"),
+    }
+}
+
+fn fmt_temp(val: Option<f64>, warn: f64, hot: f64) -> String {
+    match val {
+        Some(c) if c >= hot => format!("\x1b[1;31m{:2.0}°C\x1b[0m", c),
+        Some(c) if c >= warn => format!("\x1b[1;33m{:2.0}°C\x1b[0m", c),
+        Some(c) => format!("\x1b[1;32m{:2.0}°C\x1b[0m", c),
+        None => "\x1b[2m--°C\x1b[0m".to_string(),
+    }
+}
+
+fn spark_with_range(values: &VecDeque<f64>, unit: &str) -> (String, String) {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-    if values.len() < 2 {
-        return String::new();
+    if values.is_empty() {
+        return ("·".to_string(), String::new());
     }
     let min = values.iter().cloned().fold(f64::INFINITY, f64::min);
     let max = values.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let span = (max - min).max(0.5);
-    values
+    let span = (max - min).max(1.0);
+    let spark: String = values
         .iter()
         .map(|&v| {
             let idx = (((v - min) / span) * 7.0).round().clamp(0.0, 7.0) as usize;
             BARS[idx]
         })
-        .collect()
+        .collect();
+    let range = if unit == "W" {
+        format!("({min:.1}-{max:.1}W)")
+    } else {
+        format!("({min:.0}-{max:.0}{unit})")
+    };
+    (spark, range)
 }
 
 #[cfg(test)]
