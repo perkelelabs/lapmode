@@ -1,0 +1,1101 @@
+mod config;
+mod linux;
+mod policy;
+mod topology;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+use std::time::{Duration, Instant};
+
+use config::{Config, PowerProfile, VipOverrides, normalize_vip_pattern, parse_duration_secs};
+use linux::{EventWatcher, ProcScanCache, WakeEvent};
+use policy::{FocusTarget, PolicyState, ProcessClass, RuntimeOverlays, ThreadKey, classify_processes};
+use topology::{CpuTopology, format_cpu_list};
+
+const DEFAULT_CONFIG_PATH: &str = "/etc/lapmode/config.toml";
+const OVERRIDE_FILENAME: &str = "vip-override.toml";
+
+fn main() {
+    // Allow piping CLI output (e.g. `lapmode status | head`) without Rust SIGPIPE panics.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        run_status(DEFAULT_CONFIG_PATH);
+        return;
+    }
+
+    match args[1].as_str() {
+        "help" | "-h" | "--help" => print_usage(),
+        "--" | "--full" | "--vip" | "--vip-only" => run_boosted(&args[1..]),
+        "run" => run_boosted(&args[2..]),
+        "status" => {
+            let cfg_path = parse_config_flag(&args[2..]);
+            run_status(&cfg_path);
+        }
+        "check" => {
+            let cfg_path = parse_config_flag(&args[2..]);
+            run_check(&cfg_path);
+        }
+        "daemon" => {
+            let cfg_path = parse_config_flag(&args[2..]);
+            run_daemon(&cfg_path);
+        }
+        "turbo" => run_turbo(&args[2..]),
+        "vip" => run_vip(&args[2..]),
+        "focus" => run_focus_cmd(&args[2..]),
+        other => {
+            eprintln!("lapmode: unknown command '{other}' (use `lapmode -- <cmd>` to boost a command)");
+            print_usage();
+            process::exit(2);
+        }
+    }
+}
+
+fn parse_config_flag(args: &[String]) -> String {
+    let mut cfg = DEFAULT_CONFIG_PATH.to_string();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--config" || args[i] == "-c" {
+            if i + 1 < args.len() {
+                cfg = args[i + 1].clone();
+                i += 2;
+                continue;
+            }
+            eprintln!("error: --config requires a path");
+            process::exit(2);
+        }
+        i += 1;
+    }
+    cfg
+}
+
+fn print_usage() {
+    println!("lapmode - Focus-Follows-Power hybrid CPU steering for Linux laptops");
+    println!();
+    println!("Usage:");
+    println!("  lapmode -- <CMD...>                      Run a command at full speed (zero sudo)");
+    println!("  lapmode --full -- <CMD...>               Run a command with all-core Full Send lease");
+    println!("  lapmode turbo <DURATION|off>             Temporary Full Send across all cores (e.g. 5m, off)");
+    println!("  lapmode status [--config PATH]           Show active profile, focus target, CPU MHz & EPP");
+    println!("  lapmode check  [--config PATH]           Show per-process classification, CPU affinity, uclamp");
+    println!("  lapmode vip [list|add|remove] [--save]   Manage optional always-VIP background exceptions");
+    println!("  lapmode focus <PID> [TOKENS...]          Report focused window to daemon (for compositor hooks)");
+    println!("  lapmode daemon [--config PATH]           Run steering daemon (typically via lapmode.service)");
+}
+
+fn override_path_for(config_path: &str) -> PathBuf {
+    Path::new(config_path)
+        .parent()
+        .unwrap_or_else(|| Path::new("/etc/lapmode"))
+        .join(OVERRIDE_FILENAME)
+}
+
+fn load_config(path: &str) -> Config {
+    if Path::new(path).exists() {
+        match fs::read_to_string(path) {
+            Ok(raw) => match Config::parse_toml(&raw) {
+                Ok(cfg) => return cfg,
+                Err(e) => {
+                    eprintln!("lapmode: error parsing {path}: {e}; using defaults");
+                }
+            },
+            Err(e) => {
+                eprintln!("lapmode: error reading {path}: {e}; using defaults");
+            }
+        }
+    }
+    Config::default()
+}
+
+fn load_overrides(config_path: &str) -> VipOverrides {
+    let path = override_path_for(config_path);
+    match fs::read_to_string(&path) {
+        Ok(raw) => VipOverrides::parse(&raw),
+        Err(_) => VipOverrides::default(),
+    }
+}
+
+fn save_overrides(config_path: &str, ov: &VipOverrides) -> Result<(), String> {
+    let path = override_path_for(config_path);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    fs::write(&path, ov.serialize()).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn run_boosted(args: &[String]) {
+    let mut force_full = false;
+    let mut force_vip = false;
+    let mut cmd_start = 0;
+
+    while cmd_start < args.len() {
+        match args[cmd_start].as_str() {
+            "--full" => {
+                force_full = true;
+                cmd_start += 1;
+            }
+            "--vip" | "--vip-only" => {
+                force_vip = true;
+                cmd_start += 1;
+            }
+            "--" => {
+                cmd_start += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+
+    if cmd_start >= args.len() {
+        eprintln!("Usage: lapmode [--full] -- <command> [args...]");
+        process::exit(2);
+    }
+
+    let program = &args[cmd_start];
+    let cmd_args = &args[cmd_start + 1..];
+
+    // Container builders (podman/docker) spawn worker processes via conmon/systemd outside
+    // our direct child tree, so default to a scoped full-core lease unless --vip was requested.
+    let prog_base = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(program);
+    let use_full = force_full || (!force_vip && matches!(prog_base, "podman" | "docker"));
+
+    let my_pid = process::id();
+    let reg_cmd = if use_full {
+        format!("FULL_LEASE {my_pid}")
+    } else {
+        format!("BOOST_PID {my_pid}")
+    };
+    let unreg_cmd = if use_full {
+        format!("UNFULL_LEASE {my_pid}")
+    } else {
+        format!("UNBOOST_PID {my_pid}")
+    };
+
+    let registered = match linux::send_control_command(&reg_cmd) {
+        Ok(resp) if resp.starts_with("OK") => true,
+        Ok(resp) => {
+            eprintln!("lapmode: daemon warning ({resp}); running command normally");
+            false
+        }
+        Err(e) => {
+            eprintln!("lapmode: {e}; running command normally");
+            false
+        }
+    };
+
+    let status = Command::new(program).args(cmd_args).status();
+
+    if registered {
+        let _ = linux::send_control_command(&unreg_cmd);
+    }
+
+    match status {
+        Ok(st) => process::exit(st.code().unwrap_or(1)),
+        Err(e) => {
+            eprintln!("lapmode: failed to exec '{program}': {e}");
+            process::exit(127);
+        }
+    }
+}
+
+fn run_turbo(args: &[String]) {
+    let dur = args.first().map(|s| s.as_str()).unwrap_or("5m");
+    let secs = match parse_duration_secs(dur) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("lapmode: {e}");
+            process::exit(2);
+        }
+    };
+    match linux::send_control_command(&format!("TURBO {secs}")) {
+        Ok(resp) if resp.starts_with("OK") => {
+            if secs == 0 {
+                println!("lapmode: Full Send turbo cancelled (returned to active profile)");
+            } else {
+                println!("lapmode: Full Send turbo active for {secs}s");
+            }
+        }
+        Ok(resp) => {
+            eprintln!("lapmode: error: {resp}");
+            process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("lapmode: {e}");
+            process::exit(1);
+        }
+    }
+}
+
+fn run_focus_cmd(args: &[String]) {
+    let Some(pid_raw) = args.first() else {
+        eprintln!("Usage: lapmode focus <pid_or_0> [token1 token2 ...]");
+        process::exit(2);
+    };
+    let pid: i32 = pid_raw.parse().unwrap_or(0);
+    let mut wire = format!("FOCUS {pid}");
+    for tok in args.iter().skip(1) {
+        if let Ok(norm) = normalize_vip_pattern(tok) {
+            wire.push(' ');
+            wire.push_str(&norm);
+        }
+    }
+    match linux::send_control_command(&wire) {
+        Ok(resp) if resp.starts_with("OK") => {}
+        Ok(resp) => {
+            eprintln!("lapmode: error: {resp}");
+            process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("lapmode: {e}");
+            process::exit(1);
+        }
+    }
+}
+
+fn run_vip(args: &[String]) {
+    let want_json = args.iter().any(|a| a == "--json");
+    let sub = args
+        .first()
+        .filter(|a| !a.starts_with('-'))
+        .map(|s| s.as_str())
+        .unwrap_or("list");
+    match sub {
+        "list" => {
+            let live_json = linux::send_control_command("STATUS").ok();
+            if want_json
+                && let Some(json) = live_json
+            {
+                println!("{json}");
+                return;
+            }
+
+            let cfg = load_config(DEFAULT_CONFIG_PATH);
+            let always_vip: Vec<String> = live_json
+                .as_deref()
+                .and_then(|j| extract_json_string_array(j, "always_vip"))
+                .unwrap_or_else(|| {
+                    let mut ov = RuntimeOverlays::default();
+                    ov.persisted = load_overrides(DEFAULT_CONFIG_PATH);
+                    ov.always_vip_patterns(&cfg)
+                });
+            let focus_active = live_json
+                .as_deref()
+                .map(|j| j.contains("\"focus_active\":true"))
+                .unwrap_or(false);
+            let focused = live_json
+                .as_deref()
+                .and_then(|j| extract_json_string(j, "focused"));
+
+            if focus_active {
+                println!(
+                    "Focus mode     : active (currently focused: {})",
+                    focused.as_deref().unwrap_or("none")
+                );
+            } else {
+                println!("Focus mode     : fallback (using fallback_vip until focus bridge connects)");
+            }
+            println!();
+            if always_vip.is_empty() {
+                println!("Always-VIP apps: (none; foreground window is boosted automatically)");
+            } else {
+                println!("Always-VIP apps ({}):", always_vip.len());
+                for pat in &always_vip {
+                    println!("  {pat}");
+                }
+            }
+            if !cfg.vip_desktop.is_empty() {
+                println!();
+                println!("Desktop VIP (non-inheriting):");
+                println!("  {}", cfg.vip_desktop.join(", "));
+            }
+            println!();
+            println!("Boost a command : lapmode -- <cmd>");
+            println!("Pin background  : lapmode vip add <app> [--save]");
+        }
+        "add" | "remove" => {
+            let Some(app) = args.get(1) else {
+                eprintln!("Usage: lapmode vip {sub} <app> [--save]");
+                process::exit(2);
+            };
+            let norm = match normalize_vip_pattern(app) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("lapmode: {e}");
+                    process::exit(2);
+                }
+            };
+            let save = args.iter().skip(2).any(|a| a == "--save" || a == "-s");
+            let wire = if sub == "add" {
+                if save {
+                    format!("VIP_ADD {norm} save")
+                } else {
+                    format!("VIP_ADD {norm}")
+                }
+            } else if save {
+                format!("VIP_REMOVE {norm} save")
+            } else {
+                format!("VIP_REMOVE {norm}")
+            };
+
+            match linux::send_control_command(&wire) {
+                Ok(resp) if resp.starts_with("OK") => {
+                    let scope = if save {
+                        "saved permanently"
+                    } else {
+                        "active for this session"
+                    };
+                    println!("lapmode: always-VIP {sub} '{norm}' ({scope})");
+                }
+                Ok(resp) => {
+                    eprintln!("lapmode: error: {resp}");
+                    process::exit(1);
+                }
+                Err(e) => {
+                    eprintln!("lapmode: {e}");
+                    process::exit(1);
+                }
+            }
+        }
+        other => {
+            eprintln!("lapmode: unknown vip subcommand '{other}' (expected list, add, remove)");
+            process::exit(2);
+        }
+    }
+}
+
+fn run_status(config_path: &str) {
+    let cfg = load_config(config_path);
+    let mut ov = RuntimeOverlays {
+        persisted: load_overrides(config_path),
+        ..Default::default()
+    };
+
+    let topo = linux::detect_topology();
+    let (base_profile, raw_profile) = linux::read_active_profile();
+    let no_turbo = linux::read_no_turbo();
+    let cpus = linux::read_cpu_runtime_status(&topo);
+
+    let live_info = linux::send_control_command("STATUS").ok();
+    let turbo_secs = live_info
+        .as_deref()
+        .and_then(|j| extract_json_u64(j, "turbo_remaining_secs"))
+        .unwrap_or(0);
+    let full_leases = live_info
+        .as_deref()
+        .and_then(|j| extract_json_u64(j, "full_leases"))
+        .unwrap_or(0);
+    let focus_active = live_info
+        .as_deref()
+        .map(|j| j.contains("\"focus_active\":true"))
+        .unwrap_or(false);
+    let focused = live_info
+        .as_deref()
+        .and_then(|j| extract_json_string(j, "focused"));
+
+    if focus_active {
+        ov.focus_active = true;
+        if let Some(tokens) = live_info
+            .as_deref()
+            .and_then(|j| extract_json_string_array(j, "vip_patterns"))
+        {
+            ov.current_focus = Some(FocusTarget { pid: None, tokens });
+        }
+        if policy::is_focused_terminal(&ov) {
+            ov.active_pty_minors = linux::scan_recently_typed_ptys(12);
+        }
+    }
+
+    let effective_profile = if turbo_secs > 0 || full_leases > 0 {
+        PowerProfile::Performance
+    } else {
+        base_profile
+    };
+    let s = cfg.profile_settings(effective_profile);
+
+    if effective_profile != base_profile {
+        println!(
+            "Active profile : {} -> FULL SEND OVERRIDE (turbo={}s, leases={})",
+            base_profile.as_str(),
+            turbo_secs,
+            full_leases
+        );
+    } else {
+        println!(
+            "Active profile : {} (tuned: {})",
+            base_profile.as_str(),
+            raw_profile
+        );
+    }
+    println!(
+        "Focus tracking : {}",
+        if focus_active {
+            format!("active (focused: {})", focused.as_deref().unwrap_or("none"))
+        } else {
+            "fallback list (enable GNOME focus bridge for automatic focus-follows-power)".to_string()
+        }
+    );
+    println!(
+        "CPU topology   : {} (P-cores: {}, E/LP-E cores: {})",
+        if topo.is_hybrid { "hybrid" } else { "symmetric" },
+        format_cpu_list(&topo.perf_cpus),
+        format_cpu_list(&topo.eff_cpus)
+    );
+    println!(
+        "Turbo boost    : {}",
+        match no_turbo {
+            Some(false) => "enabled",
+            Some(true) => "disabled",
+            None => "unknown",
+        }
+    );
+    println!(
+        "Policy target  : FG/VIP[cpus={}, uclamp={}..{}, nice={}]  BG[cpus={}, uclamp={}..{}, nice={}]",
+        s.vip_cpus.as_str(),
+        s.vip_uclamp_min,
+        s.vip_uclamp_max,
+        s.vip_nice,
+        s.other_cpus.as_str(),
+        s.other_uclamp_min,
+        s.other_uclamp_max,
+        s.other_nice,
+    );
+    println!();
+    println!("Per-CPU state:");
+    for c in &cpus {
+        let kind = if topo.is_hybrid && topo.eff_cpus.contains(&c.id) {
+            "E "
+        } else {
+            "P "
+        };
+        let cur_mhz = c.cur_freq_khz.map(|k| k / 1000).unwrap_or(0);
+        let max_mhz = c.max_freq_khz.map(|k| k / 1000).unwrap_or(0);
+        let epp = c.epp.as_deref().unwrap_or("-");
+        println!("  cpu{:<2} [{kind}]  {cur_mhz:>4} / {max_mhz:<4} MHz   epp={epp}", c.id);
+    }
+
+    let procs = linux::scan_processes();
+    let classes = classify_processes(&procs, &cfg, &ov);
+    let mut vip_groups: BTreeMap<String, usize> = BTreeMap::new();
+    let mut other_groups: BTreeMap<String, usize> = BTreeMap::new();
+    let mut vip_count = 0usize;
+    let mut other_count = 0usize;
+    let mut exempt_count = 0usize;
+
+    for p in &procs {
+        match classes.get(&p.pid).copied().unwrap_or(ProcessClass::Exempt) {
+            ProcessClass::Vip => {
+                vip_count += 1;
+                let label = p.exe_name.clone().unwrap_or_else(|| p.comm.clone());
+                *vip_groups.entry(label).or_default() += 1;
+            }
+            ProcessClass::Other => {
+                other_count += 1;
+                let label = p.exe_name.clone().unwrap_or_else(|| p.comm.clone());
+                *other_groups.entry(label).or_default() += 1;
+            }
+            ProcessClass::Exempt => exempt_count += 1,
+        }
+    }
+
+    println!();
+    println!(
+        "Processes      : {vip_count} FG/VIP, {other_count} BG (LP-E pinned in balanced/eco), {exempt_count} Exempt"
+    );
+    if !vip_groups.is_empty() {
+        let list: Vec<String> = vip_groups
+            .iter()
+            .map(|(k, v)| if *v > 1 { format!("{k}({v})") } else { k.clone() })
+            .collect();
+        println!("Boosted apps   : {}", list.join(", "));
+    }
+    if !other_groups.is_empty() {
+        let mut top: Vec<(&String, &usize)> = other_groups.iter().collect();
+        top.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let list: Vec<String> = top
+            .into_iter()
+            .take(10)
+            .map(|(k, v)| if *v > 1 { format!("{k}({v})") } else { k.clone() })
+            .collect();
+        println!("Top BG apps    : {}", list.join(", "));
+    }
+}
+
+fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    let pat = format!("\"{key}\":");
+    let pos = json.find(&pat)? + pat.len();
+    let rest = &json[pos..];
+    let digits: String = rest
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+fn extract_json_string(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let start = json.find(&pat)? + pat.len();
+    let rest = &json[start..];
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in rest.chars() {
+        if esc {
+            out.push(ch);
+            esc = false;
+            continue;
+        }
+        match ch {
+            '\\' => esc = true,
+            '"' => return Some(out),
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
+fn extract_json_string_array(json: &str, key: &str) -> Option<Vec<String>> {
+    let pat = format!("\"{key}\":[");
+    let start = json.find(&pat)? + pat.len();
+    let rest = &json[start..];
+    let end = rest.find(']')?;
+    let inner = rest[..end].trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_str = false;
+    let mut esc = false;
+    for ch in inner.chars() {
+        if esc {
+            cur.push(ch);
+            esc = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_str => esc = true,
+            '"' => {
+                if in_str {
+                    out.push(cur.clone());
+                    cur.clear();
+                }
+                in_str = !in_str;
+            }
+            _ if in_str => cur.push(ch),
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+fn run_check(config_path: &str) {
+    let cfg = load_config(config_path);
+    let mut ov = RuntimeOverlays {
+        persisted: load_overrides(config_path),
+        ..Default::default()
+    };
+    if let Ok(live_info) = linux::send_control_command("STATUS")
+        && live_info.contains("\"focus_active\":true")
+    {
+        ov.focus_active = true;
+        if let Some(tokens) = extract_json_string_array(&live_info, "vip_patterns") {
+            ov.current_focus = Some(FocusTarget { pid: None, tokens });
+        }
+        if policy::is_focused_terminal(&ov) {
+            ov.active_pty_minors = linux::scan_recently_typed_ptys(12);
+        }
+    }
+    let topo = linux::detect_topology();
+    let procs = linux::scan_processes();
+    let classes = classify_processes(&procs, &cfg, &ov);
+
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    if writeln!(
+        out,
+        "{:<8} {:<7} {:<18} {:<18} {:<10} {}",
+        "PID", "CLASS", "COMM", "EXE", "CPUS", "UCLAMP"
+    )
+    .is_err()
+    {
+        return;
+    }
+    for p in &procs {
+        let cls = classes.get(&p.pid).copied().unwrap_or(ProcessClass::Exempt);
+        if cls == ProcessClass::Exempt {
+            continue;
+        }
+        let cls_str = match cls {
+            ProcessClass::Vip => "VIP",
+            ProcessClass::Other => "BG",
+            ProcessClass::Exempt => "EXEMPT",
+        };
+        let exe = p.exe_name.as_deref().unwrap_or("-");
+        let cpus = linux::get_thread_affinity(p.pid, &topo.all_cpus)
+            .map(|v| format_cpu_list(&v))
+            .unwrap_or_else(|| "?".into());
+        let uclamp = linux::get_thread_sched_attr(p.pid)
+            .map(|a| format!("{}..{}", a.sched_util_min, a.sched_util_max))
+            .unwrap_or_else(|| "?".into());
+        if writeln!(
+            out,
+            "{:<8} {:<7} {:<18} {:<18} {:<10} {}",
+            p.pid, cls_str, p.comm, exe, cpus, uclamp
+        )
+        .is_err()
+        {
+            return;
+        }
+    }
+    let _ = out.flush();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppliedPidStamp {
+    starttime: u64,
+    num_threads: u32,
+    class: ProcessClass,
+    profile: PowerProfile,
+}
+
+struct DaemonCtx {
+    proc_cache: ProcScanCache,
+    applied_pids: HashMap<i32, AppliedPidStamp>,
+    state: PolicyState,
+    last_effective: Option<PowerProfile>,
+    last_full_sweep: Instant,
+}
+
+fn run_daemon(config_path: &str) {
+    let mut cfg = load_config(config_path);
+    let mut overlays = RuntimeOverlays {
+        persisted: load_overrides(config_path),
+        ..Default::default()
+    };
+    let topo = linux::detect_topology();
+
+    let listener = match linux::bind_control_socket() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("lapmode: fatal socket error: {e}");
+            process::exit(1);
+        }
+    };
+
+    eprintln!(
+        "lapmode: starting (hybrid={}, P={}, E={}, config={}, sock={})",
+        topo.is_hybrid,
+        format_cpu_list(&topo.perf_cpus),
+        format_cpu_list(&topo.eff_cpus),
+        config_path,
+        linux::SOCKET_PATH
+    );
+
+    let watcher = match EventWatcher::new(&["/etc/tuned"], listener.as_raw_fd()) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("lapmode: fatal watcher init error: {e}");
+            process::exit(1);
+        }
+    };
+
+    let mut ctx = DaemonCtx {
+        proc_cache: ProcScanCache::default(),
+        applied_pids: HashMap::with_capacity(512),
+        state: PolicyState::default(),
+        last_effective: None,
+        last_full_sweep: Instant::now(),
+    };
+    let mut settle_deadline: Option<Instant> = None;
+
+    reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, true);
+
+    loop {
+        let now = Instant::now();
+        let next_due = match (settle_deadline, overlays.next_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        // When a terminal is focused, poll every 1.5s to keep active-PTY detection snappy
+        // while still staying <0.05% CPU thanks to ProcScanCache + AppliedPidStamp.
+        let base_poll_ms = if policy::is_focused_terminal(&overlays) {
+            cfg.poll_interval_ms.min(1500)
+        } else {
+            cfg.poll_interval_ms
+        };
+        let timeout_ms = if let Some(deadline) = next_due {
+            if now >= deadline {
+                0
+            } else {
+                deadline
+                    .duration_since(now)
+                    .as_millis()
+                    .min(base_poll_ms as u128) as i32
+            }
+        } else {
+            base_poll_ms.min(i32::MAX as u64) as i32
+        };
+
+        match watcher.wait(timeout_ms) {
+            WakeEvent::TerminateSignal => {
+                eprintln!(
+                    "lapmode: shutting down, restoring {} modified threads",
+                    ctx.state.tracked_count()
+                );
+                restore_all(&mut ctx.state, &topo);
+                let _ = fs::remove_file(linux::SOCKET_PATH);
+                break;
+            }
+            WakeEvent::ReloadSignal => {
+                eprintln!("lapmode: reloading config from {config_path}");
+                cfg = load_config(config_path);
+                overlays.persisted = load_overrides(config_path);
+                ctx.applied_pids.clear();
+                reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, true);
+            }
+            WakeEvent::SocketReady => {
+                while let Ok((stream, _)) = listener.accept() {
+                    handle_client(stream, config_path, &cfg, &mut overlays, &topo, &mut ctx);
+                }
+            }
+            WakeEvent::ProfileFileChanged => {
+                reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, false);
+                settle_deadline = Some(Instant::now() + Duration::from_millis(450));
+            }
+            WakeEvent::Timeout => {
+                if let Some(deadline) = settle_deadline
+                    && Instant::now() >= deadline
+                {
+                    settle_deadline = None;
+                }
+                let periodic_full =
+                    Instant::now().duration_since(ctx.last_full_sweep) >= Duration::from_secs(60);
+                reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, periodic_full);
+            }
+        }
+    }
+}
+
+fn handle_client(
+    mut stream: UnixStream,
+    config_path: &str,
+    cfg: &Config,
+    overlays: &mut RuntimeOverlays,
+    topo: &CpuTopology,
+    ctx: &mut DaemonCtx,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let Some(peer) = linux::get_peer_cred(&stream) else {
+        let _ = writeln!(stream, "ERR peer_cred");
+        return;
+    };
+
+    let mut line = String::new();
+    {
+        let mut reader = BufReader::new(&stream);
+        if reader.read_line(&mut line).is_err() {
+            return;
+        }
+    }
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.is_empty() {
+        return;
+    }
+
+    let now = Instant::now();
+    match parts[0] {
+        "STATUS" => {
+            let (base, _) = linux::read_active_profile();
+            let eff = overlays.effective_profile(base, now);
+            let vip_list = overlays.effective_vip_patterns(cfg);
+            let vip_json: Vec<String> = vip_list
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect();
+            let always_list = overlays.always_vip_patterns(cfg);
+            let always_json: Vec<String> = always_list
+                .iter()
+                .map(|s| format!("\"{}\"", json_escape(s)))
+                .collect();
+            let focused_json = match overlays.focus_label() {
+                Some(lbl) => format!("\"{}\"", json_escape(&lbl)),
+                None => "null".to_string(),
+            };
+            let resp = format!(
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"focus_active\":{},\"focused\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                base.as_str(),
+                eff.as_str(),
+                overlays.focus_active,
+                focused_json,
+                overlays.turbo_remaining_secs(now),
+                overlays.full_lease_pids.len(),
+                overlays.boosted_pids.len(),
+                always_json.join(","),
+                vip_json.join(","),
+            );
+            let _ = writeln!(stream, "{resp}");
+        }
+        "FOCUS" => {
+            let raw_pid = parts.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let pid = if raw_pid > 2 && linux::peer_owns_pid(peer.uid, raw_pid) {
+                Some(raw_pid)
+            } else {
+                None
+            };
+            let mut tokens = Vec::new();
+            for raw_tok in parts.iter().skip(2).take(8) {
+                if let Ok(norm) = normalize_vip_pattern(raw_tok) {
+                    tokens.push(norm);
+                }
+            }
+            let target = FocusTarget { pid, tokens };
+            overlays.set_focus(target, now, Duration::from_millis(cfg.focus_grace_ms));
+            reconcile_once(cfg, overlays, topo, ctx, false);
+            let _ = writeln!(stream, "OK");
+        }
+        "BOOST_PID" => {
+            let Some(pid) = parts.get(1).and_then(|s| s.parse::<i32>().ok()) else {
+                let _ = writeln!(stream, "ERR bad_pid");
+                return;
+            };
+            if !linux::peer_owns_pid(peer.uid, pid) {
+                let _ = writeln!(stream, "ERR permission_denied");
+                return;
+            }
+            overlays.boosted_pids.insert(pid);
+            reconcile_once(cfg, overlays, topo, ctx, false);
+            let _ = writeln!(stream, "OK");
+        }
+        "UNBOOST_PID" => {
+            let Some(pid) = parts.get(1).and_then(|s| s.parse::<i32>().ok()) else {
+                let _ = writeln!(stream, "ERR bad_pid");
+                return;
+            };
+            if Path::new(&format!("/proc/{pid}")).exists() && !linux::peer_owns_pid(peer.uid, pid) {
+                let _ = writeln!(stream, "ERR permission_denied");
+                return;
+            }
+            overlays.boosted_pids.remove(&pid);
+            reconcile_once(cfg, overlays, topo, ctx, false);
+            let _ = writeln!(stream, "OK");
+        }
+        "FULL_LEASE" => {
+            let Some(pid) = parts.get(1).and_then(|s| s.parse::<i32>().ok()) else {
+                let _ = writeln!(stream, "ERR bad_pid");
+                return;
+            };
+            if !linux::peer_owns_pid(peer.uid, pid) {
+                let _ = writeln!(stream, "ERR permission_denied");
+                return;
+            }
+            overlays.full_lease_pids.insert(pid);
+            reconcile_once(cfg, overlays, topo, ctx, false);
+            let _ = writeln!(stream, "OK");
+        }
+        "UNFULL_LEASE" => {
+            let Some(pid) = parts.get(1).and_then(|s| s.parse::<i32>().ok()) else {
+                let _ = writeln!(stream, "ERR bad_pid");
+                return;
+            };
+            if Path::new(&format!("/proc/{pid}")).exists() && !linux::peer_owns_pid(peer.uid, pid) {
+                let _ = writeln!(stream, "ERR permission_denied");
+                return;
+            }
+            overlays.full_lease_pids.remove(&pid);
+            reconcile_once(cfg, overlays, topo, ctx, false);
+            let _ = writeln!(stream, "OK");
+        }
+        "VIP_ADD" => {
+            let Some(raw) = parts.get(1) else {
+                let _ = writeln!(stream, "ERR missing_pattern");
+                return;
+            };
+            let persist = parts.get(2).is_some_and(|s| *s == "save");
+            match normalize_vip_pattern(raw) {
+                Ok(norm) => {
+                    overlays.add_session_vip(norm.clone());
+                    if persist {
+                        let _ = overlays.persisted.add(&norm);
+                        if let Err(e) = save_overrides(config_path, &overlays.persisted) {
+                            reconcile_once(cfg, overlays, topo, ctx, false);
+                            let _ = writeln!(stream, "ERR save_failed: {e}");
+                            return;
+                        }
+                    }
+                    reconcile_once(cfg, overlays, topo, ctx, false);
+                    let _ = writeln!(stream, "OK {norm}");
+                }
+                Err(e) => {
+                    let _ = writeln!(stream, "ERR {e}");
+                }
+            }
+        }
+        "VIP_REMOVE" => {
+            let Some(raw) = parts.get(1) else {
+                let _ = writeln!(stream, "ERR missing_pattern");
+                return;
+            };
+            let persist = parts.get(2).is_some_and(|s| *s == "save");
+            match normalize_vip_pattern(raw) {
+                Ok(norm) => {
+                    overlays.remove_session_vip(norm.clone());
+                    if persist {
+                        let _ = overlays.persisted.remove(&norm);
+                        if let Err(e) = save_overrides(config_path, &overlays.persisted) {
+                            reconcile_once(cfg, overlays, topo, ctx, false);
+                            let _ = writeln!(stream, "ERR save_failed: {e}");
+                            return;
+                        }
+                    }
+                    reconcile_once(cfg, overlays, topo, ctx, false);
+                    let _ = writeln!(stream, "OK {norm}");
+                }
+                Err(e) => {
+                    let _ = writeln!(stream, "ERR {e}");
+                }
+            }
+        }
+        "TURBO" => {
+            let Some(secs) = parts.get(1).and_then(|s| s.parse::<u64>().ok()) else {
+                let _ = writeln!(stream, "ERR bad_seconds");
+                return;
+            };
+            let clamped = secs.min(3600);
+            overlays.set_turbo_seconds(now, clamped);
+            reconcile_once(cfg, overlays, topo, ctx, false);
+            let _ = writeln!(stream, "OK {clamped}");
+        }
+        _ => {
+            let _ = writeln!(stream, "ERR unknown_command");
+        }
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn reconcile_once(
+    cfg: &Config,
+    overlays: &mut RuntimeOverlays,
+    topo: &CpuTopology,
+    ctx: &mut DaemonCtx,
+    full_sweep: bool,
+) {
+    let now = Instant::now();
+    let procs = ctx.proc_cache.scan(full_sweep);
+    let live_pids: HashSet<i32> = procs.iter().map(|p| p.pid).collect();
+    overlays.prune(now, &live_pids);
+
+    // When a terminal window is focused, refresh recently-typed PTYs (~0.04 ms stat sweep)
+    // so only the exact interactive pane you're typing in gets P-cores.
+    if policy::is_focused_terminal(overlays) {
+        overlays.active_pty_minors = linux::scan_recently_typed_ptys(12);
+    } else if !overlays.active_pty_minors.is_empty() {
+        overlays.active_pty_minors.clear();
+    }
+
+    let (base_profile, raw_profile) = linux::read_active_profile();
+    let effective = overlays.effective_profile(base_profile, now);
+    let profile_changed = ctx.last_effective != Some(effective);
+    if profile_changed {
+        eprintln!(
+            "lapmode: effective profile -> {} (base={}, tuned={}, turbo={}s, leases={})",
+            effective.as_str(),
+            base_profile.as_str(),
+            raw_profile,
+            overlays.turbo_remaining_secs(now),
+            overlays.full_lease_pids.len()
+        );
+        ctx.last_effective = Some(effective);
+    }
+
+    let desired_sysfs = PolicyState::desired_sysfs(effective, cfg, topo);
+    let sysfs_writes = linux::apply_sysfs(&desired_sysfs);
+
+    let classes = classify_processes(&procs, cfg, overlays);
+
+    // Drop dead PIDs from our stamp cache
+    ctx.applied_pids.retain(|pid, _| live_pids.contains(pid));
+
+    let do_prune_threads = full_sweep || profile_changed;
+    let mut live_keys: HashSet<ThreadKey> = if do_prune_threads {
+        HashSet::with_capacity(procs.len() * 4)
+    } else {
+        HashSet::new()
+    };
+    let mut updated_threads = 0usize;
+
+    for p in &procs {
+        if p.is_kernel_thread {
+            continue;
+        }
+        let class = classes.get(&p.pid).copied().unwrap_or(ProcessClass::Exempt);
+        if class == ProcessClass::Exempt && ctx.state.tracked_count() == 0 {
+            continue;
+        }
+
+        let stamp = AppliedPidStamp {
+            starttime: p.starttime,
+            num_threads: p.num_threads,
+            class,
+            profile: effective,
+        };
+
+        // Fast path: skip walking `/proc/<pid>/task` completely if this PID's identity,
+        // thread count, classification, and active profile are unchanged since last apply.
+        if !do_prune_threads && ctx.applied_pids.get(&p.pid) == Some(&stamp) {
+            continue;
+        }
+
+        let threads = linux::list_process_threads(p.pid);
+        for t in threads {
+            if do_prune_threads {
+                live_keys.insert(t.key);
+            }
+            if let Some(target) = ctx.state.plan_thread(t.key, class, t.nice, effective, cfg)
+                && linux::apply_thread_target(t.key.tid, t.nice, &target, topo)
+            {
+                updated_threads += 1;
+            }
+        }
+        ctx.applied_pids.insert(p.pid, stamp);
+    }
+
+    if do_prune_threads {
+        ctx.state.retain_live(&live_keys);
+        ctx.last_full_sweep = now;
+    }
+
+    if profile_changed || sysfs_writes > 0 || updated_threads > 0 {
+        eprintln!(
+            "lapmode: reconciled effective={} focus={} sysfs_writes={} updated_threads={} tracked={}",
+            effective.as_str(),
+            overlays.focus_label().as_deref().unwrap_or("fallback"),
+            sysfs_writes,
+            updated_threads,
+            ctx.state.tracked_count()
+        );
+    }
+}
+
+fn restore_all(state: &mut PolicyState, topo: &CpuTopology) {
+    let restores = state.drain_restore_all();
+    for (key, target) in restores {
+        let _ = linux::apply_thread_target(key.tid, 99, &target, topo);
+    }
+}

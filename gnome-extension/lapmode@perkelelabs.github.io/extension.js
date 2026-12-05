@@ -1,0 +1,144 @@
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Shell from 'gi://Shell';
+
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+
+const SOCKET_PATH = '/run/lapmode/control.sock';
+
+function sanitizeToken(raw) {
+    if (!raw)
+        return null;
+    const norm = raw.trim().toLowerCase();
+    if (!norm || norm.length > 64)
+        return null;
+    if (!/^[a-z0-9._@+-]+$/.test(norm))
+        return null;
+    return norm;
+}
+
+function collectFocusTokens(win) {
+    const tokens = new Set();
+    if (!win)
+        return [];
+
+    const sandboxId = sanitizeToken(win.get_sandboxed_app_id?.());
+    if (sandboxId)
+        tokens.add(sandboxId);
+
+    const tracker = Shell.WindowTracker.get_default();
+    const app = tracker.get_window_app(win);
+    if (app) {
+        const id = app.get_id();
+        if (id) {
+            const stripped = id.replace(/\.desktop$/i, '');
+            const cleanId = sanitizeToken(stripped);
+            if (cleanId)
+                tokens.add(cleanId);
+            const parts = stripped.split('.');
+            const last = sanitizeToken(parts[parts.length - 1]);
+            if (last && last.length >= 3 && last !== 'desktop' && last !== 'app')
+                tokens.add(last);
+        }
+    }
+
+    const wmInst = sanitizeToken(win.get_wm_class_instance?.());
+    if (wmInst)
+        tokens.add(wmInst);
+
+    return Array.from(tokens);
+}
+
+function sendFocusAsync(payload, cancellable) {
+    const address = Gio.UnixSocketAddress.new(SOCKET_PATH);
+    const client = new Gio.SocketClient();
+    client.set_timeout(1);
+
+    client.connect_async(address, cancellable, (src, res) => {
+        let conn;
+        try {
+            conn = src.connect_finish(res);
+        } catch (_err) {
+            return;
+        }
+
+        const outStream = conn.get_output_stream();
+        const bytes = new GLib.Bytes(new TextEncoder().encode(`${payload}\n`));
+        outStream.write_bytes_async(bytes, GLib.PRIORITY_DEFAULT, cancellable, (osrc, ores) => {
+            try {
+                osrc.write_bytes_finish(ores);
+            } catch (_err) {
+                // ignore transient socket errors
+            }
+            conn.close_async(GLib.PRIORITY_DEFAULT, null, null);
+        });
+    });
+}
+
+export default class LapmodeFocusBridge extends Extension {
+    enable() {
+        this._cancellable = new Gio.Cancellable();
+        this._lastPayload = null;
+        this._focusSignalId = global.display.connect('notify::focus-window', () => {
+            this._reportFocus(false);
+        });
+
+        // Re-sync current focused window automatically whenever lapmode.service restarts
+        // and recreates /run/lapmode/control.sock (pure inotify, zero polling).
+        try {
+            const sockDir = Gio.File.new_for_path('/run/lapmode');
+            this._sockMonitor = sockDir.monitor_directory(Gio.FileMonitorFlags.NONE, this._cancellable);
+            this._sockMonitorId = this._sockMonitor.connect('changed', (_mon, file, _other, eventType) => {
+                if (file?.get_basename() === 'control.sock' &&
+                    (eventType === Gio.FileMonitorEvent.CREATED ||
+                     eventType === Gio.FileMonitorEvent.CHANGES_DONE_HINT)) {
+                    this._reportFocus(true);
+                }
+            });
+        } catch (_err) {
+            this._sockMonitor = null;
+        }
+
+        this._reportFocus(true);
+    }
+
+    disable() {
+        if (this._sockMonitor && this._sockMonitorId) {
+            this._sockMonitor.disconnect(this._sockMonitorId);
+            this._sockMonitorId = null;
+        }
+        if (this._sockMonitor) {
+            this._sockMonitor.cancel();
+            this._sockMonitor = null;
+        }
+        if (this._focusSignalId) {
+            global.display.disconnect(this._focusSignalId);
+            this._focusSignalId = null;
+        }
+        if (this._cancellable) {
+            this._cancellable.cancel();
+            this._cancellable = null;
+        }
+        this._lastPayload = null;
+    }
+
+    _reportFocus(force) {
+        const win = global.display.get_focus_window();
+        if (!win)
+            return;
+
+        // Note: sandboxed Flatpaks may report pid 0 or a container-namespaced pid;
+        // daemon validates peer ownership and falls back cleanly to app/cgroup tokens.
+        const rawPid = typeof win.get_pid === 'function' ? win.get_pid() : 0;
+        const pid = Number.isInteger(rawPid) && rawPid > 2 ? rawPid : 0;
+        const tokens = collectFocusTokens(win);
+        if (pid === 0 && tokens.length === 0)
+            return;
+
+        const payload = `FOCUS ${pid}${tokens.length ? ' ' + tokens.join(' ') : ''}`;
+        if (!force && payload === this._lastPayload)
+            return;
+        this._lastPayload = payload;
+        sendFocusAsync(payload, this._cancellable);
+    }
+}

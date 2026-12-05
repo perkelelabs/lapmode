@@ -1,0 +1,738 @@
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::mem;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::config::PowerProfile;
+use crate::policy::{DesiredSysfs, ProcessSnapshot, ThreadKey, ThreadTarget};
+use crate::topology::{CpuInfo, CpuTopology};
+
+pub const SOCKET_DIR: &str = "/run/lapmode";
+pub const SOCKET_PATH: &str = "/run/lapmode/control.sock";
+
+const PF_KTHREAD: u64 = 0x0020_0000;
+
+const SCHED_OTHER: u32 = 0;
+const SCHED_BATCH: u32 = 3;
+const SCHED_IDLE: u32 = 5;
+
+const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
+const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
+const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
+const SCHED_FLAG_UTIL_CLAMP_MAX: u64 = 0x40;
+const SCHED_FLAG_KEEP_ALL: u64 = SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SchedAttr {
+    pub size: u32,
+    pub sched_policy: u32,
+    pub sched_flags: u64,
+    pub sched_nice: i32,
+    pub sched_priority: u32,
+    pub sched_runtime: u64,
+    pub sched_deadline: u64,
+    pub sched_period: u64,
+    pub sched_util_min: u32,
+    pub sched_util_max: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThreadStat {
+    pub key: ThreadKey,
+    pub nice: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct CpuRuntimeStatus {
+    pub id: usize,
+    pub cur_freq_khz: Option<u64>,
+    pub max_freq_khz: Option<u64>,
+    pub epp: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PeerCred {
+    pub uid: u32,
+}
+
+pub fn detect_topology() -> CpuTopology {
+    let mut infos = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") else {
+        return CpuTopology::from_infos(infos);
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(num_str) = name_str.strip_prefix("cpu") else {
+            continue;
+        };
+        let Ok(id) = num_str.parse::<usize>() else {
+            continue;
+        };
+
+        let base = entry.path();
+        if let Ok(online) = fs::read_to_string(base.join("online"))
+            && online.trim() == "0"
+        {
+            continue;
+        }
+
+        let capacity = fs::read_to_string(base.join("cpu_capacity"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let max_freq_khz = fs::read_to_string(base.join("cpufreq/cpuinfo_max_freq"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+
+        infos.push(CpuInfo {
+            id,
+            capacity,
+            max_freq_khz,
+        });
+    }
+
+    CpuTopology::from_infos(infos)
+}
+
+pub fn read_cpu_runtime_status(topo: &CpuTopology) -> Vec<CpuRuntimeStatus> {
+    topo.all_cpus
+        .iter()
+        .map(|&id| {
+            let base = format!("/sys/devices/system/cpu/cpu{id}/cpufreq");
+            let cur_freq_khz = fs::read_to_string(format!("{base}/scaling_cur_freq"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let max_freq_khz = fs::read_to_string(format!("{base}/scaling_max_freq"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let epp = fs::read_to_string(format!("{base}/energy_performance_preference"))
+                .ok()
+                .map(|s| s.trim().to_string());
+            CpuRuntimeStatus {
+                id,
+                cur_freq_khz,
+                max_freq_khz,
+                epp,
+            }
+        })
+        .collect()
+}
+
+pub fn read_no_turbo() -> Option<bool> {
+    if let Ok(s) = fs::read_to_string("/sys/devices/system/cpu/intel_pstate/no_turbo") {
+        return Some(s.trim() == "1");
+    }
+    if let Ok(s) = fs::read_to_string("/sys/devices/system/cpu/cpufreq/boost") {
+        return Some(s.trim() == "0");
+    }
+    None
+}
+
+pub fn read_active_profile() -> (PowerProfile, String) {
+    // tuned-ppd writes /etc/tuned/ppd_base_profile on every GNOME Power Mode change,
+    // whereas /etc/tuned/active_profile may stay stale when tuned-ppd switches profiles.
+    if let Ok(ppd) = fs::read_to_string("/etc/tuned/ppd_base_profile") {
+        let trimmed = ppd.trim().to_string();
+        if let Some(p) = PowerProfile::parse_any(&trimmed) {
+            return (p, trimmed);
+        }
+    }
+    if let Ok(active) = fs::read_to_string("/etc/tuned/active_profile") {
+        let trimmed = active.trim().to_string();
+        if let Some(p) = PowerProfile::parse_any(&trimmed) {
+            return (p, trimmed);
+        }
+    }
+    (PowerProfile::Balanced, "balanced (fallback)".to_string())
+}
+
+pub fn apply_sysfs(desired: &DesiredSysfs) -> usize {
+    let mut writes = 0;
+
+    let no_turbo_path = Path::new("/sys/devices/system/cpu/intel_pstate/no_turbo");
+    let cpufreq_boost_path = Path::new("/sys/devices/system/cpu/cpufreq/boost");
+    if no_turbo_path.exists() {
+        let target = if desired.no_turbo { "1" } else { "0" };
+        if write_sysfs_if_changed(no_turbo_path, target) {
+            writes += 1;
+        }
+    } else if cpufreq_boost_path.exists() {
+        let target = if desired.no_turbo { "0" } else { "1" };
+        if write_sysfs_if_changed(cpufreq_boost_path, target) {
+            writes += 1;
+        }
+    }
+
+    for (cpu, epp) in &desired.per_cpu_epp {
+        let path_str = format!(
+            "/sys/devices/system/cpu/cpu{cpu}/cpufreq/energy_performance_preference"
+        );
+        let path = Path::new(&path_str);
+        if path.exists() && write_sysfs_if_changed(path, epp) {
+            writes += 1;
+        }
+    }
+
+    writes
+}
+
+fn write_sysfs_if_changed(path: &Path, desired: &str) -> bool {
+    if let Ok(cur) = fs::read_to_string(path)
+        && cur.trim() == desired
+    {
+        return false;
+    }
+    match fs::write(path, format!("{desired}\n")) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("lapmode: failed to write {}='{}': {e}", path.display(), desired);
+            false
+        }
+    }
+}
+
+/// Return `/dev/pts/<minor>` numbers that received keyboard input (`atime`) within `max_age_secs`.
+/// Only returns the most recently typed-in PTY (plus any tied within 1 second) so background tabs
+/// that only emit output (`mtime`) are excluded.
+pub fn scan_recently_typed_ptys(max_age_secs: u64) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    let Ok(now_dur) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return out;
+    };
+    let now_sec = now_dur.as_secs() as i64;
+    let Ok(entries) = fs::read_dir("/dev/pts") else {
+        return out;
+    };
+
+    let mut recent: Vec<(u32, i64)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(minor) = name_str.parse::<u32>() else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(entry.path()) else {
+            continue;
+        };
+        let atime = meta.atime();
+        if now_sec - atime <= max_age_secs as i64 {
+            recent.push((minor, atime));
+        }
+    }
+
+    if let Some(max_atime) = recent.iter().map(|(_, a)| *a).max() {
+        for (minor, atime) in recent {
+            // Keep the most recently typed PTY (and any within 2s in case user just switched tabs)
+            if max_atime - atime <= 2 {
+                out.insert(minor);
+            }
+        }
+    }
+    out
+}
+/// ticks only read `/proc/<pid>/stat` and skip `readlink(exe)` + `read(cgroup)`.
+#[derive(Debug, Default)]
+pub struct ProcScanCache {
+    entries: HashMap<i32, ProcessSnapshot>,
+}
+
+impl ProcScanCache {
+    pub fn scan(&mut self, full_refresh: bool) -> Vec<ProcessSnapshot> {
+        let mut out = Vec::with_capacity(self.entries.len().max(512));
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return out;
+        };
+
+        let mut next_cache: HashMap<i32, ProcessSnapshot> =
+            HashMap::with_capacity(self.entries.len().max(512));
+
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(pid) = name_str.parse::<i32>() else {
+                continue;
+            };
+            let Ok(stat_raw) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some(parsed) = parse_proc_stat(&stat_raw) else {
+                continue;
+            };
+            let is_kthread = (parsed.flags & PF_KTHREAD) != 0;
+
+            let snap = if !full_refresh
+                && let Some(prev) = self.entries.get(&pid)
+                && prev.starttime == parsed.starttime
+                && prev.comm == parsed.comm
+                && prev.ppid == parsed.ppid
+            {
+                let mut reused = prev.clone();
+                reused.pgrp = parsed.pgrp;
+                reused.tty_nr = parsed.tty_nr;
+                reused.tpgid = parsed.tpgid;
+                reused.num_threads = parsed.num_threads;
+                reused
+            } else {
+                let (exe_name, cgroup) = if is_kthread {
+                    (None, String::new())
+                } else {
+                    let exe = fs::read_link(format!("/proc/{pid}/exe"))
+                        .ok()
+                        .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+                        .map(|s| s.strip_suffix(" (deleted)").unwrap_or(&s).to_string());
+                    let cg = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                        .ok()
+                        .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+                        .unwrap_or_default();
+                    (exe, cg)
+                };
+
+                ProcessSnapshot {
+                    pid,
+                    ppid: parsed.ppid,
+                    pgrp: parsed.pgrp,
+                    tty_nr: parsed.tty_nr,
+                    tpgid: parsed.tpgid,
+                    starttime: parsed.starttime,
+                    num_threads: parsed.num_threads,
+                    comm: parsed.comm,
+                    exe_name,
+                    cgroup,
+                    is_kernel_thread: is_kthread,
+                }
+            };
+
+            next_cache.insert(pid, snap.clone());
+            out.push(snap);
+        }
+
+        self.entries = next_cache;
+        out
+    }
+}
+
+pub fn scan_processes() -> Vec<ProcessSnapshot> {
+    let mut cache = ProcScanCache::default();
+    cache.scan(true)
+}
+
+pub fn list_process_threads(pid: i32) -> Vec<ThreadStat> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return out;
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Ok(tid) = name_str.parse::<i32>() else {
+            continue;
+        };
+        if let Ok(stat_raw) = fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat"))
+            && let Some(parsed) = parse_proc_stat(&stat_raw)
+        {
+            out.push(ThreadStat {
+                key: ThreadKey {
+                    tid,
+                    starttime: parsed.starttime,
+                },
+                nice: parsed.nice,
+            });
+        }
+    }
+    out
+}
+
+pub fn peer_owns_pid(peer_uid: u32, pid: i32) -> bool {
+    if peer_uid == 0 {
+        return Path::new(&format!("/proc/{pid}")).exists();
+    }
+    fs::metadata(format!("/proc/{pid}"))
+        .map(|m| m.uid() == peer_uid)
+        .unwrap_or(false)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedStat {
+    comm: String,
+    ppid: i32,
+    pgrp: i32,
+    tty_nr: i32,
+    tpgid: i32,
+    flags: u64,
+    nice: i32,
+    num_threads: u32,
+    starttime: u64,
+}
+
+fn parse_proc_stat(raw: &str) -> Option<ParsedStat> {
+    let open = raw.find('(')?;
+    let close = raw.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = raw[open + 1..close].to_string();
+    let rest = raw.get(close + 2..)?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    if fields.len() <= 19 {
+        return None;
+    }
+    let ppid = fields[1].parse::<i32>().ok()?;
+    let pgrp = fields[2].parse::<i32>().ok()?;
+    let tty_nr = fields[4].parse::<i32>().ok()?;
+    let tpgid = fields[5].parse::<i32>().ok()?;
+    let flags = fields[6].parse::<u64>().ok()?;
+    let nice = fields[16].parse::<i32>().ok()?;
+    let num_threads = fields[17].parse::<u32>().ok()?;
+    let starttime = fields[19].parse::<u64>().ok()?;
+    Some(ParsedStat {
+        comm,
+        ppid,
+        pgrp,
+        tty_nr,
+        tpgid,
+        flags,
+        nice,
+        num_threads,
+        starttime,
+    })
+}
+
+pub fn get_thread_sched_attr(tid: i32) -> Option<SchedAttr> {
+    let mut attr = SchedAttr::default();
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_sched_getattr,
+            tid as libc::pid_t,
+            &mut attr as *mut SchedAttr,
+            mem::size_of::<SchedAttr>() as u32,
+            0u32,
+        )
+    };
+    if rc == 0 { Some(attr) } else { None }
+}
+
+pub fn is_normal_policy(policy: u32) -> bool {
+    matches!(policy, SCHED_OTHER | SCHED_BATCH | SCHED_IDLE)
+}
+
+pub fn get_thread_affinity(tid: i32, all_cpus: &[usize]) -> Option<Vec<usize>> {
+    unsafe {
+        let mut set: libc::cpu_set_t = mem::zeroed();
+        if libc::sched_getaffinity(tid, mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return None;
+        }
+        let mut cpus = Vec::new();
+        for &c in all_cpus {
+            if libc::CPU_ISSET(c, &set) {
+                cpus.push(c);
+            }
+        }
+        Some(cpus)
+    }
+}
+
+pub fn apply_thread_target(
+    tid: i32,
+    current_nice: i32,
+    target: &ThreadTarget,
+    topo: &CpuTopology,
+) -> bool {
+    let Some(cur_attr) = get_thread_sched_attr(tid) else {
+        return false;
+    };
+    if !is_normal_policy(cur_attr.sched_policy) {
+        return false;
+    }
+
+    let mut changed = false;
+
+    let desired_cpus = topo.cpus_for_pool(target.cpu_pool);
+    unsafe {
+        let mut cur_set: libc::cpu_set_t = mem::zeroed();
+        let mut desired_set: libc::cpu_set_t = mem::zeroed();
+        libc::CPU_ZERO(&mut desired_set);
+        for &cpu in desired_cpus {
+            libc::CPU_SET(cpu, &mut desired_set);
+        }
+        let need_affinity = if libc::sched_getaffinity(
+            tid,
+            mem::size_of::<libc::cpu_set_t>(),
+            &mut cur_set,
+        ) == 0
+        {
+            !libc::CPU_EQUAL(&cur_set, &desired_set)
+        } else {
+            false
+        };
+        if need_affinity
+            && libc::sched_setaffinity(tid, mem::size_of::<libc::cpu_set_t>(), &desired_set) == 0
+        {
+            changed = true;
+        }
+    }
+
+    if cur_attr.sched_util_min != target.uclamp_min
+        || cur_attr.sched_util_max != target.uclamp_max
+    {
+        let mut new_attr = SchedAttr {
+            size: mem::size_of::<SchedAttr>() as u32,
+            sched_flags: SCHED_FLAG_KEEP_ALL
+                | SCHED_FLAG_UTIL_CLAMP_MIN
+                | SCHED_FLAG_UTIL_CLAMP_MAX,
+            sched_util_min: target.uclamp_min,
+            sched_util_max: target.uclamp_max,
+            ..Default::default()
+        };
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_sched_setattr,
+                tid as libc::pid_t,
+                &mut new_attr as *mut SchedAttr,
+                0u32,
+            )
+        };
+        if rc == 0 {
+            changed = true;
+        }
+    }
+
+    if let Some(desired_nice) = target.nice
+        && current_nice != desired_nice
+    {
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, desired_nice) };
+        if rc == 0 {
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+pub fn bind_control_socket() -> Result<UnixListener, String> {
+    fs::create_dir_all(SOCKET_DIR).map_err(|e| format!("create {SOCKET_DIR}: {e}"))?;
+    let _ = fs::set_permissions(SOCKET_DIR, fs::Permissions::from_mode(0o755));
+    let _ = fs::remove_file(SOCKET_PATH);
+    let listener = UnixListener::bind(SOCKET_PATH).map_err(|e| format!("bind {SOCKET_PATH}: {e}"))?;
+    fs::set_permissions(SOCKET_PATH, fs::Permissions::from_mode(0o666))
+        .map_err(|e| format!("chmod {SOCKET_PATH}: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("nonblocking socket: {e}"))?;
+    Ok(listener)
+}
+
+pub fn get_peer_cred(stream: &UnixStream) -> Option<PeerCred> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Some(PeerCred { uid: cred.uid })
+    } else {
+        None
+    }
+}
+
+pub fn send_control_command(cmd: &str) -> Result<String, String> {
+    let mut stream = UnixStream::connect(SOCKET_PATH)
+        .map_err(|e| format!("cannot connect to {SOCKET_PATH} (is lapmode.service running?): {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    stream
+        .write_all(format!("{cmd}\n").as_bytes())
+        .map_err(|e| format!("write error: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("read error: {e}"))?;
+    Ok(line.trim().to_string())
+}
+
+pub struct EventWatcher {
+    inotify_fd: RawFd,
+    signal_fd: RawFd,
+    socket_fd: RawFd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeEvent {
+    Timeout,
+    ProfileFileChanged,
+    SocketReady,
+    ReloadSignal,
+    TerminateSignal,
+}
+
+impl EventWatcher {
+    pub fn new(watch_dirs: &[&str], socket_fd: RawFd) -> Result<Self, String> {
+        let inotify_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if inotify_fd < 0 {
+            return Err("inotify_init1 failed".to_string());
+        }
+
+        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE;
+        for dir in watch_dirs {
+            if let Ok(cstr) = CString::new(*dir) {
+                let _ = unsafe { libc::inotify_add_watch(inotify_fd, cstr.as_ptr(), mask) };
+            }
+        }
+
+        let signal_fd = unsafe {
+            let mut sigset: libc::sigset_t = mem::zeroed();
+            libc::sigemptyset(&mut sigset);
+            libc::sigaddset(&mut sigset, libc::SIGTERM);
+            libc::sigaddset(&mut sigset, libc::SIGINT);
+            libc::sigaddset(&mut sigset, libc::SIGHUP);
+            if libc::sigprocmask(libc::SIG_BLOCK, &sigset, std::ptr::null_mut()) != 0 {
+                libc::close(inotify_fd);
+                return Err("sigprocmask failed".to_string());
+            }
+            let fd = libc::signalfd(-1, &sigset, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC);
+            if fd < 0 {
+                libc::close(inotify_fd);
+                return Err("signalfd failed".to_string());
+            }
+            fd
+        };
+
+        Ok(Self {
+            inotify_fd,
+            signal_fd,
+            socket_fd,
+        })
+    }
+
+    pub fn wait(&self, timeout_ms: i32) -> WakeEvent {
+        let mut fds = [
+            libc::pollfd {
+                fd: self.signal_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.socket_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.inotify_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if rc <= 0 {
+            return WakeEvent::Timeout;
+        }
+
+        if (fds[0].revents & libc::POLLIN) != 0 {
+            let mut info: libc::signalfd_siginfo = unsafe { mem::zeroed() };
+            let n = unsafe {
+                libc::read(
+                    self.signal_fd,
+                    &mut info as *mut _ as *mut libc::c_void,
+                    mem::size_of::<libc::signalfd_siginfo>(),
+                )
+            };
+            if n == mem::size_of::<libc::signalfd_siginfo>() as isize {
+                match info.ssi_signo as i32 {
+                    libc::SIGHUP => return WakeEvent::ReloadSignal,
+                    libc::SIGTERM | libc::SIGINT => return WakeEvent::TerminateSignal,
+                    _ => {}
+                }
+            }
+        }
+
+        if (fds[1].revents & libc::POLLIN) != 0 {
+            return WakeEvent::SocketReady;
+        }
+
+        if (fds[2].revents & libc::POLLIN) != 0 {
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        self.inotify_fd,
+                        buf.as_mut_ptr() as *mut libc::c_void,
+                        buf.len(),
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+            }
+            return WakeEvent::ProfileFileChanged;
+        }
+
+        WakeEvent::Timeout
+    }
+}
+
+impl Drop for EventWatcher {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.inotify_fd);
+            libc::close(self.signal_fd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sched_attr_matches_kernel_abi_size() {
+        assert_eq!(mem::size_of::<SchedAttr>(), 56);
+    }
+
+    #[test]
+    fn parses_proc_stat_with_spaces_and_parens() {
+        let sample = "48160 (Isolated Web Co) S 47984 47984 3028 0 -1 4194304 123 0 0 0 10 2 0 0 20 0 18 0 987654 0 0";
+        let parsed = parse_proc_stat(sample).expect("must parse");
+        assert_eq!(parsed.comm, "Isolated Web Co");
+        assert_eq!(parsed.ppid, 47984);
+        assert_eq!(parsed.flags, 4194304);
+        assert_eq!(parsed.nice, 0);
+        assert_eq!(parsed.num_threads, 18);
+        assert_eq!(parsed.starttime, 987654);
+
+        let kthread = "2 (kthreadd) S 0 0 0 0 -1 2129984 0 0 0 0 0 0 0 0 20 0 1 0 12 0 0";
+        let kp = parse_proc_stat(kthread).expect("must parse kthread");
+        assert_ne!(kp.flags & PF_KTHREAD, 0);
+
+        let neg_nice = "3189 (pipewire) S 3028 3189 3189 0 -1 4194304 0 0 0 0 0 0 0 0 9 -11 4 0 555 0 0";
+        let np = parse_proc_stat(neg_nice).expect("must parse negative nice");
+        assert_eq!(np.nice, -11);
+    }
+}

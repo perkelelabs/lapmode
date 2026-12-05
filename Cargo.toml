@@ -1,0 +1,11 @@
+[package]
+name = "lapmode"
+version = "0.1.0"
+edition = "2024"
+description = "Sane hybrid CPU power profiles for Linux laptops: fast foreground apps, cool lap, long battery"
+repository = "https://github.com/perkelelabs/lapmode"
+license = "MIT"
+publish = false
+
+[dependencies]
+libc = "0.2"

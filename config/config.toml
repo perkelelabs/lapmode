@@ -1,0 +1,121 @@
+# lapmode configuration (/etc/lapmode/config.toml)
+# Reload live without restarting: sudo systemctl reload lapmode
+
+[general]
+# Process scan and sysfs reconciliation interval in milliseconds
+# (Focus switches, `lapmode -- cmd`, and Power Mode changes still react in <1 ms via events)
+poll_interval_ms = 5000
+# Keep the previously focused app boosted for this long after Alt-Tab/Cmd-Tab (milliseconds)
+focus_grace_ms = 3000
+
+[rules]
+# Focus-Follows-Power:
+# Whichever window currently has focus automatically gets P-cores + full turbo.
+# Everything in the background drops onto the E/LP-E island (even idle browser tabs).
+#
+# Optional: apps listed in `always_vip` stay boosted even when in the background.
+always_vip = []
+
+# Used only when no compositor focus bridge (e.g. GNOME extension) has connected yet.
+fallback_vip = [
+    "firefox",
+    "org.mozilla.firefox",
+    "telegram",
+    "org.telegram.desktop",
+    "slack",
+    "com.slack.Slack",
+]
+
+# Desktop compositors and launchers: get VIP themselves, but do NOT pass VIP
+# status down to child applications they launch.
+vip_desktop = [
+    "gnome-shell",
+    "mutter-x11-frames",
+    "Xwayland",
+    "kwin_wayland",
+    "sway",
+    "Hyprland",
+]
+
+# Exempt processes: never throttled or repinned (audio, input, core system daemons).
+exempt = [
+    "systemd",
+    "systemd-journald",
+    "systemd-udevd",
+    "systemd-logind",
+    "systemd-resolved",
+    "dbus-broker",
+    "dbus-daemon",
+    "tuned",
+    "tuned-ppd",
+    "lapmode",
+    "polkitd",
+    "upowerd",
+    "rtkit-daemon",
+    "thermald",
+    "NetworkManager",
+    "wpa_supplicant",
+    "ModemManager",
+    "bluetoothd",
+    "pipewire",
+    "pipewire-pulse",
+    "wireplumber",
+    "ibus-daemon",
+]
+
+# Extra non-user.slice background tasks treated as "other" (throttled in balanced/power-saver).
+managed_system_bg = [
+    "dnf",
+    "dnf5",
+    "packagekitd",
+    "fwupd",
+    "rpm",
+    "flatpak",
+    "tracker-miner",
+    "localsearch",
+]
+
+[profiles.power-saver]
+# Ultra Eco (GNOME leaf icon): turbo OFF for maximum battery on flights or low charge.
+# Focused app still stays responsive on P-cores (non-turbo); background locked to E/LP-E cores.
+turbo = false
+p_core_epp = "balance_power"
+e_core_epp = "power"
+vip_cpus = "all"
+vip_uclamp_min = 512
+vip_uclamp_max = 1024
+vip_nice = -5
+other_cpus = "e"
+other_uclamp_min = 0
+other_uclamp_max = 256
+other_nice = 15
+
+[profiles.balanced]
+# Daily Driver (default, clean GNOME top bar with no icon):
+# Focused window gets P-cores + full turbo; everything in the background is pinned to E/LP-E
+# so P-cores sleep and your laptop stays cool in your lap.
+turbo = true
+p_core_epp = "balance_performance"
+e_core_epp = "power"
+vip_cpus = "all"
+vip_uclamp_min = 768
+vip_uclamp_max = 1024
+vip_nice = -5
+other_cpus = "e"
+other_uclamp_min = 0
+other_uclamp_max = 384
+other_nice = 10
+
+[profiles.performance]
+# Full Send (GNOME gauge icon): all processes uncapped on all cores for builds and heavy loads.
+turbo = true
+p_core_epp = "performance"
+e_core_epp = "performance"
+vip_cpus = "all"
+vip_uclamp_min = 0
+vip_uclamp_max = 1024
+vip_nice = 0
+other_cpus = "all"
+other_uclamp_min = 0
+other_uclamp_max = 1024
+other_nice = 0

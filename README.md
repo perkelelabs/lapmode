@@ -1,0 +1,87 @@
+# lapmode
+
+**Fast foreground. Cool lap. Long battery.**
+
+Zero-config **Focus-Follows-Power** hybrid CPU steering for Linux laptops (`tuned-ppd` + P/E core isolation + `uclamp` + per-core HWP/EPP).
+
+Built by **Perkele Labs** (`github.com/perkelelabs/lapmode`).
+
+## Why lapmode?
+
+Standard Linux power modes are blunt global switches:
+
+- **Stock Power Saver** kills turbo globally and makes your active window feel sluggish, while leaving a permanent leaf icon in your top bar.
+- **Stock Balanced** lets every background tab, container, shell, and updater wake up your P-cores and L3 cache, draining your battery and roasting your lap.
+
+## How lapmode works
+
+1. **Focus-Follows-Power (zero UI, zero manual lists):**
+   - An invisible, event-driven GNOME Shell focus bridge (or any Wayland compositor hook) tells `lapmode` which window has focus in under 1 ms.
+   - **Whichever app you are interacting with** automatically gets your **P-cores + full 4.5 GHz turbo** (`uclamp 768..1024`, `nice -5`) so typing, scrolling, and clicking feel instant, no matter the app.
+   - **Focused terminals (active PTY only):** When a terminal emulator (`kukka`, `ghostty`, `alacritty`, `kitty`, `ptyxis`, `konsole`, `foot`, etc.) has focus, `lapmode` boosts the terminal UI, its host PTY helper, and **only the exact foreground process group on the PTY you are actively typing in** (via Linux `devpts` `atime` + `tpgid`). Inactive panes (`btop`, `ping`, idle shells) and container builds (`libpod`/`docker`) stay pinned on LP-E.
+   - **Everything in the background** (including your 28 idle browser tabs once you switch away, after a 3-second grace window) drops onto your **E/LP-E efficiency island** (`epp=power`, `uclamp 0..384`, `nice +10`) so P-cores sleep and your laptop stays cool in your lap.
+
+2. **Three native GNOME Power Modes that finally make sense:**
+   - **Balanced *(default, clean top bar with no icon)* = Daily Driver:** Focused window gets full P-core turbo; background stays on LP-E with full `powersave` battery tweaks on battery.
+   - **Power Saver *(leaf icon)* = Ultra Eco / Long Flight:** Turbo disabled globally (`boost=0`); focused app still gets P-core preference (non-turbo) while background stays tightly locked to LP-E.
+   - **Performance *(gauge icon)* = Full Send:** All processes uncapped on all cores, full turbo, `performance` EPP.
+
+3. **One-prefix full speed for builds & AI agents (zero `sudo`):**
+   ```bash
+   # Prefix any command to run it at full speed, then drop back automatically
+   lapmode -- make build
+   lapmode -- cargo build --release
+   lapmode -- podman build -t myapp .       # auto-uses all-core lease for containers
+   lapmode --full -- ./heavy-job.sh         # explicit scoped all-core Full Send
+
+   # Temporary timed Full Send (auto-reverts when timer expires)
+   lapmode turbo 5m
+   lapmode turbo off
+
+   # Live inspection
+   lapmode status
+   lapmode check
+   ```
+
+## Compositor Focus Hooks
+
+- **GNOME Wayland (46-51):** Bundled invisible focus bridge (`gnome-extension/lapmode@perkelelabs.github.io`), installed automatically by `install.sh`. Zero icons, zero menus, purely event-driven on `notify::focus-window`.
+- **Sway / Hyprland / KDE / custom:** Call `lapmode focus <pid> [app_id]` from your focus hook, or write `FOCUS <pid> <app_id>\n` to `/run/lapmode/control.sock`.
+- **No focus bridge yet?** Falls back automatically to `fallback_vip` (`firefox`, `telegram`, `slack`) until the first `FOCUS` event arrives.
+
+## Build (Podman / Docker)
+
+```bash
+podman build -t lapmode-builder -f Containerfile .
+podman run --rm \
+  -v "$PWD:/src:Z" \
+  -v lapmode-cargo-home:/root/.cargo \
+  -v lapmode-target:/target \
+  -e CARGO_HOME=/root/.cargo \
+  -e CARGO_TARGET_DIR=/target \
+  -w /src \
+  lapmode-builder \
+  bash -c 'cargo test && cargo build --release'
+```
+
+Or build with a local Rust toolchain:
+
+```bash
+cargo test
+cargo build --release
+```
+
+## Install / Uninstall (Fedora / tuned-ppd)
+
+```bash
+sudo ./install.sh /path/to/lapmode
+sudo ./uninstall.sh
+```
+
+## Overview Deck
+
+See [docs/perkele-labs-lapmode.pdf](docs/perkele-labs-lapmode.pdf) for the 5-slide product overview and real ThinkPad X1 Carbon Gen 14 telemetry.
+
+## License
+
+MIT

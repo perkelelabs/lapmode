@@ -1,0 +1,18 @@
+[Unit]
+Description=lapmode - Sane hybrid CPU power profile steering daemon for Linux laptops
+After=tuned.service tuned-ppd.service
+Wants=tuned.service tuned-ppd.service
+
+[Service]
+Type=simple
+RuntimeDirectory=lapmode
+RuntimeDirectoryMode=0755
+ExecStart=/usr/local/bin/lapmode daemon --config /etc/lapmode/config.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+OOMScoreAdjust=-500
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

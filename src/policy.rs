@@ -1,0 +1,938 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use crate::config::{Config, PowerProfile, VipOverrides};
+use crate::topology::{CpuPool, CpuTopology};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessClass {
+    Vip,
+    Other,
+    Exempt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSnapshot {
+    pub pid: i32,
+    pub ppid: i32,
+    pub pgrp: i32,
+    pub tty_nr: i32,
+    pub tpgid: i32,
+    pub starttime: u64,
+    pub num_threads: u32,
+    pub comm: String,
+    pub exe_name: Option<String>,
+    pub cgroup: String,
+    pub is_kernel_thread: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ThreadKey {
+    pub tid: i32,
+    pub starttime: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadTarget {
+    pub cpu_pool: CpuPool,
+    pub uclamp_min: u32,
+    pub uclamp_max: u32,
+    pub nice: Option<i32>,
+}
+
+/// Identifies a currently (or recently) focused desktop window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusTarget {
+    /// Host PID of the focused window (None if sandboxed/unknown, e.g. Flatpak).
+    pub pid: Option<i32>,
+    /// Normalized matching tokens (desktop app ID, sandboxed Flatpak ID, wm_class).
+    pub tokens: Vec<String>,
+}
+
+impl FocusTarget {
+    pub fn label(&self) -> String {
+        if let Some(first) = self.tokens.first() {
+            first.clone()
+        } else if let Some(pid) = self.pid {
+            format!("pid:{pid}")
+        } else {
+            "none".to_string()
+        }
+    }
+}
+
+/// Live runtime state: Focus-Follows-Power window tracking, `lapmode -- <cmd>` PID boosts,
+/// scoped/timed Full Send leases, and optional always-VIP overrides.
+#[derive(Debug, Default)]
+pub struct RuntimeOverlays {
+    /// Persistent always-VIP overrides loaded from `/etc/lapmode/vip-override.toml`.
+    pub persisted: VipOverrides,
+    /// Ephemeral always-VIP additions for this daemon session only.
+    pub session_vip_added: HashSet<String>,
+    /// Ephemeral always-VIP removals for this daemon session only.
+    pub session_vip_removed: HashSet<String>,
+    /// True once a compositor focus bridge has reported at least one focused window.
+    pub focus_active: bool,
+    /// Currently focused window (automatically boosted to P-cores).
+    pub current_focus: Option<FocusTarget>,
+    /// Previously focused window kept boosted during the short grace period to avoid thrash.
+    pub previous_focus: Option<(FocusTarget, Instant)>,
+    /// Active `/dev/pts/<minor>` devices that received keyboard input recently (only populated
+    /// while a terminal emulator window has focus).
+    pub active_pty_minors: HashSet<u32>,
+    /// PIDs registered by `lapmode -- <cmd>` / `lapmode run` (PID + descendants become VIP).
+    pub boosted_pids: HashSet<i32>,
+    /// PIDs holding a scoped `lapmode --full` / container lease (forces Performance while alive).
+    pub full_lease_pids: HashSet<i32>,
+    /// Timed Full Send override (`lapmode turbo 5m`).
+    pub turbo_until: Option<Instant>,
+}
+
+impl RuntimeOverlays {
+    /// Update the currently focused window, moving the prior window into the grace window.
+    pub fn set_focus(&mut self, target: FocusTarget, now: Instant, grace: Duration) {
+        self.focus_active = true;
+        if self.current_focus.as_ref() == Some(&target) {
+            return;
+        }
+        if let Some(prev) = self.current_focus.take() {
+            if !grace.is_zero() {
+                self.previous_focus = Some((prev, now + grace));
+            }
+        }
+        if target.pid.is_some() || !target.tokens.is_empty() {
+            self.current_focus = Some(target);
+        }
+    }
+
+    pub fn focus_label(&self) -> Option<String> {
+        self.current_focus.as_ref().map(FocusTarget::label)
+    }
+
+    /// Always-VIP patterns (excluding ephemeral focus tokens).
+    pub fn always_vip_patterns(&self, cfg: &Config) -> Vec<String> {
+        let mut set: BTreeSet<String> = cfg
+            .always_vip
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        for r in &self.persisted.removed {
+            set.remove(r);
+        }
+        for a in &self.persisted.added {
+            set.insert(a.clone());
+        }
+        for r in &self.session_vip_removed {
+            set.remove(r);
+        }
+        for a in &self.session_vip_added {
+            set.insert(a.clone());
+        }
+        set.into_iter().collect()
+    }
+
+    /// Effective VIP pattern set for classification:
+    /// - `always_vip` + persisted/session overrides
+    /// - When focus tracking is active: currently focused window (+ grace-period previous window)
+    /// - When focus tracking has NOT connected yet: `fallback_vip`
+    pub fn effective_vip_patterns(&self, cfg: &Config) -> Vec<String> {
+        let mut set: BTreeSet<String> = self.always_vip_patterns(cfg).into_iter().collect();
+
+        if self.focus_active {
+            if let Some(cur) = &self.current_focus {
+                for t in &cur.tokens {
+                    set.insert(t.clone());
+                }
+            }
+            if let Some((prev, _)) = &self.previous_focus {
+                for t in &prev.tokens {
+                    set.insert(t.clone());
+                }
+            }
+        } else {
+            for f in &cfg.fallback_vip {
+                let norm = f.to_ascii_lowercase();
+                if !self.persisted.removed.contains(&norm)
+                    && !self.session_vip_removed.contains(&norm)
+                {
+                    set.insert(norm);
+                }
+            }
+        }
+
+        set.into_iter().collect()
+    }
+
+    pub fn focused_pids(&self) -> HashSet<i32> {
+        let mut pids = HashSet::new();
+        if let Some(cur) = &self.current_focus
+            && let Some(pid) = cur.pid
+            && pid > 2
+        {
+            pids.insert(pid);
+        }
+        if let Some((prev, _)) = &self.previous_focus
+            && let Some(pid) = prev.pid
+            && pid > 2
+        {
+            pids.insert(pid);
+        }
+        pids
+    }
+
+    pub fn add_session_vip(&mut self, pattern: String) {
+        self.session_vip_removed.remove(&pattern);
+        self.session_vip_added.insert(pattern);
+    }
+
+    pub fn remove_session_vip(&mut self, pattern: String) {
+        self.session_vip_added.remove(&pattern);
+        self.session_vip_removed.insert(pattern);
+    }
+
+    pub fn set_turbo_seconds(&mut self, now: Instant, secs: u64) {
+        if secs == 0 {
+            self.turbo_until = None;
+        } else {
+            self.turbo_until = Some(now + Duration::from_secs(secs));
+        }
+    }
+
+    pub fn turbo_remaining_secs(&self, now: Instant) -> u64 {
+        match self.turbo_until {
+            Some(until) if until > now => until.duration_since(now).as_secs().max(1),
+            _ => 0,
+        }
+    }
+
+    pub fn is_full_send_active(&self, now: Instant) -> bool {
+        !self.full_lease_pids.is_empty() || self.turbo_remaining_secs(now) > 0
+    }
+
+    pub fn effective_profile(&self, base: PowerProfile, now: Instant) -> PowerProfile {
+        if self.is_full_send_active(now) {
+            PowerProfile::Performance
+        } else {
+            base
+        }
+    }
+
+    /// Next deadline when an ephemeral timer (focus grace or turbo) will expire.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        match (self.turbo_until, self.previous_focus.as_ref().map(|(_, t)| *t)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Prune expired timers and dead PIDs.
+    pub fn prune(&mut self, now: Instant, live_pids: &HashSet<i32>) {
+        if let Some(until) = self.turbo_until
+            && now >= until
+        {
+            self.turbo_until = None;
+        }
+        if let Some((_, until)) = &self.previous_focus
+            && now >= *until
+        {
+            self.previous_focus = None;
+        }
+        self.boosted_pids.retain(|pid| live_pids.contains(pid));
+        self.full_lease_pids.retain(|pid| live_pids.contains(pid));
+    }
+}
+
+pub fn tty_pts_minor(tty_nr: i32) -> Option<u32> {
+    if tty_nr <= 0 {
+        return None;
+    }
+    let dev = tty_nr as u32;
+    let major = (dev >> 8) & 0xfff;
+    // Linux Unix98 PTY slave major numbers are 136..=143
+    if (136..=143).contains(&major) {
+        let minor = (dev & 0xff) | ((dev >> 12) & 0xfff00);
+        Some(minor)
+    } else {
+        None
+    }
+}
+
+pub fn is_focused_terminal(overlays: &RuntimeOverlays) -> bool {
+    const TERMINAL_TOKENS: &[&str] = &[
+        "kukka",
+        "dev.kukka.kukka",
+        "ghostty",
+        "com.mitchellh.ghostty",
+        "alacritty",
+        "kitty",
+        "wezterm",
+        "ptyxis",
+        "org.gnome.ptyxis",
+        "gnome-terminal",
+        "org.gnome.terminal",
+        "konsole",
+        "org.kde.konsole",
+        "foot",
+        "xfce4-terminal",
+        "tilix",
+        "terminator",
+    ];
+    let Some(cur) = &overlays.current_focus else {
+        return false;
+    };
+    cur.tokens
+        .iter()
+        .any(|t| TERMINAL_TOKENS.iter().any(|term| t == term))
+}
+
+fn is_isolated_bg_cgroup(cgroup: &str) -> bool {
+    let cg = cgroup.to_ascii_lowercase();
+    cg.contains("libpod-")
+        || cg.contains("docker-")
+        || cg.contains("containerd-")
+        || cg.ends_with("/container")
+        || cg.contains("-spawn-")
+}
+
+fn leaf_cgroup_unit(cgroup: &str) -> &str {
+    cgroup.rsplit('/').next().unwrap_or(cgroup)
+}
+
+fn is_terminal_emulator(p: &ProcessSnapshot) -> bool {
+    const TERMINALS: &[&str] = &[
+        "kukka",
+        "kukka-host-agent",
+        "kukka-host-agen",
+        "ghostty",
+        "alacritty",
+        "kitty",
+        "wezterm-gui",
+        "ptyxis",
+        "gnome-terminal-",
+        "gnome-terminal-server",
+        "konsole",
+        "foot",
+        "xfce4-terminal",
+        "tilix",
+        "terminator",
+        "urxvt",
+        "xterm",
+    ];
+    let comm = p.comm.to_ascii_lowercase();
+    let exe = p.exe_name.as_deref().map(|s| s.to_ascii_lowercase());
+    TERMINALS
+        .iter()
+        .any(|t| comm == *t || exe.as_deref() == Some(*t))
+}
+
+fn is_focused_terminal_helper(p: &ProcessSnapshot, patterns: &[String]) -> bool {
+    // Match helper daemons like `kukka-host-agent` when `kukka` is focused.
+    let exe = p.exe_name.as_deref().map(|s| s.to_ascii_lowercase());
+    let comm = p.comm.to_ascii_lowercase();
+    patterns.iter().any(|pat| {
+        if pat.len() < 3 || pat.contains('.') {
+            return false;
+        }
+        let prefix = format!("{pat}-");
+        exe.as_deref().is_some_and(|e| e.starts_with(&prefix)) || comm.starts_with(&prefix)
+    })
+}
+
+fn is_container_cgroup(cgroup: &str) -> bool {
+    let cg = cgroup.to_ascii_lowercase();
+    cg.contains("libpod-")
+        || cg.contains("docker-")
+        || cg.contains("containerd-")
+        || cg.ends_with("/container")
+}
+
+fn has_terminal_ancestor(mut ppid: i32, by_pid: &HashMap<i32, &ProcessSnapshot>) -> bool {
+    let mut depth = 0;
+    while ppid > 1 && depth < 16 {
+        let Some(parent) = by_pid.get(&ppid) else {
+            return false;
+        };
+        if is_terminal_emulator(parent) {
+            return true;
+        }
+        if parent.ppid == ppid {
+            return false;
+        }
+        ppid = parent.ppid;
+        depth += 1;
+    }
+    false
+}
+
+/// Pure, hardware-free classification of all processes in a snapshot.
+pub fn classify_processes(
+    procs: &[ProcessSnapshot],
+    cfg: &Config,
+    overlays: &RuntimeOverlays,
+) -> HashMap<i32, ProcessClass> {
+    let vip_patterns = overlays.effective_vip_patterns(cfg);
+    let focused_pids = overlays.focused_pids();
+    let vip_desktop_patterns: Vec<String> = cfg
+        .vip_desktop
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    let exempt_patterns: Vec<String> = cfg.exempt.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let sys_bg_patterns: Vec<String> = cfg
+        .managed_system_bg
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let by_pid: HashMap<i32, &ProcessSnapshot> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut direct_vip: HashSet<i32> = HashSet::new();
+    let mut no_inherit_vip: HashSet<i32> = HashSet::new();
+    let mut exempt: HashSet<i32> = HashSet::new();
+
+    let terminal_focused = is_focused_terminal(overlays);
+
+    for p in procs {
+        if p.pid <= 2 || p.ppid == 2 || p.is_kernel_thread {
+            exempt.insert(p.pid);
+            continue;
+        }
+        // Explicit `lapmode -- <cmd>` PID boosts take precedence over everything (including
+        // `exempt`, terminal boundaries, and spawn scopes).
+        if overlays.boosted_pids.contains(&p.pid) {
+            direct_vip.insert(p.pid);
+            continue;
+        }
+        if matches_name(p, &exempt_patterns) {
+            exempt.insert(p.pid);
+            continue;
+        }
+        if matches_name(p, &vip_desktop_patterns) {
+            no_inherit_vip.insert(p.pid);
+            continue;
+        }
+
+        // When a terminal window is focused, boost the foreground process group on the exact
+        // PTY where the user is actively typing (e.g. active `agy`, `nvim`, `zsh` pane),
+        // while leaving inactive panes (`btop`, `ping`, idle tabs) and containers on LP-E.
+        if terminal_focused
+            && !is_container_cgroup(&p.cgroup)
+            && p.pgrp > 0
+            && p.pgrp == p.tpgid
+            && tty_pts_minor(p.tty_nr).is_some_and(|m| overlays.active_pty_minors.contains(&m))
+        {
+            no_inherit_vip.insert(p.pid);
+            continue;
+        }
+
+        // Boost focused terminal host-helper daemons (e.g. `kukka-host-agent`) without
+        // propagating VIP to spawned child shells.
+        if terminal_focused
+            && !is_isolated_bg_cgroup(&p.cgroup)
+            && is_focused_terminal_helper(p, &vip_patterns)
+        {
+            no_inherit_vip.insert(p.pid);
+            continue;
+        }
+
+        // Container workloads (libpod/docker), spawned terminal shell scopes (-spawn-), and
+        // shells/commands running inside a terminal emulator never receive automatic focus VIP;
+        // use `lapmode -- <cmd>` to boost them explicitly.
+        if is_isolated_bg_cgroup(&p.cgroup) || has_terminal_ancestor(p.ppid, &by_pid) {
+            continue;
+        }
+        if focused_pids.contains(&p.pid) || matches_vip(p, &vip_patterns) {
+            if is_terminal_emulator(p) {
+                no_inherit_vip.insert(p.pid);
+            } else {
+                direct_vip.insert(p.pid);
+            }
+        }
+    }
+
+    let mut result = HashMap::with_capacity(procs.len());
+    for p in procs {
+        if exempt.contains(&p.pid) {
+            result.insert(p.pid, ProcessClass::Exempt);
+            continue;
+        }
+        if direct_vip.contains(&p.pid) || no_inherit_vip.contains(&p.pid) {
+            result.insert(p.pid, ProcessClass::Vip);
+            continue;
+        }
+        // Allow inheritance from explicit `lapmode -- <cmd>` boosts even inside spawn scopes,
+        // but never leak focus VIP into container scopes.
+        let allow_inherit = !p.cgroup.to_ascii_lowercase().contains("libpod-")
+            && !p.cgroup.to_ascii_lowercase().contains("docker-")
+            && !p.cgroup.to_ascii_lowercase().ends_with("/container");
+        if allow_inherit
+            && has_vip_ancestor(p.ppid, &by_pid, &direct_vip, &no_inherit_vip, &exempt)
+        {
+            result.insert(p.pid, ProcessClass::Vip);
+            continue;
+        }
+        if is_managed_other(p, &sys_bg_patterns) {
+            result.insert(p.pid, ProcessClass::Other);
+        } else {
+            result.insert(p.pid, ProcessClass::Exempt);
+        }
+    }
+
+    result
+}
+
+fn matches_name(p: &ProcessSnapshot, patterns: &[String]) -> bool {
+    let comm = p.comm.to_ascii_lowercase();
+    let exe = p.exe_name.as_deref().map(|s| s.to_ascii_lowercase());
+    patterns.iter().any(|pat| {
+        comm == *pat
+            || (pat.len() >= 15 && comm == pat[..15])
+            || exe.as_deref() == Some(pat.as_str())
+    })
+}
+
+fn matches_vip(p: &ProcessSnapshot, patterns: &[String]) -> bool {
+    if matches_name(p, patterns) {
+        return true;
+    }
+    // Match only against the leaf cgroup unit (e.g. `app-flatpak-com.slack.Slack-123.scope`),
+    // NOT parent slices like `app-dev.kukka.Kukka.slice`, so spawned child scopes never inherit VIP.
+    let leaf = leaf_cgroup_unit(&p.cgroup).to_ascii_lowercase();
+    patterns
+        .iter()
+        .any(|pat| !pat.is_empty() && cgroup_contains_token(&leaf, pat))
+}
+
+fn cgroup_contains_token(cgroup: &str, pat: &str) -> bool {
+    if pat.contains('.') {
+        return cgroup.contains(pat);
+    }
+    for seg in cgroup.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if seg == pat {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_vip_ancestor(
+    mut ppid: i32,
+    by_pid: &HashMap<i32, &ProcessSnapshot>,
+    direct_vip: &HashSet<i32>,
+    desktop_vip: &HashSet<i32>,
+    exempt: &HashSet<i32>,
+) -> bool {
+    let mut depth = 0;
+    while ppid > 1 && depth < 16 {
+        if direct_vip.contains(&ppid) {
+            return true;
+        }
+        if desktop_vip.contains(&ppid) || exempt.contains(&ppid) {
+            return false;
+        }
+        let Some(parent) = by_pid.get(&ppid) else {
+            return false;
+        };
+        if parent.ppid == ppid {
+            return false;
+        }
+        ppid = parent.ppid;
+        depth += 1;
+    }
+    false
+}
+
+fn is_managed_other(p: &ProcessSnapshot, sys_bg_patterns: &[String]) -> bool {
+    if p.cgroup.contains("/user.slice/") {
+        return true;
+    }
+    let comm = p.comm.to_ascii_lowercase();
+    let exe = p.exe_name.as_deref().map(|s| s.to_ascii_lowercase());
+    sys_bg_patterns.iter().any(|pat| {
+        comm == *pat
+            || comm.starts_with(pat)
+            || exe
+                .as_deref()
+                .is_some_and(|e| e == pat || e.starts_with(pat))
+    })
+}
+
+#[derive(Debug, Default)]
+pub struct PolicyState {
+    original_nice: HashMap<ThreadKey, i32>,
+    last_applied: HashMap<ThreadKey, ThreadTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesiredSysfs {
+    pub no_turbo: bool,
+    pub per_cpu_epp: Vec<(usize, String)>,
+}
+
+impl PolicyState {
+    pub fn desired_sysfs(
+        profile: PowerProfile,
+        cfg: &Config,
+        topo: &CpuTopology,
+    ) -> DesiredSysfs {
+        let s = cfg.profile_settings(profile);
+        let mut per_cpu_epp = Vec::with_capacity(topo.all_cpus.len());
+        for &cpu in &topo.all_cpus {
+            let epp = if topo.is_hybrid && topo.eff_cpus.contains(&cpu) {
+                s.e_core_epp.clone()
+            } else {
+                s.p_core_epp.clone()
+            };
+            per_cpu_epp.push((cpu, epp));
+        }
+        DesiredSysfs {
+            no_turbo: !s.turbo,
+            per_cpu_epp,
+        }
+    }
+
+    pub fn plan_thread(
+        &mut self,
+        key: ThreadKey,
+        class: ProcessClass,
+        current_nice: i32,
+        profile: PowerProfile,
+        cfg: &Config,
+    ) -> Option<ThreadTarget> {
+        let s = cfg.profile_settings(profile);
+
+        if class == ProcessClass::Exempt || profile == PowerProfile::Performance {
+            if let Some(orig_nice) = self.original_nice.remove(&key) {
+                self.last_applied.remove(&key);
+                return Some(ThreadTarget {
+                    cpu_pool: CpuPool::All,
+                    uclamp_min: 0,
+                    uclamp_max: 1024,
+                    nice: Some(orig_nice),
+                });
+            }
+            return None;
+        }
+
+        let orig_nice = *self.original_nice.entry(key).or_insert(current_nice);
+        if class == ProcessClass::Other && orig_nice < 0 {
+            self.original_nice.remove(&key);
+            self.last_applied.remove(&key);
+            return None;
+        }
+
+        let target = match class {
+            ProcessClass::Vip => {
+                let desired_nice = orig_nice.min(s.vip_nice);
+                ThreadTarget {
+                    cpu_pool: s.vip_cpus,
+                    uclamp_min: s.vip_uclamp_min,
+                    uclamp_max: s.vip_uclamp_max,
+                    nice: Some(desired_nice),
+                }
+            }
+            ProcessClass::Other => {
+                let desired_nice = orig_nice.max(s.other_nice);
+                ThreadTarget {
+                    cpu_pool: s.other_cpus,
+                    uclamp_min: s.other_uclamp_min,
+                    uclamp_max: s.other_uclamp_max,
+                    nice: Some(desired_nice),
+                }
+            }
+            ProcessClass::Exempt => unreachable!(),
+        };
+
+        if self.last_applied.get(&key) == Some(&target) {
+            return None;
+        }
+        self.last_applied.insert(key, target);
+        Some(target)
+    }
+
+    pub fn retain_live(&mut self, live: &HashSet<ThreadKey>) {
+        self.original_nice.retain(|k, _| live.contains(k));
+        self.last_applied.retain(|k, _| live.contains(k));
+    }
+
+    pub fn drain_restore_all(&mut self) -> Vec<(ThreadKey, ThreadTarget)> {
+        self.last_applied.clear();
+        self.original_nice
+            .drain()
+            .map(|(key, orig_nice)| {
+                (
+                    key,
+                    ThreadTarget {
+                        cpu_pool: CpuPool::All,
+                        uclamp_min: 0,
+                        uclamp_max: 1024,
+                        nice: Some(orig_nice),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    pub fn tracked_count(&self) -> usize {
+        self.original_nice.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::topology::CpuInfo;
+
+    fn sample_topo() -> CpuTopology {
+        CpuTopology::from_infos(vec![
+            CpuInfo { id: 0, capacity: Some(1024), max_freq_khz: Some(2100000) },
+            CpuInfo { id: 1, capacity: Some(1024), max_freq_khz: Some(2100000) },
+            CpuInfo { id: 4, capacity: Some(682), max_freq_khz: Some(1600000) },
+            CpuInfo { id: 5, capacity: Some(682), max_freq_khz: Some(1600000) },
+        ])
+    }
+
+    fn mk_proc(
+        pid: i32,
+        ppid: i32,
+        comm: &str,
+        exe: Option<&str>,
+        cgroup: &str,
+    ) -> ProcessSnapshot {
+        ProcessSnapshot {
+            pid,
+            ppid,
+            pgrp: pid,
+            tty_nr: 0,
+            tpgid: -1,
+            starttime: pid as u64,
+            num_threads: 1,
+            comm: comm.into(),
+            exe_name: exe.map(|s| s.into()),
+            cgroup: cgroup.into(),
+            is_kernel_thread: false,
+        }
+    }
+
+    #[test]
+    fn focus_follows_power_boosts_focused_and_demotes_background_after_grace() {
+        let cfg = Config::default();
+        let mut ov = RuntimeOverlays::default();
+        let t0 = Instant::now();
+        let grace = Duration::from_secs(3);
+
+        let procs = vec![
+            mk_proc(100, 1, "firefox", Some("firefox"), "0::/user.slice/user-1000.slice/session.slice/xdg-desktop-portal.service"),
+            mk_proc(101, 100, "Isolated Web Co", Some("firefox"), "0::/user.slice/user-1000.slice/session.slice/xdg-desktop-portal.service"),
+            mk_proc(200, 1, "powernote", Some("powernote"), "0::/user.slice/user-1000.slice/app.slice/app-gnome-powernote.scope"),
+        ];
+
+        // Before focus bridge connects: fallback_vip keeps Firefox VIP, Powernote is Other
+        let m0 = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(m0[&100], ProcessClass::Vip);
+        assert_eq!(m0[&101], ProcessClass::Vip);
+        assert_eq!(m0[&200], ProcessClass::Other);
+
+        // User focuses Firefox -> Firefox is VIP, Powernote is Other
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(100),
+                tokens: vec!["firefox".into()],
+            },
+            t0,
+            grace,
+        );
+        let m1 = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(m1[&100], ProcessClass::Vip);
+        assert_eq!(m1[&101], ProcessClass::Vip);
+        assert_eq!(m1[&200], ProcessClass::Other);
+
+        // User Cmd-Tabs to Powernote -> Powernote becomes VIP immediately; Firefox stays VIP during 3s grace
+        let t1 = t0 + Duration::from_secs(1);
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(200),
+                tokens: vec!["powernote".into()],
+            },
+            t1,
+            grace,
+        );
+        let m2 = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(m2[&200], ProcessClass::Vip);
+        assert_eq!(m2[&100], ProcessClass::Vip);
+
+        // After 3s grace expires -> background Firefox tabs drop to LP-E (Other)!
+        let t2 = t1 + Duration::from_secs(4);
+        let live: HashSet<i32> = [100, 101, 200].into_iter().collect();
+        ov.prune(t2, &live);
+        let m3 = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(m3[&200], ProcessClass::Vip);
+        assert_eq!(m3[&100], ProcessClass::Other);
+        assert_eq!(m3[&101], ProcessClass::Other);
+    }
+
+    #[test]
+    fn lapmode_run_client_pid_overrides_exempt_name() {
+        let cfg = Config::default();
+        let mut ov = RuntimeOverlays::default();
+        ov.boosted_pids.insert(900);
+
+        let procs = vec![
+            mk_proc(800, 1, "lapmode", Some("lapmode"), "0::/system.slice/lapmode.service"),
+            mk_proc(900, 1, "lapmode", Some("lapmode"), "0::/user.slice/user-1000.slice/term.scope"),
+            mk_proc(901, 900, "make", Some("make"), "0::/user.slice/user-1000.slice/term.scope"),
+        ];
+
+        let map = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(map[&800], ProcessClass::Exempt);
+        assert_eq!(map[&900], ProcessClass::Vip);
+        assert_eq!(map[&901], ProcessClass::Vip);
+    }
+
+    #[test]
+    fn turbo_timer_and_full_lease_override_effective_profile() {
+        let mut ov = RuntimeOverlays::default();
+        let t0 = Instant::now();
+        assert_eq!(ov.effective_profile(PowerProfile::Balanced, t0), PowerProfile::Balanced);
+
+        ov.set_turbo_seconds(t0, 120);
+        assert_eq!(ov.effective_profile(PowerProfile::Balanced, t0), PowerProfile::Performance);
+
+        let t_later = t0 + Duration::from_secs(121);
+        ov.prune(t_later, &HashSet::new());
+        assert_eq!(ov.effective_profile(PowerProfile::Balanced, t_later), PowerProfile::Balanced);
+
+        ov.full_lease_pids.insert(888);
+        assert_eq!(ov.effective_profile(PowerProfile::Balanced, t_later), PowerProfile::Performance);
+        ov.prune(t_later, &HashSet::new());
+        assert_eq!(ov.effective_profile(PowerProfile::Balanced, t_later), PowerProfile::Balanced);
+    }
+
+    #[test]
+    fn gnome_shell_is_vip_but_does_not_leak_vip_to_launched_apps() {
+        let cfg = Config::default();
+        let ov = RuntimeOverlays::default();
+        let procs = vec![
+            mk_proc(3225, 1, "gnome-shell", Some("gnome-shell"), "0::/user.slice/user-1000.slice/user@1000.service/session.slice/org.gnome.Shell@wayland.service"),
+            mk_proc(544715, 3225, "1password", Some("1password"), "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.onepassword.OnePassword-544715.scope"),
+        ];
+        let map = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(map[&3225], ProcessClass::Vip);
+        assert_eq!(map[&544715], ProcessClass::Other);
+    }
+
+    #[test]
+    fn focused_terminal_boosts_ui_only_not_spawned_panes_btop_ping_or_containers() {
+        let cfg = Config::default();
+        let mut ov = RuntimeOverlays::default();
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(1267230),
+                tokens: vec!["dev.kukka.kukka".into(), "kukka".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(3),
+        );
+
+        ov.active_pty_minors.insert(21);
+
+        // /dev/pts/21 => major 136 (0x88), minor 21 => (136 << 8) | 21 = 34837
+        let pts21 = (136 << 8) | 21;
+        let pts6 = (136 << 8) | 6;
+
+        let mut active_agy = mk_proc(
+            1058637,
+            1058542,
+            "agy",
+            Some("agy"),
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-active.scope",
+        );
+        active_agy.tty_nr = pts21;
+        active_agy.pgrp = 1058637;
+        active_agy.tpgid = 1058637;
+
+        let mut inactive_btop = mk_proc(
+            984252,
+            372127,
+            "btop",
+            Some("btop"),
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-dde8c4cc.scope",
+        );
+        inactive_btop.tty_nr = pts6;
+        inactive_btop.pgrp = 984252;
+        inactive_btop.tpgid = 984252;
+
+        let procs = vec![
+            mk_proc(1267230, 1, "kukka", Some("kukka"), "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-dev.kukka.Kukka-2545999762.scope"),
+            mk_proc(1267253, 1, "kukka-host-agen", Some("kukka-host-agent"), "0::/user.slice/user-1000.slice/user@1000.service/app.slice/flatpak-session-helper.service"),
+            active_agy,
+            inactive_btop,
+            mk_proc(531007, 385405, "ping", Some("ping"), "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-8426ac4a.scope"),
+            mk_proc(1294291, 1294013, "podman", Some("podman"), "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-c4b0d759.scope"),
+            mk_proc(1300271, 1295557, "rustc", Some("rustc"), "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-357e81d8.scope/container"),
+            mk_proc(1267999, 1267230, "zsh", Some("zsh"), "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-dev.kukka.Kukka-2545999762.scope"),
+        ];
+
+        let map = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(map[&1267230], ProcessClass::Vip); // kukka UI
+        assert_eq!(map[&1267253], ProcessClass::Vip); // kukka-host-agent PTY bridge
+        assert_eq!(map[&1058637], ProcessClass::Vip); // active typed-in agy pane!
+        assert_eq!(map[&984252], ProcessClass::Other); // inactive btop tab -> LP-E
+        assert_eq!(map[&531007], ProcessClass::Other); // ping -> LP-E
+        assert_eq!(map[&1294291], ProcessClass::Other); // podman -> LP-E
+        assert_eq!(map[&1300271], ProcessClass::Other); // container rustc -> LP-E
+        assert_eq!(map[&1267999], ProcessClass::Other); // idle child zsh -> LP-E
+    }
+
+    #[test]
+    fn state_machine_transitions_and_restores_cleanly() {
+        let cfg = Config::default();
+        let mut st = PolicyState::default();
+        let vip = ThreadKey { tid: 100, starttime: 1 };
+        let other = ThreadKey { tid: 400, starttime: 2 };
+
+        let t_vip = st
+            .plan_thread(vip, ProcessClass::Vip, 0, PowerProfile::Balanced, &cfg)
+            .unwrap();
+        assert_eq!(t_vip.uclamp_min, 768);
+        assert_eq!(t_vip.nice, Some(-5));
+
+        let t_other = st
+            .plan_thread(other, ProcessClass::Other, 0, PowerProfile::Balanced, &cfg)
+            .unwrap();
+        assert_eq!(t_other.cpu_pool, CpuPool::Eff);
+        assert_eq!(t_other.uclamp_max, 384);
+        assert_eq!(t_other.nice, Some(10));
+
+        let r_vip = st
+            .plan_thread(vip, ProcessClass::Vip, -5, PowerProfile::Performance, &cfg)
+            .unwrap();
+        assert_eq!(r_vip.nice, Some(0));
+        let r_other = st
+            .plan_thread(other, ProcessClass::Other, 10, PowerProfile::Performance, &cfg)
+            .unwrap();
+        assert_eq!(r_other.cpu_pool, CpuPool::All);
+        assert_eq!(r_other.nice, Some(0));
+        assert_eq!(st.tracked_count(), 0);
+    }
+
+    #[test]
+    fn desired_sysfs_sets_per_core_epp_for_hybrid_cpu() {
+        let cfg = Config::default();
+        let topo = sample_topo();
+        let sys_bal = PolicyState::desired_sysfs(PowerProfile::Balanced, &cfg, &topo);
+        assert!(!sys_bal.no_turbo);
+        assert_eq!(
+            sys_bal.per_cpu_epp,
+            vec![
+                (0, "balance_performance".into()),
+                (1, "balance_performance".into()),
+                (4, "power".into()),
+                (5, "power".into()),
+            ]
+        );
+        let sys_eco = PolicyState::desired_sysfs(PowerProfile::PowerSaver, &cfg, &topo);
+        assert!(sys_eco.no_turbo);
+    }
+}

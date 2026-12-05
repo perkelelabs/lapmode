@@ -1,0 +1,1190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Perkele Labs presents: lapmode</title>
+<style>
+  @page {
+    size: 297mm 167mm;
+    margin: 0;
+  }
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  :root {
+    --black: #0A0B0E;
+    --charcoal: #111318;
+    --panel: #171A21;
+    --paper: #F4F1EA;
+    --paper-card: #ECE8DE;
+    --ink: #111215;
+    --ink-dim: #4B505C;
+    --ink-muted: #767B88;
+    --white: #F8F7F4;
+    --white-dim: #A6ACB8;
+    --white-muted: #6E7482;
+    --red: #E83828;
+    --red-bright: #FF4A38;
+    --emerald: #00B87C;
+    --emerald-bright: #10D994;
+    --cyan: #25A4E8;
+    --line-dark: rgba(255, 255, 255, 0.11);
+    --line-light: rgba(17, 18, 21, 0.14);
+    --sans: "Liberation Sans", "FreeSans", sans-serif;
+    --mono: "Liberation Mono", "FreeMono", monospace;
+  }
+
+  html, body {
+    font-family: var(--sans);
+    background: var(--black);
+  }
+
+  .slide {
+    width: 297mm;
+    height: 167mm;
+    position: relative;
+    overflow: hidden;
+    page-break-after: always;
+    break-after: page;
+    padding: 12mm 15mm 11mm 15mm;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  .slide:last-child {
+    page-break-after: auto;
+    break-after: auto;
+  }
+
+  .slide-dark {
+    background: var(--black);
+    color: var(--white);
+  }
+
+  .slide-charcoal {
+    background: var(--charcoal);
+    color: var(--white);
+  }
+
+  .slide-paper {
+    background: var(--paper);
+    color: var(--ink);
+  }
+
+  /* Subtle registration grid */
+  .reg-grid-dark {
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(255,255,255,0.025) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,0.025) 1px, transparent 1px);
+    background-size: 14mm 14mm;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .reg-grid-light {
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(17,18,21,0.04) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(17,18,21,0.04) 1px, transparent 1px);
+    background-size: 14mm 14mm;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .slide > *:not(.reg-grid-dark):not(.reg-grid-light):not(.bg-accent) {
+    position: relative;
+    z-index: 2;
+  }
+
+  /* Header / Footer Chrome */
+  .chrome-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 8.2pt;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    padding-bottom: 3.5mm;
+  }
+
+  .slide-dark .chrome-top,
+  .slide-charcoal .chrome-top {
+    color: var(--white-muted);
+    border-bottom: 1px solid var(--line-dark);
+  }
+
+  .slide-paper .chrome-top {
+    color: var(--ink-muted);
+    border-bottom: 1px solid var(--line-light);
+  }
+
+  .chrome-bot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 7.8pt;
+    letter-spacing: 0.06em;
+    padding-top: 3mm;
+  }
+
+  .slide-dark .chrome-bot,
+  .slide-charcoal .chrome-bot {
+    color: var(--white-muted);
+    border-top: 1px solid var(--line-dark);
+  }
+
+  .slide-paper .chrome-bot {
+    color: var(--ink-muted);
+    border-top: 1px solid var(--line-light);
+  }
+
+  .brand-mark {
+    display: inline-flex;
+    align-items: center;
+    gap: 2.6mm;
+    font-weight: 700;
+    letter-spacing: 0.15em;
+  }
+
+  .slide-dark .brand-mark,
+  .slide-charcoal .brand-mark {
+    color: var(--white);
+  }
+
+  .slide-paper .brand-mark {
+    color: var(--ink);
+  }
+
+  .sq {
+    width: 2.8mm;
+    height: 2.8mm;
+    background: var(--red);
+    display: inline-block;
+  }
+
+  .tag {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 7.5pt;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    padding: 1.1mm 2.8mm;
+    border-radius: 1mm;
+  }
+
+  .tag-red {
+    background: var(--red);
+    color: #FFFFFF;
+  }
+
+  .tag-dark {
+    background: var(--ink);
+    color: var(--paper);
+  }
+
+  .tag-outline-dark {
+    border: 1px solid var(--line-dark);
+    color: var(--white-dim);
+  }
+
+  .tag-outline-light {
+    border: 1px solid var(--line-light);
+    color: var(--ink-dim);
+  }
+
+  .tag-emerald {
+    background: rgba(0, 184, 124, 0.15);
+    border: 1px solid rgba(0, 184, 124, 0.45);
+    color: #05855A;
+  }
+
+  .tag-emerald-dark {
+    background: rgba(16, 217, 148, 0.14);
+    border: 1px solid rgba(16, 217, 148, 0.4);
+    color: var(--emerald-bright);
+  }
+
+  .mono-chip-light {
+    font-family: var(--mono);
+    font-size: 8.2pt;
+    background: rgba(17, 18, 21, 0.08);
+    color: var(--ink);
+    padding: 0.4mm 1.5mm;
+    border-radius: 1mm;
+  }
+
+  .mono-chip-dark {
+    font-family: var(--mono);
+    font-size: 8.2pt;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--white);
+    padding: 0.4mm 1.5mm;
+    border-radius: 1mm;
+  }
+
+  /* ===================================================================== */
+  /* SLIDE 1: CINEMATIC COVER                                              */
+  /* ===================================================================== */
+  .cover-body {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1.25fr 0.75fr;
+    gap: 10mm;
+    align-items: center;
+    padding: 5mm 0;
+  }
+
+  .presents {
+    font-family: var(--mono);
+    font-size: 11pt;
+    font-weight: 700;
+    letter-spacing: 0.24em;
+    text-transform: uppercase;
+    color: var(--red-bright);
+    margin-bottom: 4mm;
+  }
+
+  .cover-title {
+    font-size: 74pt;
+    font-weight: 700;
+    line-height: 0.92;
+    letter-spacing: -0.05em;
+    color: var(--white);
+  }
+
+  .cover-rule {
+    width: 34mm;
+    height: 1.6mm;
+    background: var(--red);
+    margin: 6mm 0 5.5mm 0;
+  }
+
+  .cover-slogan {
+    font-size: 22pt;
+    font-weight: 700;
+    line-height: 1.18;
+    letter-spacing: -0.02em;
+    color: var(--white);
+  }
+
+  .cover-slogan span {
+    color: var(--white-dim);
+    font-weight: 400;
+  }
+
+  .cover-desc {
+    margin-top: 4.5mm;
+    font-size: 10.5pt;
+    line-height: 1.5;
+    color: var(--white-dim);
+    max-width: 148mm;
+  }
+
+  .spec-strip {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    border-top: 1px solid var(--line-dark);
+    padding-top: 3.5mm;
+    gap: 4mm;
+  }
+
+  .spec-strip-item {
+    font-family: var(--mono);
+  }
+
+  .spec-strip-k {
+    font-size: 7pt;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--white-muted);
+  }
+
+  .spec-strip-v {
+    font-size: 9.2pt;
+    font-weight: 700;
+    color: var(--white);
+    margin-top: 0.8mm;
+  }
+
+  /* ===================================================================== */
+  /* SLIDE 2: MANIFESTO (SWISS PAPER)                                      */
+  /* ===================================================================== */
+  .manifesto-grid {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 0.92fr 1.08fr;
+    gap: 10mm;
+    align-items: center;
+    margin: 3mm 0;
+  }
+
+  .manifesto-quote {
+    font-size: 29pt;
+    font-weight: 700;
+    line-height: 1.08;
+    letter-spacing: -0.035em;
+    color: var(--ink);
+  }
+
+  .manifesto-quote em {
+    font-style: normal;
+    color: var(--red);
+  }
+
+  .manifesto-sub {
+    margin-top: 5mm;
+    font-size: 10.5pt;
+    line-height: 1.55;
+    color: var(--ink-dim);
+  }
+
+  .manifesto-pull {
+    margin-top: 6mm;
+    padding-left: 4mm;
+    border-left: 1.2mm solid var(--red);
+    font-family: var(--mono);
+    font-size: 9pt;
+    line-height: 1.5;
+    color: var(--ink);
+  }
+
+  .problem-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 4.5mm;
+  }
+
+  .paper-box {
+    background: var(--paper-card);
+    border: 1px solid var(--line-light);
+    border-radius: 2mm;
+    padding: 4.8mm 5.2mm;
+  }
+
+  .paper-box-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 2.5mm;
+  }
+
+  .paper-box-title {
+    font-size: 13pt;
+    font-weight: 700;
+    color: var(--ink);
+  }
+
+  .paper-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 1.8mm;
+    margin-top: 2mm;
+  }
+
+  .paper-list li {
+    font-size: 9.2pt;
+    line-height: 1.4;
+    color: var(--ink-dim);
+    padding-left: 4mm;
+    position: relative;
+  }
+
+  .paper-list li::before {
+    content: "/";
+    font-family: var(--mono);
+    font-weight: 700;
+    color: var(--red);
+    position: absolute;
+    left: 0;
+  }
+
+  /* ===================================================================== */
+  /* SLIDE 3: ARCHITECTURE / FOCUS-FOLLOWS-POWER + ACTIVE PTY              */
+  /* ===================================================================== */
+  .s3-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    margin-top: 2.5mm;
+  }
+
+  .s3-title {
+    font-size: 24pt;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    line-height: 1.08;
+  }
+
+  .s3-kicker {
+    font-family: var(--mono);
+    font-size: 8.2pt;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--red-bright);
+    margin-bottom: 1.5mm;
+    font-weight: 700;
+  }
+
+  .s3-diagram {
+    margin: 3.5mm 0 2.5mm 0;
+    background: #0C0E13;
+    border: 1px solid var(--line-dark);
+    border-radius: 2.5mm;
+    padding: 3.5mm 4mm;
+  }
+
+  .s3-pillars {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 3.8mm;
+  }
+
+  .pillar {
+    background: var(--panel);
+    border: 1px solid var(--line-dark);
+    border-radius: 2mm;
+    padding: 3.5mm 4mm;
+  }
+
+  .pillar-num {
+    font-family: var(--mono);
+    font-size: 7.5pt;
+    font-weight: 700;
+    color: var(--red-bright);
+    letter-spacing: 0.1em;
+  }
+
+  .pillar-title {
+    font-size: 9.8pt;
+    font-weight: 700;
+    color: var(--white);
+    margin: 1mm 0 1.2mm 0;
+  }
+
+  .pillar-desc {
+    font-size: 8.2pt;
+    line-height: 1.38;
+    color: var(--white-dim);
+  }
+
+  /* ===================================================================== */
+  /* SLIDE 4: THREE GEARS (SWISS PAPER)                                    */
+  /* ===================================================================== */
+  .gears-grid {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1fr 1.15fr 1fr;
+    gap: 5mm;
+    margin: 4mm 0 2.5mm 0;
+    align-items: stretch;
+  }
+
+  .gear-card {
+    background: var(--paper-card);
+    border: 1px solid var(--line-light);
+    border-radius: 2mm;
+    padding: 4.8mm;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  .gear-card-hero {
+    background: var(--ink);
+    color: var(--white);
+    border: 1.5px solid var(--ink);
+    border-top: 2mm solid var(--red);
+  }
+
+  .gear-num {
+    font-family: var(--mono);
+    font-size: 8pt;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: var(--ink-muted);
+  }
+
+  .gear-card-hero .gear-num {
+    color: var(--red-bright);
+  }
+
+  .gear-name {
+    font-size: 16pt;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin-top: 1.5mm;
+  }
+
+  .gear-sub {
+    font-size: 8.8pt;
+    line-height: 1.4;
+    margin-top: 1.5mm;
+    color: var(--ink-dim);
+  }
+
+  .gear-card-hero .gear-sub {
+    color: var(--white-dim);
+  }
+
+  .kv-list {
+    margin-top: 3.5mm;
+    padding-top: 3mm;
+    border-top: 1px solid var(--line-light);
+    display: flex;
+    flex-direction: column;
+    gap: 2mm;
+  }
+
+  .gear-card-hero .kv-list {
+    border-top-color: var(--line-dark);
+  }
+
+  .kv {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 8.2pt;
+    gap: 2mm;
+  }
+
+  .kv-k { color: var(--ink-muted); }
+  .kv-v { color: var(--ink); font-weight: 700; text-align: right; }
+
+  .gear-card-hero .kv-k { color: var(--white-muted); }
+  .gear-card-hero .kv-v { color: var(--white); }
+
+  .gear-foot {
+    margin-top: 3.5mm;
+    padding-top: 2.8mm;
+    border-top: 1px solid var(--line-light);
+    font-size: 8.3pt;
+    line-height: 1.38;
+    color: var(--ink-dim);
+  }
+
+  .gear-card-hero .gear-foot {
+    border-top-color: var(--line-dark);
+    color: var(--white-dim);
+  }
+
+  /* ===================================================================== */
+  /* SLIDE 5: REAL TELEMETRY & CLOSING                                     */
+  /* ===================================================================== */
+  .s5-grid {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1.12fr 0.88fr;
+    gap: 6mm;
+    margin: 3.5mm 0 2.5mm 0;
+    align-items: stretch;
+  }
+
+  .metrics-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 3.5mm;
+    margin-bottom: 3.5mm;
+  }
+
+  .metric-card {
+    background: var(--panel);
+    border: 1px solid var(--line-dark);
+    border-radius: 2mm;
+    padding: 3.2mm 3.8mm;
+  }
+
+  .metric-val {
+    font-family: var(--mono);
+    font-size: 14.5pt;
+    font-weight: 700;
+    color: var(--white);
+  }
+
+  .metric-lbl {
+    font-family: var(--mono);
+    font-size: 7.2pt;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--white-muted);
+    margin-top: 0.8mm;
+  }
+
+  .term-box {
+    background: #06070A;
+    border: 1px solid var(--line-dark);
+    border-radius: 2mm;
+    padding: 3.5mm 4.2mm;
+    font-family: var(--mono);
+    font-size: 7.2pt;
+    line-height: 1.4;
+    color: #C7CDD8;
+    white-space: pre;
+    flex: 1;
+  }
+
+  .t-g { color: var(--emerald-bright); font-weight: 700; }
+  .t-r { color: var(--red-bright); font-weight: 700; }
+  .t-w { color: #FFFFFF; font-weight: 700; }
+  .t-d { color: #6E7482; }
+  .t-c { color: #54C2FF; }
+
+  .s5-right {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 3.5mm;
+  }
+
+  .cmd-card {
+    background: var(--panel);
+    border: 1px solid var(--line-dark);
+    border-radius: 2mm;
+    padding: 3.8mm 4.5mm;
+  }
+
+  .cmd-pre {
+    margin-top: 2mm;
+    background: #06070A;
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 1.5mm;
+    padding: 2.6mm 3.2mm;
+    font-family: var(--mono);
+    font-size: 7.7pt;
+    line-height: 1.48;
+    color: var(--white);
+    white-space: pre;
+  }
+
+  .closing-lockup {
+    background: var(--red);
+    color: #FFFFFF;
+    border-radius: 2mm;
+    padding: 4.5mm 5mm;
+  }
+
+  .closing-presents {
+    font-family: var(--mono);
+    font-size: 7.8pt;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    opacity: 0.9;
+  }
+
+  .closing-url {
+    font-family: var(--mono);
+    font-size: 12.5pt;
+    font-weight: 700;
+    margin-top: 1.2mm;
+    color: #FFFFFF;
+  }
+
+  .closing-sub {
+    font-size: 8.8pt;
+    margin-top: 1.5mm;
+    color: rgba(255,255,255,0.92);
+  }
+</style>
+</head>
+<body>
+
+<!-- ====================================================================== -->
+<!-- SLIDE 1: PERKELE LABS PRESENTS — CINEMATIC INDUSTRIAL COVER            -->
+<!-- ====================================================================== -->
+<section class="slide slide-dark">
+  <div class="reg-grid-dark"></div>
+
+  <div class="chrome-top">
+    <div class="brand-mark"><span class="sq"></span> PERKELE LABS</div>
+    <div>LINUX SILICON SERIES // RELEASE 001</div>
+    <div>HELSINKI, FINLAND</div>
+  </div>
+
+  <div class="cover-body">
+    <div>
+      <div class="presents">PERKELE LABS PRESENTS</div>
+      <div class="cover-title">lapmode</div>
+      <div class="cover-rule"></div>
+      <div class="cover-slogan">
+        Fast foreground. Cool lap. <span>Long battery.</span>
+      </div>
+      <p class="cover-desc">
+        Zero-config <strong>Focus-Follows-Power</strong> for hybrid Linux laptops.
+        Whichever window or terminal pane you are actively using gets full <strong>4.5 GHz P-core turbo</strong>.
+        Everything else (idle browser tabs, background panes, containers, builds) stays quietly pinned to your
+        <strong>LP-E efficiency island</strong>.
+      </p>
+    </div>
+
+    <!-- Minimalist Industrial Silicon Die Graphic -->
+    <div>
+      <svg viewBox="0 0 360 360" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+        <!-- Outer technical frame -->
+        <rect x="8" y="8" width="344" height="344" rx="10" fill="#101218" stroke="rgba(255,255,255,0.16)" stroke-width="1.2"/>
+        <!-- Corner registration marks -->
+        <path d="M20 32 L20 20 L32 20" stroke="#E83828" stroke-width="2" fill="none"/>
+        <path d="M328 20 L340 20 L340 32" stroke="#E83828" stroke-width="2" fill="none"/>
+        <path d="M20 328 L20 340 L32 340" stroke="#10D994" stroke-width="2" fill="none"/>
+        <path d="M328 340 L340 340 L340 328" stroke="#10D994" stroke-width="2" fill="none"/>
+
+        <text x="28" y="42" fill="#6E7482" font-family="Liberation Mono, monospace" font-size="9" font-weight="700" letter-spacing="1.4">HYBRID DIE // SPLIT TOPOLOGY</text>
+
+        <!-- P-CORE BLOCK -->
+        <rect x="28" y="56" width="304" height="122" rx="6" fill="#1A1112" stroke="#E83828" stroke-width="1.5"/>
+        <text x="42" y="76" fill="#FF6B5B" font-family="Liberation Mono, monospace" font-size="9.5" font-weight="700">P-CORES [0-3] + L3 CACHE</text>
+        <text x="318" y="76" text-anchor="end" fill="#F8F7F4" font-family="Liberation Mono, monospace" font-size="9" font-weight="700">4.5 GHz</text>
+
+        <g font-family="Liberation Mono, monospace">
+          <rect x="42" y="88" width="64" height="54" rx="4" fill="#291416" stroke="#E83828" stroke-opacity="0.7"/>
+          <text x="74" y="112" text-anchor="middle" fill="#FFF" font-size="11" font-weight="700">P0</text>
+          <text x="74" y="129" text-anchor="middle" fill="#FF8A7A" font-size="8.5">TURBO</text>
+
+          <rect x="113" y="88" width="64" height="54" rx="4" fill="#291416" stroke="#E83828" stroke-opacity="0.7"/>
+          <text x="145" y="112" text-anchor="middle" fill="#FFF" font-size="11" font-weight="700">P1</text>
+          <text x="145" y="129" text-anchor="middle" fill="#FF8A7A" font-size="8.5">TURBO</text>
+
+          <rect x="184" y="88" width="64" height="54" rx="4" fill="#291416" stroke="#E83828" stroke-opacity="0.7"/>
+          <text x="216" y="112" text-anchor="middle" fill="#FFF" font-size="11" font-weight="700">P2</text>
+          <text x="216" y="129" text-anchor="middle" fill="#FF8A7A" font-size="8.5">TURBO</text>
+
+          <rect x="255" y="88" width="64" height="54" rx="4" fill="#291416" stroke="#E83828" stroke-opacity="0.7"/>
+          <text x="287" y="112" text-anchor="middle" fill="#FFF" font-size="11" font-weight="700">P3</text>
+          <text x="287" y="129" text-anchor="middle" fill="#FF8A7A" font-size="8.5">TURBO</text>
+        </g>
+        <text x="180" y="164" text-anchor="middle" fill="#D4D8E0" font-family="Liberation Mono, monospace" font-size="8.5">Focused window + active PTY pane + lapmode --</text>
+
+        <!-- Hard Isolation Wall -->
+        <line x1="28" y1="196" x2="332" y2="196" stroke="#3B404D" stroke-width="1.2" stroke-dasharray="5 4"/>
+        <rect x="104" y="187" width="152" height="18" rx="3" fill="#0A0B0E" stroke="#3B404D"/>
+        <text x="180" y="199" text-anchor="middle" fill="#A6ACB8" font-family="Liberation Mono, monospace" font-size="8" font-weight="700">HARD AFFINITY WALL</text>
+
+        <!-- LP-E ISLAND BLOCK -->
+        <rect x="28" y="214" width="304" height="114" rx="6" fill="#0D1916" stroke="#10D994" stroke-width="1.5"/>
+        <text x="42" y="234" fill="#10D994" font-family="Liberation Mono, monospace" font-size="9.5" font-weight="700">LP-E ISLAND [4-7] // NO L3</text>
+        <text x="318" y="234" text-anchor="end" fill="#A7F3D0" font-family="Liberation Mono, monospace" font-size="9">epp=power</text>
+
+        <g font-family="Liberation Mono, monospace">
+          <rect x="42" y="246" width="64" height="44" rx="4" fill="#0B221C" stroke="#10D994" stroke-opacity="0.65"/>
+          <text x="74" y="272" text-anchor="middle" fill="#A7F3D0" font-size="11" font-weight="700">E4</text>
+
+          <rect x="113" y="246" width="64" height="44" rx="4" fill="#0B221C" stroke="#10D994" stroke-opacity="0.65"/>
+          <text x="145" y="272" text-anchor="middle" fill="#A7F3D0" font-size="11" font-weight="700">E5</text>
+
+          <rect x="184" y="246" width="64" height="44" rx="4" fill="#0B221C" stroke="#10D994" stroke-opacity="0.65"/>
+          <text x="216" y="272" text-anchor="middle" fill="#A7F3D0" font-size="11" font-weight="700">E6</text>
+
+          <rect x="255" y="246" width="64" height="44" rx="4" fill="#0B221C" stroke="#10D994" stroke-opacity="0.65"/>
+          <text x="287" y="272" text-anchor="middle" fill="#A7F3D0" font-size="11" font-weight="700">E7</text>
+        </g>
+        <text x="180" y="313" text-anchor="middle" fill="#94A3B8" font-family="Liberation Mono, monospace" font-size="8.3">175+ background apps, idle tabs, panes &amp; containers</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="spec-strip">
+    <div class="spec-strip-item">
+      <div class="spec-strip-k">MODE</div>
+      <div class="spec-strip-v">Focus-Follows-Power</div>
+    </div>
+    <div class="spec-strip-item">
+      <div class="spec-strip-k">TERMINAL AWARE</div>
+      <div class="spec-strip-v">Active PTY Only</div>
+    </div>
+    <div class="spec-strip-item">
+      <div class="spec-strip-k">ON-DEMAND</div>
+      <div class="spec-strip-v" style="color:#54C2FF;">lapmode -- cmd</div>
+    </div>
+    <div class="spec-strip-item">
+      <div class="spec-strip-k">FOOTPRINT</div>
+      <div class="spec-strip-v">Rust + libc (&lt;0.05%)</div>
+    </div>
+    <div class="spec-strip-item">
+      <div class="spec-strip-k">REPOSITORY</div>
+      <div class="spec-strip-v" style="color:#FF6B5B;">perkelelabs/lapmode</div>
+    </div>
+  </div>
+</section>
+
+<!-- ====================================================================== -->
+<!-- SLIDE 2: THE MANIFESTO (SWISS EDITORIAL PAPER)                         -->
+<!-- ====================================================================== -->
+<section class="slide slide-paper">
+  <div class="reg-grid-light"></div>
+
+  <div class="chrome-top">
+    <div class="brand-mark"><span class="sq"></span> PERKELE LABS // LAPMODE</div>
+    <div>02 // THE PROBLEM</div>
+    <div>WHY LAPTOPS RUN HOT</div>
+  </div>
+
+  <div class="manifesto-grid">
+    <div>
+      <span class="tag tag-red" style="margin-bottom: 4mm;">THE MANIFESTO</span>
+      <div class="manifesto-quote">
+        Modern laptops have <em>two</em> processors on one die. Linux treats them like one.
+      </div>
+      <p class="manifesto-sub">
+        Your CPU already has ultra-efficient LP-E cores built specifically for background work,
+        and high-speed P-cores built for instant human interaction. Yet standard power modes
+        still use global, all-or-nothing switches from 2012.
+      </p>
+      <div class="manifesto-pull">
+        <strong>Common sense for laptops:</strong><br>
+        Fast where you type and click.<br>
+        Stingy everywhere else.
+      </div>
+    </div>
+
+    <div class="problem-stack">
+      <div class="paper-box">
+        <div class="paper-box-head">
+          <div class="paper-box-title">Stock "Power Saver"</div>
+          <span class="tag tag-red">FEELS BROKEN</span>
+        </div>
+        <ul class="paper-list">
+          <li>Disables turbo globally (<span class="mono-chip-light">no_turbo=1</span>): caps P-cores at 2.1 GHz (-53%).</li>
+          <li>Forces <span class="mono-chip-light">epp=power</span> onto your active browser, chat, and editor.</li>
+          <li>Stamps a permanent warning leaf icon in GNOME's top bar.</li>
+        </ul>
+      </div>
+
+      <div class="paper-box">
+        <div class="paper-box-head">
+          <div class="paper-box-title">Stock "Balanced"</div>
+          <span class="tag tag-dark">COOKS YOUR LAP</span>
+        </div>
+        <ul class="paper-list">
+          <li>Lets background tabs, <span class="mono-chip-light">btop</span>, <span class="mono-chip-light">ping</span>, and container builds wake up P-cores.</li>
+          <li>Pulls shared L3 cache out of deep sleep hundreds of times per second.</li>
+          <li>Burns battery silently and turns your lap into a radiator.</li>
+        </ul>
+      </div>
+
+      <div class="paper-box" style="background: var(--ink); color: var(--white); border-color: var(--ink);">
+        <div class="paper-box-head" style="margin-bottom: 1.5mm;">
+          <div class="paper-box-title" style="color: var(--white);">With lapmode</div>
+          <span class="tag tag-emerald-dark">ZERO COMPROMISE</span>
+        </div>
+        <div style="font-size: 9.2pt; line-height: 1.45; color: var(--white-dim);">
+          Your focused window bursts to <strong style="color:#FFF;">4.5 GHz</strong> in microseconds.
+          Inactive tabs, idle terminal panes, and container builds stay locked to LP-E at <strong style="color:#10D994;">epp=power</strong>.
+          P-cores sleep at <strong style="color:#FFF;">400 MHz</strong> between keystrokes.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="chrome-bot">
+    <div><strong>PERKELE LABS</strong> // github.com/perkelelabs/lapmode</div>
+    <div>02 / 05</div>
+  </div>
+</section>
+
+<!-- ====================================================================== -->
+<!-- SLIDE 3: HOW IT WORKS — FOCUS-FOLLOWS-POWER + ACTIVE-PTY               -->
+<!-- ====================================================================== -->
+<section class="slide slide-charcoal">
+  <div class="reg-grid-dark"></div>
+
+  <div class="chrome-top">
+    <div class="brand-mark"><span class="sq"></span> PERKELE LABS // LAPMODE</div>
+    <div>03 // ARCHITECTURE</div>
+    <div>FOCUS-FOLLOWS-POWER</div>
+  </div>
+
+  <div class="s3-head">
+    <div>
+      <div class="s3-kicker">MACOS-GRADE INTERACTIVE QOS ON LINUX</div>
+      <div class="s3-title">Zero config. Power follows your keyboard and mouse.</div>
+    </div>
+    <span class="tag tag-outline-dark">NO LISTS // NO EXTRA UI</span>
+  </div>
+
+  <!-- Full-width 4-Lane Routing Diagram -->
+  <div class="s3-diagram">
+    <svg viewBox="0 0 920 205" width="100%" height="auto" xmlns="http://www.w3.org/2000/svg">
+      <!-- Lane 1 -->
+      <rect x="8" y="8" width="212" height="188" rx="6" fill="#181214" stroke="#E83828" stroke-width="1.3"/>
+      <text x="20" y="29" fill="#FF6B5B" font-family="Liberation Mono, monospace" font-size="9.5" font-weight="700">01 // FOCUSED GUI APP</text>
+      <text x="20" y="48" fill="#FFF" font-family="Liberation Sans, sans-serif" font-size="12.5" font-weight="700">Firefox, Slack, Powernote...</text>
+      <text x="20" y="68" fill="#A6ACB8" font-family="Liberation Mono, monospace" font-size="8.8">GNOME notify::focus-window</text>
+      <text x="20" y="83" fill="#A6ACB8" font-family="Liberation Mono, monospace" font-size="8.8">matches PID + exe + Flatpak</text>
+      <line x1="20" y1="100" x2="208" y2="100" stroke="rgba(255,255,255,0.1)"/>
+      <rect x="20" y="114" width="188" height="32" rx="4" fill="#2A1416" stroke="#E83828"/>
+      <text x="114" y="134" text-anchor="middle" fill="#FFF" font-family="Liberation Mono, monospace" font-size="9.5" font-weight="700">P-CORES // 4.5 GHz TURBO</text>
+      <text x="20" y="168" fill="#FF8A7A" font-family="Liberation Mono, monospace" font-size="8.5">uclamp 768..1024, nice -5</text>
+      <text x="20" y="183" fill="#6E7482" font-family="Liberation Mono, monospace" font-size="8">3s grace on Cmd-Tab away</text>
+
+      <!-- Lane 2 -->
+      <rect x="236" y="8" width="212" height="188" rx="6" fill="#181512" stroke="#FF8A2B" stroke-width="1.3"/>
+      <text x="248" y="29" fill="#FFB067" font-family="Liberation Mono, monospace" font-size="9.5" font-weight="700">02 // FOCUSED TERMINAL</text>
+      <text x="248" y="48" fill="#FFF" font-family="Liberation Sans, sans-serif" font-size="12.5" font-weight="700">Active Pane Only</text>
+      <text x="248" y="68" fill="#A6ACB8" font-family="Liberation Mono, monospace" font-size="8.8">Terminal UI + host helper +</text>
+      <text x="248" y="83" fill="#A6ACB8" font-family="Liberation Mono, monospace" font-size="8.8">devpts atime + fg tpgid</text>
+      <line x1="248" y1="100" x2="436" y2="100" stroke="rgba(255,255,255,0.1)"/>
+      <rect x="248" y="114" width="188" height="32" rx="4" fill="#2A1E12" stroke="#FF8A2B"/>
+      <text x="342" y="134" text-anchor="middle" fill="#FFF" font-family="Liberation Mono, monospace" font-size="9.5" font-weight="700">P-CORES // TYPED PANE</text>
+      <text x="248" y="168" fill="#FFB067" font-family="Liberation Mono, monospace" font-size="8.5">Only active agy/nvim/zsh!</text>
+      <text x="248" y="183" fill="#6E7482" font-family="Liberation Mono, monospace" font-size="8">btop/ping panes stay on LP-E</text>
+
+      <!-- Lane 3 -->
+      <rect x="464" y="8" width="212" height="188" rx="6" fill="#0E1916" stroke="#10D994" stroke-width="1.3"/>
+      <text x="476" y="29" fill="#10D994" font-family="Liberation Mono, monospace" font-size="9.5" font-weight="700">03 // ALL BACKGROUND</text>
+      <text x="476" y="48" fill="#FFF" font-family="Liberation Sans, sans-serif" font-size="12.5" font-weight="700">Idle Tabs &amp; Containers</text>
+      <text x="476" y="68" fill="#A6ACB8" font-family="Liberation Mono, monospace" font-size="8.8">Background apps, 25 shells,</text>
+      <text x="476" y="83" fill="#A6ACB8" font-family="Liberation Mono, monospace" font-size="8.8">libpod/docker, btop, ping</text>
+      <line x1="476" y1="100" x2="664" y2="100" stroke="rgba(255,255,255,0.1)"/>
+      <rect x="476" y="114" width="188" height="32" rx="4" fill="#0B261E" stroke="#10D994"/>
+      <text x="570" y="134" text-anchor="middle" fill="#A7F3D0" font-family="Liberation Mono, monospace" font-size="9.5" font-weight="700">LP-E ISLAND // PIN 4-7</text>
+      <text x="476" y="168" fill="#10D994" font-family="Liberation Mono, monospace" font-size="8.5">uclamp 0..384, nice +10</text>
+      <text x="476" y="183" fill="#6E7482" font-family="Liberation Mono, monospace" font-size="8">Zero P-core or L3 wakeups</text>
+
+      <!-- Lane 4 -->
+      <rect x="692" y="8" width="220" height="188" rx="6" fill="#101822" stroke="#25A4E8" stroke-width="1.3"/>
+      <text x="704" y="29" fill="#54C2FF" font-family="Liberation Mono, monospace" font-size="9.5" font-weight="700">04 // EXPLICIT OVERRIDE</text>
+      <text x="704" y="48" fill="#FFF" font-family="Liberation Sans, sans-serif" font-size="12.5" font-weight="700">lapmode -- &lt;cmd&gt;</text>
+      <text x="704" y="68" fill="#A6ACB8" font-family="Liberation Mono, monospace" font-size="8.8">Zero-sudo Unix socket with</text>
+      <text x="704" y="83" fill="#A6ACB8" font-family="Liberation Mono, monospace" font-size="8.8">SO_PEERCRED uid validation</text>
+      <line x1="704" y1="100" x2="900" y2="100" stroke="rgba(255,255,255,0.1)"/>
+      <rect x="704" y="114" width="196" height="32" rx="4" fill="#0F2436" stroke="#25A4E8"/>
+      <text x="802" y="134" text-anchor="middle" fill="#FFF" font-family="Liberation Mono, monospace" font-size="9.5" font-weight="700">FULL SPEED ON DEMAND</text>
+      <text x="704" y="168" fill="#54C2FF" font-family="Liberation Mono, monospace" font-size="8.5">Sync boost before exec()</text>
+      <text x="704" y="183" fill="#6E7482" font-family="Liberation Mono, monospace" font-size="8">Auto-reverts on exit / timer</text>
+    </svg>
+  </div>
+
+  <div class="s3-pillars">
+    <div class="pillar">
+      <div class="pillar-num">ENGINE // 01</div>
+      <div class="pillar-title">Invisible Focus Bridge</div>
+      <div class="pillar-desc">Event-driven GNOME extension with zero icons or menus. Auto-resyncs via <span class="mono-chip-dark">FileMonitor</span> on restart.</div>
+    </div>
+    <div class="pillar">
+      <div class="pillar-num">ENGINE // 02</div>
+      <div class="pillar-title">Kernel-Native Primitives</div>
+      <div class="pillar-desc">Uses <span class="mono-chip-dark">sched_setaffinity</span>, <span class="mono-chip-dark">sched_setattr</span> uclamp, per-CPU EPP, and Intel/AMD boost sysfs.</div>
+    </div>
+    <div class="pillar">
+      <div class="pillar-num">ENGINE // 03</div>
+      <div class="pillar-title">Real-Time &amp; Audio Safe</div>
+      <div class="pillar-desc">Never touches PipeWire, kernel threads, negative-nice services, or <span class="mono-chip-dark">SCHED_FIFO/RR</span> threads.</div>
+    </div>
+    <div class="pillar">
+      <div class="pillar-num">ENGINE // 04</div>
+      <div class="pillar-title">&lt;0.05% Daemon Overhead</div>
+      <div class="pillar-desc">Pure Rust + <span class="mono-chip-dark">libc</span> only. Per-PID cache skips unchanged thread trees; cleanly restores all threads on exit.</div>
+    </div>
+  </div>
+
+  <div class="chrome-bot">
+    <div><strong>Compositor agnostic:</strong> Bundled GNOME 46-51 bridge + <span class="mono-chip-dark">lapmode focus</span> hook for Sway, Hyprland, KDE</div>
+    <div>03 / 05</div>
+  </div>
+</section>
+
+<!-- ====================================================================== -->
+<!-- SLIDE 4: THREE GEARS (SWISS EDITORIAL PAPER)                           -->
+<!-- ====================================================================== -->
+<section class="slide slide-paper">
+  <div class="reg-grid-light"></div>
+
+  <div class="chrome-top">
+    <div class="brand-mark"><span class="sq"></span> PERKELE LABS // LAPMODE</div>
+    <div>04 // POWER MODES</div>
+    <div>NATIVE GNOME UI</div>
+  </div>
+
+  <div style="display:flex; align-items:flex-end; justify-content:space-between; margin-top:2.5mm;">
+    <div>
+      <div style="font-family:var(--mono); font-size:8.2pt; font-weight:700; letter-spacing:0.14em; color:var(--red); margin-bottom:1.2mm;">THREE GEARS // TUNED-PPD INTEGRATION</div>
+      <div style="font-size:24pt; font-weight:700; letter-spacing:-0.03em; color:var(--ink);">Controlled right from GNOME's built-in menu.</div>
+    </div>
+    <span class="tag tag-dark">NO TOP-BAR LEAF ICON IN DAILY USE</span>
+  </div>
+
+  <div class="gears-grid">
+    <!-- Gear 1 -->
+    <div class="gear-card">
+      <div>
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span class="gear-num">GEAR 01 // LEAF ICON</span>
+          <span class="tag tag-emerald">ULTRA ECO</span>
+        </div>
+        <div class="gear-name">Power Saver</div>
+        <div class="gear-sub">Long flights &amp; low battery. Turbo disabled globally while keeping your focused app responsive on P-cores.</div>
+
+        <div class="kv-list">
+          <div class="kv"><span class="kv-k">TuneD profile</span><span class="kv-v">lapmode-powersave</span></div>
+          <div class="kv"><span class="kv-k">Turbo boost</span><span class="kv-v" style="color:#05855A;">OFF (2.1 GHz cap)</span></div>
+          <div class="kv"><span class="kv-k">P-Core EPP</span><span class="kv-v">balance_power</span></div>
+          <div class="kv"><span class="kv-k">LP-E EPP</span><span class="kv-v">power</span></div>
+          <div class="kv"><span class="kv-k">Focused app</span><span class="kv-v">0-7, uclamp 512..1024</span></div>
+          <div class="kv"><span class="kv-k">Background</span><span class="kv-v">4-7, uclamp 0..256</span></div>
+          <div class="kv"><span class="kv-k">Nice split</span><span class="kv-v">FG -5 / BG +15</span></div>
+        </div>
+      </div>
+      <div class="gear-foot">
+        The top-bar leaf icon now only shows up when you intentionally enter emergency battery stretch.
+      </div>
+    </div>
+
+    <!-- Gear 2 (HERO) -->
+    <div class="gear-card gear-card-hero">
+      <div>
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span class="gear-num">GEAR 02 // CLEAN TOP BAR</span>
+          <span class="tag tag-red">24/7 DEFAULT</span>
+        </div>
+        <div class="gear-name">Balanced</div>
+        <div class="gear-sub">Your silent daily driver. Full <span class="mono-chip-dark">powersave</span> battery tweaks on battery without the leaf icon, while your focused window hits 4.5 GHz.</div>
+
+        <div class="kv-list">
+          <div class="kv"><span class="kv-k">TuneD profile</span><span class="kv-v">lapmode-balanced*</span></div>
+          <div class="kv"><span class="kv-k">Turbo boost</span><span class="kv-v" style="color:#FF6B5B;">ON (4.5 GHz FG)</span></div>
+          <div class="kv"><span class="kv-k">P-Core EPP</span><span class="kv-v" style="color:#FF6B5B;">balance_performance</span></div>
+          <div class="kv"><span class="kv-k">LP-E EPP</span><span class="kv-v" style="color:#10D994;">power</span></div>
+          <div class="kv"><span class="kv-k">Focused app</span><span class="kv-v" style="color:#FF6B5B;">0-7, uclamp 768..1024</span></div>
+          <div class="kv"><span class="kv-k">Background</span><span class="kv-v" style="color:#10D994;">4-7, uclamp 0..384</span></div>
+          <div class="kv"><span class="kv-k">Nice split</span><span class="kv-v">FG -5 / BG +10</span></div>
+        </div>
+      </div>
+      <div class="gear-foot" style="color:#E2E5EC;">
+        <strong style="color:#FFF;">Best of both worlds:</strong> Instant keystrokes &amp; scrolling in the foreground; ice-cold chassis and all-day battery in the background.
+      </div>
+    </div>
+
+    <!-- Gear 3 -->
+    <div class="gear-card">
+      <div>
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span class="gear-num">GEAR 03 // GAUGE ICON</span>
+          <span class="tag tag-dark">FULL SEND</span>
+        </div>
+        <div class="gear-name">Performance</div>
+        <div class="gear-sub">Unlocks all cores and restores every thread to its original nice value for sustained compiles and VMs.</div>
+
+        <div class="kv-list">
+          <div class="kv"><span class="kv-k">TuneD profile</span><span class="kv-v">lapmode-performance</span></div>
+          <div class="kv"><span class="kv-k">Turbo boost</span><span class="kv-v">ON (Full TDP)</span></div>
+          <div class="kv"><span class="kv-k">P-Core EPP</span><span class="kv-v">performance</span></div>
+          <div class="kv"><span class="kv-k">LP-E EPP</span><span class="kv-v">performance</span></div>
+          <div class="kv"><span class="kv-k">Focused app</span><span class="kv-v">0-7, uncapped</span></div>
+          <div class="kv"><span class="kv-k">Background</span><span class="kv-v">0-7, uncapped</span></div>
+          <div class="kv"><span class="kv-k">Nice split</span><span class="kv-v">original restored</span></div>
+        </div>
+      </div>
+      <div class="gear-foot">
+        Or stay in Balanced and boost a single command anytime with <span class="mono-chip-light">lapmode -- make build</span>.
+      </div>
+    </div>
+  </div>
+
+  <div class="chrome-bot">
+    <div><strong>Seamless rollback:</strong> Switching to Performance or stopping <span class="mono-chip-light">lapmode.service</span> restores every modified thread</div>
+    <div>04 / 05</div>
+  </div>
+</section>
+
+<!-- ====================================================================== -->
+<!-- SLIDE 5: REAL SILICON PROOF & PERKELE LABS CLOSING                     -->
+<!-- ====================================================================== -->
+<section class="slide slide-dark">
+  <div class="reg-grid-dark"></div>
+
+  <div class="chrome-top">
+    <div class="brand-mark"><span class="sq"></span> PERKELE LABS // LAPMODE</div>
+    <div>05 // TELEMETRY &amp; DEPLOY</div>
+    <div>THINKPAD X1 CARBON GEN 14</div>
+  </div>
+
+  <div style="margin-top: 2.5mm;">
+    <div class="s3-kicker">VERIFIED LIVE ON INTEL CORE ULTRA 5 325 // FEDORA 45 // KERNEL 7.3</div>
+    <div class="s3-title">Real measurements, not marketing benchmarks.</div>
+  </div>
+
+  <div class="s5-grid">
+    <div style="display:flex; flex-direction:column;">
+      <div class="metrics-row">
+        <div class="metric-card">
+          <div class="metric-val" style="color:var(--emerald-bright);">399 MHz</div>
+          <div class="metric-lbl">Idle P-Cores on Battery</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val" style="color:var(--red-bright);">4,500 MHz</div>
+          <div class="metric-lbl">Instant FG Turbo Burst</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-val">175+ BG</div>
+          <div class="metric-lbl">Pinned to LP-E Island</div>
+        </div>
+      </div>
+
+      <div class="term-box"><span class="t-g">$</span> <span class="t-w">lapmode status</span>
+<span class="t-d">Active profile :</span> <span class="t-w">balanced</span> (tuned: lapmode-balanced-battery)
+<span class="t-d">Focus tracking :</span> <span class="t-g">active</span> (focused: <span class="t-r">dev.kukka.kukka</span>)
+<span class="t-d">CPU topology   :</span> <span class="t-c">hybrid</span> (P-cores: 0-3, E/LP-E cores: 4-7)
+<span class="t-d">Turbo boost    :</span> <span class="t-g">enabled</span>
+<span class="t-d">Policy target  :</span> <span class="t-r">FG[all, 768..1024, ni -5]</span>  <span class="t-g">BG[e, 0..384, ni +10]</span>
+
+<span class="t-d">Per-CPU state:</span>
+  cpu0  [<span class="t-r">P</span> ]   399 / <span class="t-w">4500 MHz</span>   epp=<span class="t-r">balance_performance</span>
+  cpu1  [<span class="t-r">P</span> ]   416 / <span class="t-w">4400 MHz</span>   epp=<span class="t-r">balance_performance</span>
+  cpu2  [<span class="t-r">P</span> ]   411 / <span class="t-w">4400 MHz</span>   epp=<span class="t-r">balance_performance</span>
+  cpu3  [<span class="t-r">P</span> ]   945 / <span class="t-w">4400 MHz</span>   epp=<span class="t-r">balance_performance</span>
+  cpu4..7 [<span class="t-g">E</span>] 1300 / 3400 MHz   epp=<span class="t-g">power</span>
+
+<span class="t-g">$</span> <span class="t-w">lapmode check</span>  <span class="t-d"># focused terminal + active PTY pane</span>
+kukka + kukka-host-agent   <span class="t-r">VIP</span>   0-7   <span class="t-r">768..1024</span>
+agy (active typed PTY)     <span class="t-r">VIP</span>   0-7   <span class="t-r">768..1024</span>
+btop / ping / 25x zsh      <span class="t-g">BG</span>    <span class="t-g">4-7</span>   <span class="t-g">0..384</span>
+podman / rustc / zig       <span class="t-g">BG</span>    <span class="t-g">4-7</span>   <span class="t-g">0..384</span>
+firefox (background tabs)  <span class="t-g">BG</span>    <span class="t-g">4-7</span>   <span class="t-g">0..384</span></div>
+    </div>
+
+    <div class="s5-right">
+      <div class="cmd-card">
+        <div class="pillar-num">INSTALL IN 60 SECONDS</div>
+        <div class="cmd-pre">git clone https://github.com/perkelelabs/lapmode
+cd lapmode
+cargo build --release
+sudo ./install.sh target/release/lapmode</div>
+      </div>
+
+      <div class="cmd-card">
+        <div class="pillar-num" style="color:var(--emerald-bright);">TURBO ANY COMMAND OR AI AGENT (ZERO SUDO)</div>
+        <div class="cmd-pre">lapmode -- make build
+lapmode -- podman build -t myapp .
+lapmode turbo 5m</div>
+      </div>
+
+      <div class="closing-lockup">
+        <div class="closing-presents">PERKELE LABS PRESENTS // MIT OPEN SOURCE</div>
+        <div class="closing-url">github.com/perkelelabs/lapmode</div>
+        <div class="closing-sub">
+          Fast foreground. Cool lap. Long battery. Pure Rust + libc. 17 unit tests.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="chrome-bot">
+    <div><strong>PERKELE LABS</strong> // Helsinki, Finland</div>
+    <div>05 / 05</div>
+  </div>
+</section>
+
+</body>
+</html>

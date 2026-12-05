@@ -1,0 +1,15 @@
+{
+  "uuid": "lapmode@perkelelabs.github.io",
+  "name": "lapmode focus bridge",
+  "description": "Invisible Wayland focus tracker for lapmode: automatically gives the focused window full P-core turbo.",
+  "shell-version": [
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
+  "url": "https://github.com/perkelelabs/lapmode",
+  "version-name": "0.1.0"
+}

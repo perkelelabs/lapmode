@@ -1,0 +1,575 @@
+use std::collections::BTreeSet;
+
+use crate::topology::CpuPool;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PowerProfile {
+    PowerSaver,
+    Balanced,
+    Performance,
+}
+
+impl PowerProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "power-saver",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        }
+    }
+
+    /// Parse from either PPD profile names (`power-saver`, `balanced`, `performance`)
+    /// or TuneD profile names (`lapmode-powersave`, `lapmode-balanced-battery`,
+    /// `throughput-performance`, etc.).
+    pub fn parse_any(raw: &str) -> Option<Self> {
+        let s = raw.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            return None;
+        }
+        if s.contains("power-saver") || s.contains("powersave") {
+            Some(Self::PowerSaver)
+        } else if s.contains("performance") {
+            Some(Self::Performance)
+        } else if s.contains("balanced") {
+            Some(Self::Balanced)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileSettings {
+    pub turbo: bool,
+    pub p_core_epp: String,
+    pub e_core_epp: String,
+    pub vip_cpus: CpuPool,
+    pub vip_uclamp_min: u32,
+    pub vip_uclamp_max: u32,
+    pub vip_nice: i32,
+    pub other_cpus: CpuPool,
+    pub other_uclamp_min: u32,
+    pub other_uclamp_max: u32,
+    pub other_nice: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub poll_interval_ms: u64,
+    pub focus_grace_ms: u64,
+    pub always_vip: Vec<String>,
+    pub fallback_vip: Vec<String>,
+    pub vip_desktop: Vec<String>,
+    pub exempt: Vec<String>,
+    pub managed_system_bg: Vec<String>,
+    pub power_saver: ProfileSettings,
+    pub balanced: ProfileSettings,
+    pub performance: ProfileSettings,
+}
+
+/// Persistent user VIP overrides stored separately from config.toml
+/// (in `/etc/lapmode/vip-override.toml`) so GUI/CLI `--save` toggles persist cleanly
+/// without rewriting user comments in `/etc/lapmode/config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VipOverrides {
+    pub added: BTreeSet<String>,
+    pub removed: BTreeSet<String>,
+}
+
+impl VipOverrides {
+    pub fn parse(input: &str) -> Self {
+        let mut out = Self::default();
+        for raw_line in input.lines() {
+            let line = strip_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((op, val)) = line.split_once('=') {
+                let name = val.trim().trim_matches('"').to_ascii_lowercase();
+                if !is_valid_vip_pattern(&name) {
+                    continue;
+                }
+                match op.trim() {
+                    "add" => {
+                        out.removed.remove(&name);
+                        out.added.insert(name);
+                    }
+                    "remove" => {
+                        out.added.remove(&name);
+                        out.removed.insert(name);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut s = String::from("# Managed by lapmode (live --save VIP toggles)\n");
+        for name in &self.added {
+            s.push_str(&format!("add = \"{name}\"\n"));
+        }
+        for name in &self.removed {
+            s.push_str(&format!("remove = \"{name}\"\n"));
+        }
+        s
+    }
+
+    pub fn add(&mut self, pattern: &str) -> Result<String, String> {
+        let norm = normalize_vip_pattern(pattern)?;
+        self.removed.remove(&norm);
+        self.added.insert(norm.clone());
+        Ok(norm)
+    }
+
+    pub fn remove(&mut self, pattern: &str) -> Result<String, String> {
+        let norm = normalize_vip_pattern(pattern)?;
+        self.added.remove(&norm);
+        self.removed.insert(norm.clone());
+        Ok(norm)
+    }
+}
+
+pub fn is_valid_vip_pattern(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'@' | b'+'))
+}
+
+pub fn normalize_vip_pattern(raw: &str) -> Result<String, String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if is_valid_vip_pattern(&norm) {
+        Ok(norm)
+    } else {
+        Err(format!(
+            "invalid VIP app pattern '{raw}' (1..64 chars, letters/digits/._-@+ only)"
+        ))
+    }
+}
+
+pub fn parse_duration_secs(raw: &str) -> Result<u64, String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s == "off" || s == "0" || s == "cancel" {
+        return Ok(0);
+    }
+    if let Some(num) = s.strip_suffix('s') {
+        let v: u64 = num.parse().map_err(|_| format!("invalid duration '{raw}'"))?;
+        return Ok(v.min(3600));
+    }
+    if let Some(num) = s.strip_suffix('m') {
+        let v: u64 = num.parse().map_err(|_| format!("invalid duration '{raw}'"))?;
+        return Ok((v.saturating_mul(60)).min(3600));
+    }
+    if let Some(num) = s.strip_suffix('h') {
+        let v: u64 = num.parse().map_err(|_| format!("invalid duration '{raw}'"))?;
+        return Ok((v.saturating_mul(3600)).min(3600));
+    }
+    let v: u64 = s.parse().map_err(|_| format!("invalid duration '{raw}'"))?;
+    Ok(v.min(3600))
+}
+
+impl Config {
+    pub fn profile_settings(&self, profile: PowerProfile) -> &ProfileSettings {
+        match profile {
+            PowerProfile::PowerSaver => &self.power_saver,
+            PowerProfile::Balanced => &self.balanced,
+            PowerProfile::Performance => &self.performance,
+        }
+    }
+
+    pub fn parse_toml(input: &str) -> Result<Self, String> {
+        let mut cfg = Self::default();
+        let mut section = String::new();
+        let mut pending_array_key: Option<String> = None;
+        let mut pending_array_buf = String::new();
+
+        for (idx, raw_line) in input.lines().enumerate() {
+            let line_no = idx + 1;
+            let line = strip_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            if let Some(key) = pending_array_key.clone() {
+                pending_array_buf.push(' ');
+                pending_array_buf.push_str(line);
+                if line.contains(']') {
+                    let values = parse_string_array(&pending_array_buf)
+                        .map_err(|e| format!("line {line_no}: {e}"))?;
+                    apply_array(&mut cfg, &section, &key, values)
+                        .map_err(|e| format!("line {line_no}: {e}"))?;
+                    pending_array_key = None;
+                    pending_array_buf.clear();
+                }
+                continue;
+            }
+
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_string();
+                continue;
+            }
+
+            let Some((k, v)) = line.split_once('=') else {
+                return Err(format!("line {line_no}: expected key = value"));
+            };
+            let key = k.trim();
+            let val = v.trim();
+
+            if val.starts_with('[') {
+                if val.contains(']') {
+                    let values =
+                        parse_string_array(val).map_err(|e| format!("line {line_no}: {e}"))?;
+                    apply_array(&mut cfg, &section, key, values)
+                        .map_err(|e| format!("line {line_no}: {e}"))?;
+                } else {
+                    pending_array_key = Some(key.to_string());
+                    pending_array_buf.clear();
+                    pending_array_buf.push_str(val);
+                }
+            } else {
+                apply_scalar(&mut cfg, &section, key, val)
+                    .map_err(|e| format!("line {line_no}: {e}"))?;
+            }
+        }
+
+        if pending_array_key.is_some() {
+            return Err("unterminated array in config".to_string());
+        }
+
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.poll_interval_ms < 200 {
+            return Err("poll_interval_ms must be >= 200".to_string());
+        }
+        for (name, p) in [
+            ("power-saver", &self.power_saver),
+            ("balanced", &self.balanced),
+            ("performance", &self.performance),
+        ] {
+            if p.vip_uclamp_min > 1024
+                || p.vip_uclamp_max > 1024
+                || p.vip_uclamp_min > p.vip_uclamp_max
+            {
+                return Err(format!("invalid vip uclamp bounds in profile '{name}'"));
+            }
+            if p.other_uclamp_min > 1024
+                || p.other_uclamp_max > 1024
+                || p.other_uclamp_min > p.other_uclamp_max
+            {
+                return Err(format!("invalid other uclamp bounds in profile '{name}'"));
+            }
+            if !(-20..=19).contains(&p.vip_nice) || !(-20..=19).contains(&p.other_nice) {
+                return Err(format!("nice value out of [-20, 19] in profile '{name}'"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            poll_interval_ms: 5000,
+            focus_grace_ms: 3000,
+            always_vip: Vec::new(),
+            fallback_vip: vec![
+                "firefox".into(),
+                "org.mozilla.firefox".into(),
+                "telegram".into(),
+                "org.telegram.desktop".into(),
+                "slack".into(),
+                "com.slack.Slack".into(),
+            ],
+            vip_desktop: vec![
+                "gnome-shell".into(),
+                "mutter-x11-frames".into(),
+                "Xwayland".into(),
+                "kwin_wayland".into(),
+                "sway".into(),
+                "Hyprland".into(),
+            ],
+            exempt: vec![
+                "systemd".into(),
+                "systemd-journald".into(),
+                "systemd-udevd".into(),
+                "systemd-logind".into(),
+                "systemd-resolved".into(),
+                "dbus-broker".into(),
+                "dbus-daemon".into(),
+                "tuned".into(),
+                "tuned-ppd".into(),
+                "lapmode".into(),
+                "polkitd".into(),
+                "upowerd".into(),
+                "rtkit-daemon".into(),
+                "thermald".into(),
+                "NetworkManager".into(),
+                "wpa_supplicant".into(),
+                "ModemManager".into(),
+                "bluetoothd".into(),
+                "pipewire".into(),
+                "pipewire-pulse".into(),
+                "wireplumber".into(),
+                "ibus-daemon".into(),
+            ],
+            managed_system_bg: vec![
+                "dnf".into(),
+                "dnf5".into(),
+                "packagekitd".into(),
+                "fwupd".into(),
+                "rpm".into(),
+                "flatpak".into(),
+                "tracker-miner".into(),
+                "localsearch".into(),
+            ],
+            power_saver: ProfileSettings {
+                turbo: false,
+                p_core_epp: "balance_power".into(),
+                e_core_epp: "power".into(),
+                vip_cpus: CpuPool::All,
+                vip_uclamp_min: 512,
+                vip_uclamp_max: 1024,
+                vip_nice: -5,
+                other_cpus: CpuPool::Eff,
+                other_uclamp_min: 0,
+                other_uclamp_max: 256,
+                other_nice: 15,
+            },
+            balanced: ProfileSettings {
+                turbo: true,
+                p_core_epp: "balance_performance".into(),
+                e_core_epp: "power".into(),
+                vip_cpus: CpuPool::All,
+                vip_uclamp_min: 768,
+                vip_uclamp_max: 1024,
+                vip_nice: -5,
+                other_cpus: CpuPool::Eff,
+                other_uclamp_min: 0,
+                other_uclamp_max: 384,
+                other_nice: 10,
+            },
+            performance: ProfileSettings {
+                turbo: true,
+                p_core_epp: "performance".into(),
+                e_core_epp: "performance".into(),
+                vip_cpus: CpuPool::All,
+                vip_uclamp_min: 0,
+                vip_uclamp_max: 1024,
+                vip_nice: 0,
+                other_cpus: CpuPool::All,
+                other_uclamp_min: 0,
+                other_uclamp_max: 1024,
+                other_nice: 0,
+            },
+        }
+    }
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_string(val: &str) -> Result<String, String> {
+    let v = val.trim();
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        Ok(v[1..v.len() - 1].to_string())
+    } else {
+        Err(format!("expected quoted string, got '{v}'"))
+    }
+}
+
+fn parse_string_array(val: &str) -> Result<Vec<String>, String> {
+    let trimmed = val.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return Err(format!("invalid array syntax: '{trimmed}'"));
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for ch in inner.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => {
+                in_quotes = !in_quotes;
+                cur.push(ch);
+            }
+            ',' if !in_quotes => {
+                let item = cur.trim();
+                if !item.is_empty() {
+                    out.push(parse_string(item)?);
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let item = cur.trim();
+    if !item.is_empty() {
+        out.push(parse_string(item)?);
+    }
+    Ok(out)
+}
+
+fn apply_array(
+    cfg: &mut Config,
+    section: &str,
+    key: &str,
+    values: Vec<String>,
+) -> Result<(), String> {
+    match (section, key) {
+        ("rules", "always_vip") | ("rules", "vip") => cfg.always_vip = values,
+        ("rules", "fallback_vip") => cfg.fallback_vip = values,
+        ("rules", "vip_desktop") => cfg.vip_desktop = values,
+        ("rules", "exempt") => cfg.exempt = values,
+        ("rules", "managed_system_bg") => cfg.managed_system_bg = values,
+        _ => return Err(format!("unknown array key [{section}].{key}")),
+    }
+    Ok(())
+}
+
+fn apply_scalar(cfg: &mut Config, section: &str, key: &str, val: &str) -> Result<(), String> {
+    if section == "general" {
+        match key {
+            "poll_interval_ms" => {
+                cfg.poll_interval_ms = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid integer '{val}'"))?;
+                return Ok(());
+            }
+            "focus_grace_ms" => {
+                cfg.focus_grace_ms = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid integer '{val}'"))?;
+                return Ok(());
+            }
+            _ => return Err(format!("unknown key [{section}].{key}")),
+        }
+    }
+
+    let profile = match section {
+        "profiles.power-saver" => &mut cfg.power_saver,
+        "profiles.balanced" => &mut cfg.balanced,
+        "profiles.performance" => &mut cfg.performance,
+        _ => return Err(format!("unknown key [{section}].{key}")),
+    };
+
+    match key {
+        "turbo" => {
+            profile.turbo = match val {
+                "true" => true,
+                "false" => false,
+                _ => return Err(format!("invalid bool '{val}'")),
+            };
+        }
+        "p_core_epp" => profile.p_core_epp = parse_string(val)?,
+        "e_core_epp" => profile.e_core_epp = parse_string(val)?,
+        "vip_cpus" => profile.vip_cpus = CpuPool::parse(&parse_string(val)?)?,
+        "vip_uclamp_min" => {
+            profile.vip_uclamp_min = val.parse().map_err(|_| format!("invalid u32 '{val}'"))?
+        }
+        "vip_uclamp_max" => {
+            profile.vip_uclamp_max = val.parse().map_err(|_| format!("invalid u32 '{val}'"))?
+        }
+        "vip_nice" => {
+            profile.vip_nice = val.parse().map_err(|_| format!("invalid i32 '{val}'"))?
+        }
+        "other_cpus" => profile.other_cpus = CpuPool::parse(&parse_string(val)?)?,
+        "other_uclamp_min" => {
+            profile.other_uclamp_min = val.parse().map_err(|_| format!("invalid u32 '{val}'"))?
+        }
+        "other_uclamp_max" => {
+            profile.other_uclamp_max = val.parse().map_err(|_| format!("invalid u32 '{val}'"))?
+        }
+        "other_nice" => {
+            profile.other_nice = val.parse().map_err(|_| format!("invalid i32 '{val}'"))?
+        }
+        _ => return Err(format!("unknown key [{section}].{key}")),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_default_config_file() {
+        let raw = include_str!("../config/config.toml");
+        let cfg = Config::parse_toml(raw).expect("default config.toml must parse cleanly");
+        assert_eq!(cfg.poll_interval_ms, 5000);
+        assert_eq!(cfg.focus_grace_ms, 3000);
+        assert!(cfg.always_vip.is_empty());
+        assert!(cfg.fallback_vip.iter().any(|x| x == "firefox"));
+        assert!(cfg.fallback_vip.iter().any(|x| x == "com.slack.Slack"));
+        assert!(!cfg.power_saver.turbo);
+        assert_eq!(cfg.power_saver.other_cpus, CpuPool::Eff);
+        assert_eq!(cfg.power_saver.vip_uclamp_min, 512);
+        assert!(cfg.balanced.turbo);
+        assert_eq!(cfg.balanced.other_cpus, CpuPool::Eff);
+        assert_eq!(cfg.balanced.vip_uclamp_min, 768);
+        assert_eq!(cfg.performance.other_uclamp_max, 1024);
+    }
+
+    #[test]
+    fn parses_profile_names() {
+        assert_eq!(PowerProfile::parse_any("power-saver"), Some(PowerProfile::PowerSaver));
+        assert_eq!(PowerProfile::parse_any("lapmode-powersave\n"), Some(PowerProfile::PowerSaver));
+        assert_eq!(PowerProfile::parse_any("balanced"), Some(PowerProfile::Balanced));
+        assert_eq!(PowerProfile::parse_any("lapmode-balanced-battery"), Some(PowerProfile::Balanced));
+        assert_eq!(PowerProfile::parse_any("lapmode-performance"), Some(PowerProfile::Performance));
+        assert_eq!(PowerProfile::parse_any("unknown"), None);
+    }
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration_secs("5m").unwrap(), 300);
+        assert_eq!(parse_duration_secs("90s").unwrap(), 90);
+        assert_eq!(parse_duration_secs("120").unwrap(), 120);
+        assert_eq!(parse_duration_secs("off").unwrap(), 0);
+        assert_eq!(parse_duration_secs("2h").unwrap(), 3600);
+        assert!(parse_duration_secs("nope").is_err());
+    }
+
+    #[test]
+    fn roundtrips_vip_overrides_and_rejects_bad_patterns() {
+        let mut ov = VipOverrides::default();
+        ov.add("Brave").unwrap();
+        ov.add("com.discordapp.Discord").unwrap();
+        ov.remove("slack").unwrap();
+        assert!(ov.add("bad pattern; rm -rf").is_err());
+
+        let text = ov.serialize();
+        let parsed = VipOverrides::parse(&text);
+        assert_eq!(parsed, ov);
+    }
+}
