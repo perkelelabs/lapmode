@@ -171,7 +171,7 @@ impl RuntimeOverlays {
                     }
                 }
             }
-        } else {
+        } else if self.is_focus_boost_active() {
             for f in &cfg.fallback_vip {
                 let norm = f.to_ascii_lowercase();
                 if !self.persisted.removed.contains(&norm)

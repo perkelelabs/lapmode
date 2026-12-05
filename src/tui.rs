@@ -410,12 +410,8 @@ fn format_clock_hms(unix_ts: u64) -> String {
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
-fn freq_bar(cur_mhz: u64, max_mhz: u64, width: usize, color: &str) -> String {
-    let ratio = if max_mhz > 0 {
-        (cur_mhz as f64 / max_mhz as f64).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+fn pct_bar(pct: f64, width: usize, color: &str) -> String {
+    let ratio = (pct / 100.0).clamp(0.0, 1.0);
     let filled = (ratio * width as f64).round() as usize;
     let empty = width.saturating_sub(filled);
     format!(
@@ -423,6 +419,23 @@ fn freq_bar(cur_mhz: u64, max_mhz: u64, width: usize, color: &str) -> String {
         "█".repeat(filled),
         "░".repeat(empty)
     )
+}
+
+fn cpu_busy_pct(
+    cpu_id: usize,
+    prev: &std::collections::HashMap<usize, (u64, u64)>,
+    cur: &std::collections::HashMap<usize, (u64, u64)>,
+) -> f64 {
+    let (Some(&(t1, i1)), Some(&(t2, i2))) = (prev.get(&cpu_id), cur.get(&cpu_id)) else {
+        return 0.0;
+    };
+    let dt = t2.saturating_sub(t1);
+    let di = i2.saturating_sub(i1);
+    if dt == 0 {
+        0.0
+    } else {
+        (dt.saturating_sub(di) as f64 / dt as f64 * 100.0).clamp(0.0, 100.0)
+    }
 }
 
 fn extract_str(json: &str, key: &str) -> Option<String> {
@@ -522,6 +535,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
     let mut initialized_boosted = false;
     let mut prev_turbo: u64 = 0;
     let mut power_hist: VecDeque<f64> = VecDeque::with_capacity(40);
+    let mut prev_cpu_stat = linux::read_per_cpu_stat();
 
     let push_event = |events: &mut VecDeque<String>, line: String| {
         events.push_front(line);
@@ -693,6 +707,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             }
         }
         let cpus = linux::read_cpu_runtime_status(topo);
+        let cur_cpu_stat = linux::read_per_cpu_stat();
         let no_turbo = linux::read_no_turbo();
 
         // Render frame to alternate screen without flicker
@@ -757,11 +772,11 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         }
         writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
 
-        // Per-CPU live bars (2 columns: P-cores left, E-cores right when hybrid)
+        // Per-CPU live C0 busy% bars + clock speed (2 columns: P-cores left, E-cores right)
         if topo.is_hybrid && topo.perf_cpus.len() == topo.eff_cpus.len() {
             writeln!(
                 out,
-                "\x1b[2K  \x1b[1;31mP-CORES [0-3] (FG/VIP TURBO)\x1b[0m                \x1b[1;32mLP-E ISLAND [4-7] (BACKGROUND)\x1b[0m"
+                "\x1b[2K  \x1b[1;31mP-CORES [0-3] (FG/VIP TURBO)\x1b[0m           \x1b[1;32mLP-E ISLAND [4-7] (BACKGROUND)\x1b[0m"
             )?;
             for i in 0..topo.perf_cpus.len() {
                 let (Some(pc), Some(ec)) = (
@@ -770,26 +785,37 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                 ) else {
                     continue;
                 };
+                let p_busy = cpu_busy_pct(pc.id, &prev_cpu_stat, &cur_cpu_stat);
+                let e_busy = cpu_busy_pct(ec.id, &prev_cpu_stat, &cur_cpu_stat);
                 let p_cur = pc.cur_freq_khz.unwrap_or(0) / 1000;
-                let p_max = pc.max_freq_khz.unwrap_or(4500000) / 1000;
                 let e_cur = ec.cur_freq_khz.unwrap_or(0) / 1000;
-                let e_max = ec.max_freq_khz.unwrap_or(3400000) / 1000;
-                let p_bar = freq_bar(p_cur, p_max, 14, "\x1b[31m");
-                let e_bar = freq_bar(e_cur, e_max, 14, "\x1b[32m");
+                let p_bar = pct_bar(p_busy, 12, "\x1b[31m");
+                let e_bar = pct_bar(e_busy, 12, "\x1b[32m");
+                let p_mhz = if p_busy < 5.0 {
+                    format!("\x1b[2m{:>4}MHz\x1b[0m", p_cur)
+                } else {
+                    format!("{:>4}MHz", p_cur)
+                };
+                let e_mhz = if e_busy < 5.0 {
+                    format!("\x1b[2m{:>4}MHz\x1b[0m", e_cur)
+                } else {
+                    format!("{:>4}MHz", e_cur)
+                };
                 writeln!(
                     out,
-                    "\x1b[2K  cpu{:<2} {p_bar} {:>4}/{:<4} MHz   cpu{:<2} {e_bar} {:>4}/{:<4} MHz",
-                    pc.id, p_cur, p_max, ec.id, e_cur, e_max
+                    "\x1b[2K  cpu{:<2} {p_bar} {:>3.0}% {p_mhz}     cpu{:<2} {e_bar} {:>3.0}% {e_mhz}",
+                    pc.id, p_busy, ec.id, e_busy
                 )?;
             }
         } else {
             for c in &cpus {
+                let busy = cpu_busy_pct(c.id, &prev_cpu_stat, &cur_cpu_stat);
                 let cur = c.cur_freq_khz.unwrap_or(0) / 1000;
-                let max = c.max_freq_khz.unwrap_or(4000000) / 1000;
-                let bar = freq_bar(cur, max, 20, "\x1b[31m");
-                writeln!(out, "\x1b[2K  cpu{:<2} {bar} {:>4}/{:<4} MHz", c.id, cur, max)?;
+                let bar = pct_bar(busy, 20, "\x1b[31m");
+                writeln!(out, "\x1b[2K  cpu{:<2} {bar} {:>3.0}% {:>4} MHz", c.id, busy, cur)?;
             }
         }
+        prev_cpu_stat = cur_cpu_stat;
 
         writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
 

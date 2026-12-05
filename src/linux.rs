@@ -312,6 +312,37 @@ pub fn read_rapl_sample() -> RaplSample {
     sample
 }
 
+/// Read per-CPU cumulative `(total_ticks, idle_ticks)` from `/proc/stat` for real C0 busy%.
+pub fn read_per_cpu_stat() -> HashMap<usize, (u64, u64)> {
+    let mut out = HashMap::new();
+    let Ok(raw) = fs::read_to_string("/proc/stat") else {
+        return out;
+    };
+    for line in raw.lines() {
+        let Some(rest) = line.strip_prefix("cpu") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(id_str) = parts.next() else {
+            continue;
+        };
+        let Ok(cpu_id) = id_str.parse::<usize>() else {
+            continue;
+        };
+        let mut total = 0u64;
+        let mut idle = 0u64;
+        for (idx, tok) in parts.enumerate() {
+            let v = tok.parse::<u64>().unwrap_or(0);
+            total = total.saturating_add(v);
+            if idx == 3 || idx == 4 {
+                idle = idle.saturating_add(v);
+            }
+        }
+        out.insert(cpu_id, (total, idle));
+    }
+    out
+}
+
 /// Returns true if an integrated/discrete GPU is actively clocking frames (not in RC6 sleep).
 /// Supports Intel `xe`, Intel `i915`, and AMD `amdgpu` sysfs paths.
 pub fn is_gpu_active() -> bool {
