@@ -69,6 +69,13 @@ exempt = [
     "pipewire-pulse",
     "wireplumber",
     "ibus-daemon",
+    "xdg-desktop-portal",
+    "xdg-desktop-portal-gnome",
+    "xdg-desktop-portal-gtk",
+    "xdg-desktop-portal-kde",
+    "xdg-desktop-portal-wlr",
+    "xdg-document-portal",
+    "flatpak-portal",
 ]
 
 # Extra non-user.slice background tasks treated as "other" (throttled in balanced/power-saver).

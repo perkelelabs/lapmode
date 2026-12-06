@@ -186,15 +186,21 @@ pub fn parse_duration_secs(raw: &str) -> Result<u64, String> {
         return Ok(0);
     }
     if let Some(num) = s.strip_suffix('s') {
-        let v: u64 = num.parse().map_err(|_| format!("invalid duration '{raw}'"))?;
+        let v: u64 = num
+            .parse()
+            .map_err(|_| format!("invalid duration '{raw}'"))?;
         return Ok(v.min(3600));
     }
     if let Some(num) = s.strip_suffix('m') {
-        let v: u64 = num.parse().map_err(|_| format!("invalid duration '{raw}'"))?;
+        let v: u64 = num
+            .parse()
+            .map_err(|_| format!("invalid duration '{raw}'"))?;
         return Ok((v.saturating_mul(60)).min(3600));
     }
     if let Some(num) = s.strip_suffix('h') {
-        let v: u64 = num.parse().map_err(|_| format!("invalid duration '{raw}'"))?;
+        let v: u64 = num
+            .parse()
+            .map_err(|_| format!("invalid duration '{raw}'"))?;
         return Ok((v.saturating_mul(3600)).min(3600));
     }
     let v: u64 = s.parse().map_err(|_| format!("invalid duration '{raw}'"))?;
@@ -371,6 +377,13 @@ impl Default for Config {
                 "pipewire-pulse".into(),
                 "wireplumber".into(),
                 "ibus-daemon".into(),
+                "xdg-desktop-portal".into(),
+                "xdg-desktop-portal-gnome".into(),
+                "xdg-desktop-portal-gtk".into(),
+                "xdg-desktop-portal-kde".into(),
+                "xdg-desktop-portal-wlr".into(),
+                "xdg-document-portal".into(),
+                "flatpak-portal".into(),
             ],
             managed_system_bg: vec![
                 "dnf".into(),
@@ -528,7 +541,10 @@ fn apply_array(
         ("rules", "performance_vts") | ("general", "performance_vts") => {
             let mut normalized = Vec::with_capacity(values.len());
             for raw in values {
-                let norm = if matches!(raw.trim().to_ascii_lowercase().as_str(), "*" | "all" | "non-bridge") {
+                let norm = if matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "*" | "all" | "non-bridge"
+                ) {
                     "*".to_string()
                 } else {
                     let Some(v) = normalize_vt_name(&raw) else {
@@ -599,9 +615,8 @@ fn apply_scalar(cfg: &mut Config, section: &str, key: &str, val: &str) -> Result
         "p_core_epp" => profile.p_core_epp = parse_string(val)?,
         "e_core_epp" => profile.e_core_epp = parse_string(val)?,
         "e_core_max_freq_mhz" => {
-            profile.e_core_max_freq_mhz = val
-                .parse()
-                .map_err(|_| format!("invalid u64 '{val}'"))?;
+            profile.e_core_max_freq_mhz =
+                val.parse().map_err(|_| format!("invalid u64 '{val}'"))?;
         }
         "vip_cpus" => profile.vip_cpus = CpuPool::parse(&parse_string(val)?)?,
         "vip_uclamp_min" => {
@@ -610,9 +625,7 @@ fn apply_scalar(cfg: &mut Config, section: &str, key: &str, val: &str) -> Result
         "vip_uclamp_max" => {
             profile.vip_uclamp_max = val.parse().map_err(|_| format!("invalid u32 '{val}'"))?
         }
-        "vip_nice" => {
-            profile.vip_nice = val.parse().map_err(|_| format!("invalid i32 '{val}'"))?
-        }
+        "vip_nice" => profile.vip_nice = val.parse().map_err(|_| format!("invalid i32 '{val}'"))?,
         "other_cpus" => profile.other_cpus = CpuPool::parse(&parse_string(val)?)?,
         "other_uclamp_min" => {
             profile.other_uclamp_min = val.parse().map_err(|_| format!("invalid u32 '{val}'"))?
@@ -660,11 +673,26 @@ mod tests {
 
     #[test]
     fn parses_profile_names() {
-        assert_eq!(PowerProfile::parse_any("power-saver"), Some(PowerProfile::PowerSaver));
-        assert_eq!(PowerProfile::parse_any("lapmode-powersave\n"), Some(PowerProfile::PowerSaver));
-        assert_eq!(PowerProfile::parse_any("balanced"), Some(PowerProfile::Balanced));
-        assert_eq!(PowerProfile::parse_any("lapmode-balanced-battery"), Some(PowerProfile::Balanced));
-        assert_eq!(PowerProfile::parse_any("lapmode-performance"), Some(PowerProfile::Performance));
+        assert_eq!(
+            PowerProfile::parse_any("power-saver"),
+            Some(PowerProfile::PowerSaver)
+        );
+        assert_eq!(
+            PowerProfile::parse_any("lapmode-powersave\n"),
+            Some(PowerProfile::PowerSaver)
+        );
+        assert_eq!(
+            PowerProfile::parse_any("balanced"),
+            Some(PowerProfile::Balanced)
+        );
+        assert_eq!(
+            PowerProfile::parse_any("lapmode-balanced-battery"),
+            Some(PowerProfile::Balanced)
+        );
+        assert_eq!(
+            PowerProfile::parse_any("lapmode-performance"),
+            Some(PowerProfile::Performance)
+        );
         assert_eq!(PowerProfile::parse_any("unknown"), None);
     }
 
