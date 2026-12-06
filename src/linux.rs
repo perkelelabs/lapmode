@@ -10,13 +10,16 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::config::PowerProfile;
+use crate::config::{PowerProfile, normalize_vt_name};
 use crate::energy::{BatterySample, BatteryStatus, RaplSample};
-use crate::policy::{DesiredSysfs, ProcessSnapshot, ThreadKey, ThreadTarget};
+use crate::policy::{DesiredSysfs, ProcessSnapshot, ThreadKey, ThreadTarget, VtSessionInfo};
 use crate::topology::{CpuInfo, CpuTopology};
 
 pub const SOCKET_DIR: &str = "/run/lapmode";
 pub const SOCKET_PATH: &str = "/run/lapmode/control.sock";
+const ACTIVE_VT_PATH: &str = "/sys/class/tty/tty0/active";
+const PLATFORM_PROFILE_PATH: &str = "/sys/firmware/acpi/platform_profile";
+const PLATFORM_PROFILE_CHOICES_PATH: &str = "/sys/firmware/acpi/platform_profile_choices";
 
 const PF_KTHREAD: u64 = 0x0020_0000;
 
@@ -61,6 +64,7 @@ pub struct CpuRuntimeStatus {
 
 #[derive(Debug, Clone, Copy)]
 pub struct PeerCred {
+    pub pid: i32,
     pub uid: u32,
 }
 
@@ -138,6 +142,226 @@ pub fn read_no_turbo() -> Option<bool> {
         return Some(s.trim() == "0");
     }
     None
+}
+
+/// Read the currently displayed Linux virtual terminal (e.g. `tty2`, `tty10`) from sysfs.
+pub fn read_active_vt() -> Option<String> {
+    let raw = fs::read_to_string(ACTIVE_VT_PATH).ok()?;
+    normalize_vt_name(&raw)
+}
+
+/// Parse a `/run/systemd/sessions/<id>` key=value file into VT session metadata.
+pub fn parse_systemd_session_file(raw: &str) -> Option<VtSessionInfo> {
+    let mut uid: Option<u32> = None;
+    let mut tty: Option<String> = None;
+    let mut vtnr: Option<String> = None;
+    let mut scope: Option<String> = None;
+    let mut desktop: Option<String> = None;
+    let mut service: Option<String> = None;
+    let mut session_type: Option<String> = None;
+    let mut leader_pid: Option<i32> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match k.trim() {
+            "UID" => uid = val.parse().ok(),
+            "TTY" => tty = normalize_vt_name(val),
+            "VTNR" => vtnr = normalize_vt_name(val),
+            "SCOPE" => scope = Some(val.to_string()),
+            "DESKTOP" => desktop = Some(val.to_string()),
+            "SERVICE" => service = Some(val.to_string()),
+            "TYPE" => session_type = Some(val.to_string()),
+            "LEADER" => leader_pid = val.parse().ok(),
+            _ => {}
+        }
+    }
+
+    let vt = tty.or(vtnr)?;
+    Some(VtSessionInfo {
+        vt,
+        uid,
+        scope,
+        desktop,
+        service,
+        session_type,
+        leader_pid,
+    })
+}
+
+/// Enumerate all VT-bound `systemd-logind` sessions from `/run/systemd/sessions`.
+pub fn read_vt_sessions() -> Vec<VtSessionInfo> {
+    let Ok(entries) = fs::read_dir("/run/systemd/sessions") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        // Skip `.ref` FIFOs and auxiliary files
+        if name_str.contains('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(entry.path())
+            && let Some(info) = parse_systemd_session_file(&raw)
+        {
+            out.push(info);
+        }
+    }
+    out
+}
+
+pub fn find_vt_session(vt: &str) -> Option<VtSessionInfo> {
+    let norm = normalize_vt_name(vt)?;
+    read_vt_sessions().into_iter().find(|s| s.vt == norm)
+}
+
+/// Pure resolver mapping a socket peer's cgroup + desktop hint + UID to its VT session.
+pub fn resolve_peer_vt_from_meta(
+    cgroup: &str,
+    desktop_hint: Option<&str>,
+    peer_uid: u32,
+    sessions: &[VtSessionInfo],
+) -> Option<String> {
+    // 1. Direct match via `session-<id>.scope` in cgroup
+    for seg in cgroup.split('/') {
+        if seg.starts_with("session-")
+            && seg.ends_with(".scope")
+            && let Some(sess) = sessions
+                .iter()
+                .find(|s| s.scope.as_deref().is_some_and(|sc| sc.eq_ignore_ascii_case(seg)))
+        {
+            return Some(sess.vt.clone());
+        }
+    }
+
+    // 2. Match user-service compositor (e.g. `org.gnome.Shell@wayland.service`) by desktop hint
+    let user_sessions: Vec<&VtSessionInfo> = sessions
+        .iter()
+        .filter(|s| s.uid == Some(peer_uid))
+        .collect();
+
+    if let Some(hint) = desktop_hint.filter(|h| !h.is_empty()) {
+        let hint_low = hint.to_ascii_lowercase();
+        if let Some(sess) = user_sessions.iter().find(|s| {
+            s.desktop
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(&hint_low))
+        }) {
+            return Some(sess.vt.clone());
+        }
+    }
+
+    // 3. Match display-manager graphical session (GDM/SDDM/LightDM often leave DESKTOP empty)
+    if let Some(sess) = user_sessions.iter().find(|s| {
+        s.is_display_manager()
+            && s.session_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("wayland") || t.eq_ignore_ascii_case("x11"))
+    }) {
+        return Some(sess.vt.clone());
+    }
+
+    // 4. Fallback: sole graphical session for this UID
+    let graphical: Vec<&VtSessionInfo> = user_sessions
+        .into_iter()
+        .filter(|s| {
+            s.session_type
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("wayland") || t.eq_ignore_ascii_case("x11"))
+        })
+        .collect();
+    if graphical.len() == 1 {
+        return Some(graphical[0].vt.clone());
+    }
+
+    None
+}
+
+fn read_proc_desktop_hint(pid: i32) -> Option<String> {
+    let raw = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let mut fallback: Option<String> = None;
+    for entry in raw.split(|&b| b == 0) {
+        let Ok(s) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        if let Some(v) = s.strip_prefix("XDG_SESSION_DESKTOP=")
+            && !v.trim().is_empty()
+        {
+            return Some(v.trim().to_string());
+        }
+        if let Some(v) = s.strip_prefix("XDG_CURRENT_DESKTOP=")
+            && !v.trim().is_empty()
+        {
+            fallback = Some(v.trim().split(':').next().unwrap_or(v.trim()).to_string());
+        }
+    }
+    fallback
+}
+
+/// Resolve which Linux VT a local control-socket peer (such as GNOME Shell) belongs to.
+pub fn resolve_peer_vt(peer_pid: i32, peer_uid: u32) -> Option<String> {
+    if peer_pid <= 2 {
+        return None;
+    }
+    let sessions = read_vt_sessions();
+    if sessions.is_empty() {
+        return None;
+    }
+    let cgroup = fs::read_to_string(format!("/proc/{peer_pid}/cgroup"))
+        .ok()
+        .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+        .unwrap_or_default();
+    let desktop_hint = read_proc_desktop_hint(peer_pid);
+    resolve_peer_vt_from_meta(&cgroup, desktop_hint.as_deref(), peer_uid, &sessions)
+}
+
+pub fn read_platform_profile() -> Option<String> {
+    let raw = fs::read_to_string(PLATFORM_PROFILE_PATH).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+pub fn read_platform_profile_choices() -> Vec<String> {
+    fs::read_to_string(PLATFORM_PROFILE_CHOICES_PATH)
+        .ok()
+        .map(|s| s.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Write `/sys/firmware/acpi/platform_profile` if supported by the kernel and listed in
+/// `platform_profile_choices`. Returns true if the file was modified.
+pub fn write_platform_profile(desired: &str) -> bool {
+    let path = Path::new(PLATFORM_PROFILE_PATH);
+    if !path.exists() {
+        return false;
+    }
+    let choices = read_platform_profile_choices();
+    if !choices.is_empty() && !choices.iter().any(|c| c == desired) {
+        return false;
+    }
+    write_sysfs_if_changed(path, desired)
 }
 
 pub fn read_active_profile() -> (PowerProfile, String) {
@@ -1178,7 +1402,10 @@ pub fn get_peer_cred(stream: &UnixStream) -> Option<PeerCred> {
         )
     };
     if rc == 0 {
-        Some(PeerCred { uid: cred.uid })
+        Some(PeerCred {
+            pid: cred.pid,
+            uid: cred.uid,
+        })
     } else {
         None
     }
@@ -1226,6 +1453,7 @@ pub fn parse_human_input_event_devices(raw: &str) -> Vec<String> {
     for stanza in raw.split("\n\n") {
         let mut event_name: Option<&str> = None;
         let mut has_mouse = false;
+        let mut has_gamepad = false;
         let mut has_kbd = false;
         let mut has_typing_keys = false;
 
@@ -1239,6 +1467,11 @@ pub fn parse_human_input_event_devices(raw: &str) -> Vec<String> {
                         event_name = Some(tok);
                     } else if tok.starts_with("mouse") {
                         has_mouse = true;
+                    } else if tok.starts_with("js")
+                        && tok.len() > 2
+                        && tok[2..].chars().all(|c| c.is_ascii_digit())
+                    {
+                        has_gamepad = true;
                     } else if tok == "kbd" {
                         has_kbd = true;
                     }
@@ -1253,7 +1486,7 @@ pub fn parse_human_input_event_devices(raw: &str) -> Vec<String> {
         }
 
         if let Some(ev) = event_name
-            && (has_mouse || (has_kbd && has_typing_keys))
+            && (has_mouse || has_gamepad || (has_kbd && has_typing_keys))
         {
             out.push(format!("/dev/input/{ev}"));
         }
@@ -1482,6 +1715,7 @@ pub struct EventWatcher {
     input_wd: i32,
     signal_fd: RawFd,
     socket_fd: RawFd,
+    vt_active_fd: RawFd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1490,9 +1724,29 @@ pub enum WakeEvent {
     ProfileFileChanged,
     InputDevicesChanged,
     InputActivity,
+    VtChanged,
     SocketReady,
     ReloadSignal,
     TerminateSignal,
+}
+
+fn open_vt_active_fd() -> RawFd {
+    let Ok(cpath) = CString::new(ACTIVE_VT_PATH) else {
+        return -1;
+    };
+    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd >= 0 {
+        drain_sysfs_poll_fd(fd);
+    }
+    fd
+}
+
+fn drain_sysfs_poll_fd(fd: RawFd) {
+    let mut buf = [0u8; 64];
+    unsafe {
+        let _ = libc::lseek(fd, 0, libc::SEEK_SET);
+        let _ = libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len());
+    }
 }
 
 impl EventWatcher {
@@ -1532,17 +1786,20 @@ impl EventWatcher {
             fd
         };
 
+        let vt_active_fd = open_vt_active_fd();
+
         Ok(Self {
             inotify_fd,
             tuned_wd,
             input_wd,
             signal_fd,
             socket_fd,
+            vt_active_fd,
         })
     }
 
     pub fn wait(&self, timeout_ms: i32, input_fds: &[RawFd]) -> WakeEvent {
-        let mut fds = Vec::with_capacity(3 + input_fds.len());
+        let mut fds = Vec::with_capacity(4 + input_fds.len());
         fds.push(libc::pollfd {
             fd: self.signal_fd,
             events: libc::POLLIN,
@@ -1558,6 +1815,18 @@ impl EventWatcher {
             events: libc::POLLIN,
             revents: 0,
         });
+        let vt_idx = if self.vt_active_fd >= 0 {
+            let idx = fds.len();
+            fds.push(libc::pollfd {
+                fd: self.vt_active_fd,
+                events: libc::POLLPRI,
+                revents: 0,
+            });
+            Some(idx)
+        } else {
+            None
+        };
+        let input_start = fds.len();
         for &ifd in input_fds {
             fds.push(libc::pollfd {
                 fd: ifd,
@@ -1593,7 +1862,14 @@ impl EventWatcher {
             return WakeEvent::SocketReady;
         }
 
-        if fds[3..]
+        if let Some(idx) = vt_idx
+            && (fds[idx].revents & (libc::POLLPRI | libc::POLLERR)) != 0
+        {
+            drain_sysfs_poll_fd(self.vt_active_fd);
+            return WakeEvent::VtChanged;
+        }
+
+        if fds[input_start..]
             .iter()
             .any(|p| (p.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0)
         {
@@ -1648,6 +1924,9 @@ impl Drop for EventWatcher {
         unsafe {
             libc::close(self.inotify_fd);
             libc::close(self.signal_fd);
+            if self.vt_active_fd >= 0 {
+                libc::close(self.vt_active_fd);
+            }
         }
     }
 }
@@ -1798,6 +2077,50 @@ B: KEY=17fffffffffffff ffffffffffffffff ffffffffffffffff fffffffffffffffe
         assert_eq!(
             sh.resolve(Some("0"), Some("1")),
             (Some("0".into()), Some("1".into()))
+        );
+    }
+
+    #[test]
+    fn parses_systemd_sessions_and_resolves_peer_vt_across_multi_vt_setups() {
+        let gdm = parse_systemd_session_file(
+            "UID=1000\nTYPE=wayland\nCLASS=user\nSCOPE=session-6.scope\nTTY=tty2\nSERVICE=gdm-password\nVTNR=2\nLEADER=2940\n",
+        )
+        .expect("gdm session must parse");
+        let bareland = parse_systemd_session_file(
+            "UID=1000\nTYPE=wayland\nCLASS=user\nSCOPE=session-302.scope\nTTY=tty3\nSERVICE=login\nDESKTOP=bareland\nVTNR=3\nLEADER=28951\n",
+        )
+        .expect("bareland session must parse");
+        let gamescope = parse_systemd_session_file(
+            "UID=1000\nTYPE=wayland\nCLASS=user\nSCOPE=session-305.scope\nTTY=tty10\nSERVICE=login\nDESKTOP=gamescope\nVTNR=10\nLEADER=82882\n",
+        )
+        .expect("gamescope session must parse");
+        // Manager session with no TTY/VTNR is ignored
+        assert!(parse_systemd_session_file("UID=1000\nTYPE=unspecified\nCLASS=manager\n").is_none());
+
+        let sessions = vec![gdm, bareland, gamescope];
+
+        // gnome-shell lives in user@1000.service, not session-6.scope -> resolves to tty2 via GDM
+        assert_eq!(
+            resolve_peer_vt_from_meta(
+                "0::/user.slice/user-1000.slice/user@1000.service/session.slice/org.gnome.Shell@wayland.service",
+                Some("gnome"),
+                1000,
+                &sessions
+            )
+            .as_deref(),
+            Some("tty2")
+        );
+
+        // Process directly inside session-302.scope resolves to tty3
+        assert_eq!(
+            resolve_peer_vt_from_meta(
+                "0::/user.slice/user-1000.slice/session-302.scope",
+                Some("bareland"),
+                1000,
+                &sessions
+            )
+            .as_deref(),
+            Some("tty3")
         );
     }
 }

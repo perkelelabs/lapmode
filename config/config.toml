@@ -81,6 +81,15 @@ managed_system_bg = [
     "localsearch",
 ]
 
+# Virtual terminals that automatically activate full Performance mode while on screen
+# (all cores uncapped, performance EPP, ACPI platform_profile=performance).
+# Examples:
+#   performance_vts = ["tty10"]   # Full Performance on VT10 (e.g. Steam Deck / gamescope)
+#   performance_vts = ["*"]       # Full Performance on every non-GNOME VT
+# Note: even when empty, lapmode automatically boosts the active non-GNOME VT's processes
+# to P-cores (Active-VT Focus-Follows-Power) and reverts in <1 ms when switching away.
+performance_vts = []
+
 [profiles.power-saver]
 # Ultra Eco (GNOME leaf icon): turbo OFF everywhere for flights, trains, and cold/silent lap.
 # Focused app stays smooth on non-turbo P-cores; background throttled to 1 LP-E core at <=1.0 GHz.

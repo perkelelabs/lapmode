@@ -470,6 +470,18 @@ fn run_status(config_path: &str) {
         .as_deref()
         .and_then(|j| extract_json_u64(j, "full_leases"))
         .unwrap_or(0);
+    let active_vt = live_info
+        .as_deref()
+        .and_then(|j| extract_json_string(j, "active_vt"))
+        .or_else(linux::read_active_vt);
+    let vt_performance = live_info
+        .as_deref()
+        .map(|j| j.contains("\"vt_performance\":true"))
+        .unwrap_or_else(|| active_vt.as_deref().is_some_and(|v| cfg.is_performance_vt(v)));
+    let vt_focus_active = live_info
+        .as_deref()
+        .map(|j| j.contains("\"vt_focus\":true"))
+        .unwrap_or(false);
     let focus_active = live_info
         .as_deref()
         .map(|j| j.contains("\"focus_active\":true"))
@@ -485,6 +497,15 @@ fn run_status(config_path: &str) {
     let focused = live_info
         .as_deref()
         .and_then(|j| extract_json_string(j, "focused"));
+
+    let active_vt_session = active_vt.as_deref().and_then(linux::find_vt_session);
+    if !vt_focus_active
+        && focus_active
+        && let Some(vt) = active_vt.clone()
+    {
+        ov.focus_bridge_vts.insert(vt);
+    }
+    ov.update_active_vt_state(active_vt.clone(), active_vt_session, &cfg);
 
     if focus_active {
         ov.focus_active = true;
@@ -502,7 +523,7 @@ fn run_status(config_path: &str) {
     }
 
     let on_ac = linux::is_on_ac_power();
-    let effective_profile = if turbo_secs > 0 || full_leases > 0 {
+    let effective_profile = if vt_performance || turbo_secs > 0 || full_leases > 0 {
         PowerProfile::Performance
     } else {
         base_profile
@@ -510,11 +531,20 @@ fn run_status(config_path: &str) {
     let s = cfg.profile_settings_for(effective_profile, on_ac);
 
     if effective_profile != base_profile {
+        let mut reasons = Vec::new();
+        if vt_performance {
+            reasons.push(format!("vt={}", active_vt.as_deref().unwrap_or("active")));
+        }
+        if turbo_secs > 0 {
+            reasons.push(format!("turbo={turbo_secs}s"));
+        }
+        if full_leases > 0 {
+            reasons.push(format!("leases={full_leases}"));
+        }
         println!(
-            "Active profile : {} -> FULL SEND OVERRIDE (turbo={}s, leases={})",
+            "Active profile : {} -> FULL SEND OVERRIDE ({})",
             base_profile.as_str(),
-            turbo_secs,
-            full_leases
+            reasons.join(", ")
         );
     } else if effective_profile == PowerProfile::Balanced && on_ac {
         println!(
@@ -530,7 +560,12 @@ fn run_status(config_path: &str) {
     }
     println!(
         "Focus tracking : {}",
-        if focus_active {
+        if vt_focus_active || ov.is_vt_focus_active() {
+            let lbl = focused
+                .or_else(|| ov.focus_label())
+                .unwrap_or_else(|| active_vt.clone().unwrap_or_else(|| "vt".into()));
+            format!("active-vt (foreground: {lbl})")
+        } else if focus_active {
             let suffix = if input_idle && idle_media_keep {
                 " [input idle -> media kept on P]"
             } else if input_idle {
@@ -546,6 +581,16 @@ fn run_status(config_path: &str) {
             "fallback list (enable GNOME focus bridge for automatic focus-follows-power)".to_string()
         }
     );
+    if !cfg.performance_vts.is_empty() {
+        let cur_vt = active_vt.as_deref().unwrap_or("unknown");
+        let state_tag = if vt_performance { " [ACTIVE]" } else { "" };
+        println!(
+            "Performance VTs: {} (current: {}){}",
+            cfg.performance_vts.join(", "),
+            cur_vt,
+            state_tag
+        );
+    }
     let bat = linux::read_battery_sample();
     if bat.present {
         let st = bat.status.unwrap_or(BatteryStatus::Unknown);
@@ -739,16 +784,31 @@ fn run_check(config_path: &str) {
         uptime_ticks: linux::read_uptime_ticks(),
         ..Default::default()
     };
-    if let Ok(live_info) = linux::send_control_command("STATUS")
-        && live_info.contains("\"focus_active\":true")
-    {
-        ov.focus_active = true;
-        if let Some(tokens) = extract_json_string_array(&live_info, "vip_patterns") {
-            ov.current_focus = Some(FocusTarget { pid: None, tokens });
+    if let Ok(live_info) = linux::send_control_command("STATUS") {
+        let active_vt = extract_json_string(&live_info, "active_vt").or_else(linux::read_active_vt);
+        let vt_focus = live_info.contains("\"vt_focus\":true");
+        let focus_active = live_info.contains("\"focus_active\":true");
+        if !vt_focus
+            && focus_active
+            && let Some(vt) = active_vt.clone()
+        {
+            ov.focus_bridge_vts.insert(vt);
         }
-        if policy::is_focused_terminal(&ov) {
-            ov.active_pty_minors = linux::scan_recently_typed_ptys(12);
+        let sess = active_vt.as_deref().and_then(linux::find_vt_session);
+        ov.update_active_vt_state(active_vt, sess, &cfg);
+        if focus_active {
+            ov.focus_active = true;
+            if let Some(tokens) = extract_json_string_array(&live_info, "vip_patterns") {
+                ov.current_focus = Some(FocusTarget { pid: None, tokens });
+            }
+            if policy::is_focused_terminal(&ov) {
+                ov.active_pty_minors = linux::scan_recently_typed_ptys(12);
+            }
         }
+    } else {
+        let active_vt = linux::read_active_vt();
+        let sess = active_vt.as_deref().and_then(linux::find_vt_session);
+        ov.update_active_vt_state(active_vt, sess, &cfg);
     }
     let topo = linux::detect_topology();
     let procs = linux::scan_processes();
@@ -818,6 +878,7 @@ struct DaemonCtx {
     last_energy_ts: u64,
     last_history_save: Instant,
     manual_fan_override: bool,
+    platform_profile_restore: Option<(String, PowerProfile, bool)>,
     last_cpu_stat: HashMap<usize, (u64, u64)>,
     last_cpu_stat_ts: Option<Instant>,
     last_cpu_busy: HashMap<usize, u8>,
@@ -830,12 +891,19 @@ struct DaemonCtx {
     last_e_apps: Vec<String>,
 }
 
+fn refresh_active_vt(overlays: &mut RuntimeOverlays, cfg: &Config) {
+    let active_vt = linux::read_active_vt();
+    let session = active_vt.as_deref().and_then(linux::find_vt_session);
+    overlays.update_active_vt_state(active_vt, session, cfg);
+}
+
 fn run_daemon(config_path: &str) {
     let mut cfg = load_config(config_path);
     let mut overlays = RuntimeOverlays {
         persisted: load_overrides(config_path),
         ..Default::default()
     };
+    refresh_active_vt(&mut overlays, &cfg);
     let topo = linux::detect_topology();
 
     let listener = match linux::bind_control_socket() {
@@ -847,14 +915,20 @@ fn run_daemon(config_path: &str) {
     };
 
     let mut input_monitor = InputIdleMonitor::new(Duration::from_secs(cfg.input_idle_secs));
+    let perf_vts_label = if cfg.performance_vts.is_empty() {
+        "none".to_string()
+    } else {
+        cfg.performance_vts.join(",")
+    };
 
     eprintln!(
-        "lapmode: starting (hybrid={}, P={}, E={}, input_devs={}, idle={}s, config={}, sock={})",
+        "lapmode: starting (hybrid={}, P={}, E={}, input_devs={}, idle={}s, perf_vts={}, config={}, sock={})",
         topo.is_hybrid,
         format_cpu_list(&topo.perf_cpus),
         format_cpu_list(&topo.eff_cpus),
         input_monitor.device_count(),
         cfg.input_idle_secs,
+        perf_vts_label,
         config_path,
         linux::SOCKET_PATH
     );
@@ -885,6 +959,7 @@ fn run_daemon(config_path: &str) {
         last_energy_ts: 0,
         last_history_save: Instant::now(),
         manual_fan_override: false,
+        platform_profile_restore: None,
         last_cpu_stat: linux::read_per_cpu_stat(),
         last_cpu_stat_ts: Some(Instant::now()),
         last_cpu_busy: HashMap::new(),
@@ -949,6 +1024,23 @@ fn run_daemon(config_path: &str) {
                 if ctx.manual_fan_override {
                     let _ = linux::set_dual_fan_levels("auto", "auto");
                 }
+                if let Some((saved_pp, saved_base, saved_on_ac)) =
+                    ctx.platform_profile_restore.take()
+                {
+                    let (base_profile, _) = linux::read_active_profile();
+                    let on_ac = linux::is_on_ac_power();
+                    let choices = linux::read_platform_profile_choices();
+                    if let Some(restore_pp) = policy::resolve_platform_profile_restore(
+                        base_profile,
+                        on_ac,
+                        &saved_pp,
+                        saved_base,
+                        saved_on_ac,
+                        &choices,
+                    ) {
+                        let _ = linux::write_platform_profile(&restore_pp);
+                    }
+                }
                 restore_all(&mut ctx.state, &topo);
                 let _ = fs::remove_file(linux::SOCKET_PATH);
                 break;
@@ -957,9 +1049,16 @@ fn run_daemon(config_path: &str) {
                 eprintln!("lapmode: reloading config from {config_path}");
                 cfg = load_config(config_path);
                 overlays.persisted = load_overrides(config_path);
+                refresh_active_vt(&mut overlays, &cfg);
                 input_monitor.set_idle_timeout(Duration::from_secs(cfg.input_idle_secs));
                 ctx.applied_pids.clear();
                 reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, true);
+            }
+            WakeEvent::VtChanged => {
+                refresh_active_vt(&mut overlays, &cfg);
+                input_monitor.note_external_activity(Instant::now());
+                overlays.set_input_idle(false);
+                reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, false);
             }
             WakeEvent::SocketReady => {
                 while let Ok((stream, _)) = listener.accept() {
@@ -1050,6 +1149,10 @@ fn handle_client(
                 .collect();
             let focused_json = match overlays.focus_label() {
                 Some(lbl) => format!("\"{}\"", json_escape(&lbl)),
+                None => "null".to_string(),
+            };
+            let active_vt_json = match overlays.active_vt.as_deref() {
+                Some(vt) => format!("\"{}\"", json_escape(vt)),
                 None => "null".to_string(),
             };
             let (avg5_w, avg5_pkg_w, _, _, _) = ctx.energy.avg_5m_watts();
@@ -1209,11 +1312,14 @@ fn handle_client(
                 || overlays.lpe_max_mhz_override.is_some()
                 || overlays.turbo_override.is_some();
             let resp = format!(
-                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"pkg_now_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"hist_step_secs\":{},\"hist_power_dw\":[{}],\"hist_pkg_c\":[{}],\"hist_skin_c\":[{}],\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"active_vt\":{},\"vt_focus\":{},\"vt_performance\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"pkg_now_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"hist_step_secs\":{},\"hist_power_dw\":[{}],\"hist_pkg_c\":[{}],\"hist_skin_c\":[{}],\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
                 eff.as_str(),
                 on_ac,
                 no_turbo,
+                active_vt_json,
+                overlays.is_vt_focus_active(),
+                overlays.vt_performance_active,
                 overlays.focus_active,
                 overlays.user_input_idle,
                 overlays.idle_media_keep,
@@ -1258,6 +1364,16 @@ fn handle_client(
         "INPUT" => {
             let state_str = parts.get(1).copied().unwrap_or("ACTIVE");
             let idle = state_str.eq_ignore_ascii_case("IDLE");
+            // Ignore INPUT IDLE/ACTIVE from a compositor sitting on an inactive background VT
+            // (for example GNOME Shell on tty2 timing out while the user is active on tty3/tty10).
+            let peer_vt = linux::resolve_peer_vt(peer.pid, peer.uid);
+            if peer_vt.is_some()
+                && overlays.active_vt.is_some()
+                && peer_vt != overlays.active_vt
+            {
+                let _ = writeln!(stream, "OK");
+                return;
+            }
             if idle {
                 input_monitor.note_external_idle();
             } else {
@@ -1285,8 +1401,21 @@ fn handle_client(
                 }
             }
             let target = FocusTarget { pid, tokens };
-            input_monitor.note_external_activity(now);
+            let peer_vt = linux::resolve_peer_vt(peer.pid, peer.uid)
+                .or_else(|| overlays.active_vt.clone());
+            let from_background_vt = peer_vt.is_some()
+                && overlays.active_vt.is_some()
+                && peer_vt != overlays.active_vt;
+            overlays.register_focus_bridge_vt(peer_vt, cfg);
+            let prev_idle = overlays.user_input_idle;
+            let prev_media = overlays.idle_media_keep;
             overlays.set_focus(target, now, Duration::from_millis(cfg.focus_grace_ms));
+            if from_background_vt {
+                overlays.user_input_idle = prev_idle;
+                overlays.idle_media_keep = prev_media;
+            } else {
+                input_monitor.note_external_activity(now);
+            }
             reconcile_once(cfg, overlays, topo, ctx, false);
             let _ = writeln!(stream, "OK");
         }
@@ -1602,15 +1731,18 @@ fn reconcile_once(
         overlays.active_pty_minors.clear();
     }
 
+    refresh_active_vt(overlays, cfg);
     let (base_profile, raw_profile) = linux::read_active_profile();
     let effective = overlays.effective_profile(base_profile, now);
     let profile_changed = ctx.last_effective != Some(effective);
     if profile_changed {
         eprintln!(
-            "lapmode: effective profile -> {} (base={}, tuned={}, turbo={}s, leases={})",
+            "lapmode: effective profile -> {} (base={}, tuned={}, vt={}, vt_perf={}, turbo={}s, leases={})",
             effective.as_str(),
             base_profile.as_str(),
             raw_profile,
+            overlays.active_vt.as_deref().unwrap_or("-"),
+            overlays.vt_performance_active,
             overlays.turbo_remaining_secs(now),
             overlays.full_lease_pids.len()
         );
@@ -1646,7 +1778,31 @@ fn reconcile_once(
         cfg,
         topo,
     );
-    let sysfs_writes = linux::apply_sysfs(&desired_sysfs);
+    let mut sysfs_writes = 0usize;
+    if let Some(target_pp) = policy::desired_platform_profile_override(base_profile, effective) {
+        if ctx.platform_profile_restore.is_none()
+            && let Some(cur_pp) = linux::read_platform_profile()
+        {
+            ctx.platform_profile_restore = Some((cur_pp, base_profile, on_ac));
+        }
+        if linux::write_platform_profile(target_pp) {
+            sysfs_writes += 1;
+        }
+    } else if let Some((saved_pp, saved_base, saved_on_ac)) = ctx.platform_profile_restore.take() {
+        let choices = linux::read_platform_profile_choices();
+        if let Some(restore_pp) = policy::resolve_platform_profile_restore(
+            base_profile,
+            on_ac,
+            &saved_pp,
+            saved_base,
+            saved_on_ac,
+            &choices,
+        ) && linux::write_platform_profile(&restore_pp)
+        {
+            sysfs_writes += 1;
+        }
+    }
+    sysfs_writes += linux::apply_sysfs(&desired_sysfs);
     let eff_bg_pool = overlays.effective_other_cpus(effective, on_ac, cfg);
 
     let classes = classify_processes(&procs, cfg, overlays);

@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, PowerProfile, VipOverrides};
+use crate::config::{Config, PowerProfile, VipOverrides, normalize_vt_name};
 use crate::topology::{CpuPool, CpuTopology};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,8 +62,34 @@ impl FocusTarget {
     }
 }
 
+/// Metadata for a `systemd-logind` session bound to a Linux virtual terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VtSessionInfo {
+    /// Canonical VT name (e.g. `tty2`, `tty3`, `tty10`).
+    pub vt: String,
+    pub uid: Option<u32>,
+    /// Systemd scope unit (e.g. `session-302.scope`).
+    pub scope: Option<String>,
+    /// Desktop name from `DESKTOP=` (e.g. `bareland`, `gamescope`, `gnome`).
+    pub desktop: Option<String>,
+    /// PAM service from `SERVICE=` (e.g. `gdm-password`, `login`).
+    pub service: Option<String>,
+    /// Session type from `TYPE=` (e.g. `wayland`, `x11`, `tty`).
+    pub session_type: Option<String>,
+    pub leader_pid: Option<i32>,
+}
+
+impl VtSessionInfo {
+    pub fn is_display_manager(&self) -> bool {
+        self.service.as_deref().is_some_and(|svc| {
+            let s = svc.to_ascii_lowercase();
+            s.starts_with("gdm") || s.starts_with("sddm") || s.starts_with("lightdm")
+        })
+    }
+}
+
 /// Live runtime state: Focus-Follows-Power window tracking, `lapmode -- <cmd>` PID boosts,
-/// scoped/timed Full Send leases, and optional always-VIP overrides.
+/// scoped/timed Full Send leases, active-VT steering, and optional always-VIP overrides.
 #[derive(Debug, Default)]
 pub struct RuntimeOverlays {
     /// Persistent always-VIP overrides loaded from `/etc/lapmode/vip-override.toml`.
@@ -74,7 +100,7 @@ pub struct RuntimeOverlays {
     pub session_vip_removed: HashSet<String>,
     /// True once a compositor focus bridge has reported at least one focused window.
     pub focus_active: bool,
-    /// True when the user has not touched keyboard/mouse for `input_idle_ms` (e.g. 10s).
+    /// True when the user has not touched keyboard/mouse/gamepad for `input_idle_ms` (e.g. 10s).
     pub user_input_idle: bool,
     /// True when the user is idle BUT the focused app is doing sustained media/GPU rendering
     /// (generic consumption + GPU/audio heuristic), so it stays on P-cores.
@@ -100,6 +126,14 @@ pub struct RuntimeOverlays {
     pub lpe_max_mhz_override: Option<u64>,
     /// Live runtime override for CPU turbo boost (`TURBO_BOOST on|off` from `lapmode monitor`).
     pub turbo_override: Option<bool>,
+    /// Currently active Linux virtual terminal (canonical `tty<N>` from `/sys/class/tty/tty0/active`).
+    pub active_vt: Option<String>,
+    /// `systemd-logind` session currently bound to `active_vt`, if any.
+    pub active_vt_session: Option<VtSessionInfo>,
+    /// VTs owned by a per-window compositor focus bridge (e.g. `tty2` for GNOME Shell).
+    pub focus_bridge_vts: HashSet<String>,
+    /// True while `active_vt` matches `Config::performance_vts`.
+    pub vt_performance_active: bool,
 }
 
 impl RuntimeOverlays {
@@ -157,7 +191,59 @@ impl RuntimeOverlays {
         }
     }
 
+    pub fn is_bridge_vt(&self, vt: &str) -> bool {
+        if self.focus_bridge_vts.contains(vt) {
+            return true;
+        }
+        // Before a compositor focus bridge connects after startup, treat a display-manager
+        // graphical session (GDM/SDDM/LightDM) as a bridge VT so GNOME does not accidentally
+        // treat its whole session as a raw console VT during the first ~50ms.
+        !self.focus_active
+            && self
+                .active_vt_session
+                .as_ref()
+                .is_some_and(|s| s.vt == vt && s.is_display_manager())
+    }
+
+    /// True when the currently displayed VT does NOT have a per-window compositor focus bridge
+    /// (for example `tty3` bareland, `tty4..8` kmscon, `tty9` getty, or `tty10` gamescope).
+    /// While active, `lapmode` automatically boosts all processes on that VT to P-cores and
+    /// demotes hidden desktop windows on background VTs to LP-E.
+    pub fn is_vt_focus_active(&self) -> bool {
+        let Some(vt) = self.active_vt.as_deref() else {
+            return false;
+        };
+        !self.is_bridge_vt(vt)
+    }
+
+    pub fn register_focus_bridge_vt(&mut self, vt: Option<String>, cfg: &Config) {
+        if let Some(norm) = vt.as_deref().and_then(normalize_vt_name) {
+            self.focus_bridge_vts.insert(norm);
+        }
+        self.recompute_vt_performance(cfg);
+    }
+
+    fn recompute_vt_performance(&mut self, cfg: &Config) {
+        self.vt_performance_active = self.active_vt.as_deref().is_some_and(|v| {
+            let is_bridge = self.is_bridge_vt(v);
+            cfg.matches_performance_vt(v, is_bridge)
+        });
+    }
+
     pub fn focus_label(&self) -> Option<String> {
+        if self.is_vt_focus_active()
+            && let Some(vt) = self.active_vt.as_deref()
+        {
+            if let Some(desktop) = self
+                .active_vt_session
+                .as_ref()
+                .and_then(|s| s.desktop.as_deref())
+                .filter(|d| !d.is_empty())
+            {
+                return Some(format!("{vt}:{desktop}"));
+            }
+            return Some(vt.to_string());
+        }
         self.current_focus.as_ref().map(FocusTarget::label)
     }
 
@@ -185,10 +271,16 @@ impl RuntimeOverlays {
 
     /// Effective VIP pattern set for classification:
     /// - `always_vip` + persisted/session overrides
-    /// - When focus tracking is active: currently focused window (+ grace-period previous window)
-    /// - When focus tracking has NOT connected yet: `fallback_vip`
+    /// - When a non-bridge VT is displayed on screen: active-VT processes are boosted directly
+    ///   (hidden compositor windows from background VTs are NOT boosted)
+    /// - When focus tracking is active on a bridge VT: currently focused window (+ grace-period previous window)
+    /// - When focus tracking has NOT connected yet on a bridge VT: `fallback_vip`
     pub fn effective_vip_patterns(&self, cfg: &Config) -> Vec<String> {
         let mut set: BTreeSet<String> = self.always_vip_patterns(cfg).into_iter().collect();
+
+        if self.is_vt_focus_active() {
+            return set.into_iter().collect();
+        }
 
         if self.focus_active {
             if self.is_focus_boost_active() {
@@ -219,7 +311,7 @@ impl RuntimeOverlays {
 
     pub fn focused_pids(&self) -> HashSet<i32> {
         let mut pids = HashSet::new();
-        if !self.is_focus_boost_active() {
+        if !self.is_focus_boost_active() || self.is_vt_focus_active() {
             return pids;
         }
         if let Some(cur) = &self.current_focus
@@ -262,8 +354,33 @@ impl RuntimeOverlays {
         }
     }
 
+    #[cfg(test)]
+    pub fn update_active_vt(&mut self, vt: Option<String>, cfg: &Config) -> bool {
+        self.update_active_vt_state(vt, None, cfg)
+    }
+
+    pub fn update_active_vt_state(
+        &mut self,
+        vt: Option<String>,
+        session: Option<VtSessionInfo>,
+        cfg: &Config,
+    ) -> bool {
+        let norm = vt.as_deref().and_then(normalize_vt_name);
+        let prev_vt = self.active_vt.clone();
+        let prev_session = self.active_vt_session.clone();
+        let prev_perf = self.vt_performance_active;
+        self.active_vt = norm;
+        self.active_vt_session = session;
+        self.recompute_vt_performance(cfg);
+        self.active_vt != prev_vt
+            || self.active_vt_session != prev_session
+            || self.vt_performance_active != prev_perf
+    }
+
     pub fn is_full_send_active(&self, now: Instant) -> bool {
-        !self.full_lease_pids.is_empty() || self.turbo_remaining_secs(now) > 0
+        self.vt_performance_active
+            || !self.full_lease_pids.is_empty()
+            || self.turbo_remaining_secs(now) > 0
     }
 
     pub fn effective_profile(&self, base: PowerProfile, now: Instant) -> PowerProfile {
@@ -316,6 +433,65 @@ pub fn tty_pts_minor(tty_nr: i32) -> Option<u32> {
     }
 }
 
+/// Extract the Linux virtual console number (`1..=63` for `/dev/tty1`..`/dev/tty63`) from
+/// `/proc/<pid>/stat` `tty_nr` (major 4, minor 1..=63).
+pub fn tty_vt_number(tty_nr: i32) -> Option<u32> {
+    if tty_nr <= 0 {
+        return None;
+    }
+    let dev = tty_nr as u32;
+    let major = (dev >> 8) & 0xfff;
+    let minor = (dev & 0xff) | ((dev >> 12) & 0xfff00);
+    if major == 4 && (1..=63).contains(&minor) {
+        Some(minor)
+    } else {
+        None
+    }
+}
+
+/// Returns true if process `p` belongs to the currently displayed non-bridge VT
+/// (via its `systemd-logind` session scope, `@ttyN.service` unit such as `kmsconvt@tty4.service`
+/// or `getty@tty9.service`, session leader PID, or controlling virtual console `tty_nr`).
+pub fn process_matches_active_vt(p: &ProcessSnapshot, overlays: &RuntimeOverlays) -> bool {
+    if !overlays.is_vt_focus_active() || is_container_cgroup(&p.cgroup) {
+        return false;
+    }
+    let Some(vt) = overlays.active_vt.as_deref() else {
+        return false;
+    };
+    if let Some(sess) = &overlays.active_vt_session {
+        if sess.leader_pid.is_some_and(|lpid| lpid > 2 && p.pid == lpid) {
+            return true;
+        }
+        if let Some(scope) = sess.scope.as_deref()
+            && !scope.is_empty()
+            && cgroup_has_unit(&p.cgroup, scope)
+        {
+            return true;
+        }
+    }
+    let unit_suffix = format!("@{vt}.service");
+    if p.cgroup
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(&unit_suffix) || seg.to_ascii_lowercase().ends_with(&unit_suffix))
+    {
+        return true;
+    }
+    if let Some(vt_num) = vt.strip_prefix("tty").and_then(|n| n.parse::<u32>().ok())
+        && tty_vt_number(p.tty_nr) == Some(vt_num)
+    {
+        return true;
+    }
+    false
+}
+
+fn cgroup_has_unit(cgroup: &str, unit: &str) -> bool {
+    let unit_low = unit.to_ascii_lowercase();
+    cgroup
+        .split('/')
+        .any(|seg| seg.to_ascii_lowercase() == unit_low)
+}
+
 /// Generic consumption heuristic: while the user is not touching keyboard/mouse,
 /// keep the focused app on P-cores ONLY if it is doing sustained rendering/decoding
 /// (>= 25% of a CPU core) AND the GPU or audio playback is active (e.g. 4K video,
@@ -329,9 +505,12 @@ pub fn should_keep_focused_while_idle(
     focused_cpu_pct >= 25.0 && (gpu_active || audio_playing)
 }
 
-/// Check if a process belongs to the currently focused window (used for computing
-/// focused-app CPU consumption even while the app is demoted on idle).
+/// Check if a process belongs to the currently focused window (or active non-bridge VT),
+/// used for computing foreground CPU consumption even while demoted on idle.
 pub fn process_matches_current_focus(p: &ProcessSnapshot, overlays: &RuntimeOverlays) -> bool {
+    if overlays.is_vt_focus_active() {
+        return process_matches_active_vt(p, overlays);
+    }
     let Some(cur) = &overlays.current_focus else {
         return false;
     };
@@ -345,6 +524,9 @@ pub fn process_matches_current_focus(p: &ProcessSnapshot, overlays: &RuntimeOver
 }
 
 pub fn is_focused_terminal(overlays: &RuntimeOverlays) -> bool {
+    if overlays.is_vt_focus_active() {
+        return false;
+    }
     const TERMINAL_TOKENS: &[&str] = &[
         "kukka",
         "dev.kukka.kukka",
@@ -525,6 +707,7 @@ pub fn classify_processes(
     let mut exempt: HashSet<i32> = HashSet::new();
 
     let terminal_focused = is_focused_terminal(overlays) && overlays.is_focus_boost_active();
+    let vt_focus_boost = overlays.is_vt_focus_active() && overlays.is_focus_boost_active();
 
     for p in procs {
         if p.pid <= 2 || p.ppid == 2 || p.is_kernel_thread {
@@ -543,6 +726,15 @@ pub fn classify_processes(
         }
         if matches_name(p, &vip_desktop_patterns) {
             no_inherit_vip.insert(p.pid);
+            continue;
+        }
+
+        // Active-VT Focus-Follows-Power: when a non-bridge VT (e.g. bareland on tty3,
+        // kmscon on tty4..8, getty on tty9, gamescope/Steam Deck on tty10) is on screen,
+        // boost all non-container processes on that VT (and their non-container children)
+        // while keeping hidden desktop apps and inactive VTs pinned to LP-E.
+        if vt_focus_boost && process_matches_active_vt(p, overlays) {
+            explicit_boost_vip.insert(p.pid);
             continue;
         }
 
@@ -753,6 +945,50 @@ fn is_managed_other(p: &ProcessSnapshot, sys_bg_patterns: &[String]) -> bool {
                 .as_deref()
                 .is_some_and(|e| e == pat || e.starts_with(pat))
     })
+}
+
+/// Desired ACPI `/sys/firmware/acpi/platform_profile` override when `lapmode` temporarily
+/// escalates to `Performance` (e.g. active `performance_vts`, `lapmode turbo`, or `--full`).
+/// Returns `Some("performance")` only while overriding a non-Performance base profile.
+pub fn desired_platform_profile_override(
+    base: PowerProfile,
+    effective: PowerProfile,
+) -> Option<&'static str> {
+    if effective == PowerProfile::Performance && base != PowerProfile::Performance {
+        Some("performance")
+    } else {
+        None
+    }
+}
+
+/// Choose the ACPI `platform_profile` value to restore when exiting a temporary `Performance`
+/// override. Returns `None` if the base profile itself is now `Performance`.
+pub fn resolve_platform_profile_restore(
+    base: PowerProfile,
+    on_ac: bool,
+    saved_profile: &str,
+    saved_base: PowerProfile,
+    saved_on_ac: bool,
+    available_choices: &[String],
+) -> Option<String> {
+    if base == PowerProfile::Performance {
+        return None;
+    }
+    if base == saved_base && on_ac == saved_on_ac {
+        return Some(saved_profile.to_string());
+    }
+    let candidates: &[&str] = match base {
+        PowerProfile::PowerSaver => &["low-power", "quiet", "cool", "balanced"],
+        PowerProfile::Balanced if on_ac => &["balanced", "balanced-performance"],
+        PowerProfile::Balanced => &["low-power", "quiet", "balanced"],
+        PowerProfile::Performance => return None,
+    };
+    for &cand in candidates {
+        if available_choices.iter().any(|c| c == cand) {
+            return Some(cand.to_string());
+        }
+    }
+    Some(saved_profile.to_string())
 }
 
 #[derive(Debug, Default)]
@@ -1633,5 +1869,262 @@ mod tests {
         let classes_after = classify_processes(&procs, &cfg, &ov);
         assert_eq!(classes_after.get(&100), Some(&ProcessClass::Other));
         assert_eq!(classes_after.get(&101), Some(&ProcessClass::Other));
+    }
+
+    #[test]
+    fn performance_vt_escalates_to_performance_and_reverts_on_switch_away() {
+        let mut cfg = Config::default();
+        cfg.performance_vts = vec!["tty10".into()];
+        let mut ov = RuntimeOverlays::default();
+        let now = Instant::now();
+
+        // Normal GNOME session on tty2 -> stays on base profile
+        assert!(ov.update_active_vt(Some("tty2".into()), &cfg));
+        assert!(!ov.vt_performance_active);
+        assert_eq!(ov.effective_profile(PowerProfile::Balanced, now), PowerProfile::Balanced);
+        assert_eq!(ov.effective_profile(PowerProfile::PowerSaver, now), PowerProfile::PowerSaver);
+
+        // Switch to VT10 (Steam Deck / gamescope) -> immediate Performance even when input is idle
+        ov.set_input_idle(true);
+        assert!(ov.update_active_vt(Some("tty10".into()), &cfg));
+        assert!(ov.vt_performance_active);
+        assert_eq!(ov.effective_profile(PowerProfile::Balanced, now), PowerProfile::Performance);
+        assert_eq!(ov.effective_profile(PowerProfile::PowerSaver, now), PowerProfile::Performance);
+
+        let topo = sample_topo();
+        let sys_vt10 = PolicyState::desired_sysfs(
+            ov.effective_profile(PowerProfile::Balanced, now),
+            false,
+            false,
+            None,
+            None,
+            &cfg,
+            &topo,
+        );
+        assert!(!sys_vt10.no_turbo);
+        assert!(sys_vt10.per_cpu_epp.iter().all(|(_, epp)| epp == "performance"));
+        assert!(sys_vt10.per_cpu_max_khz.iter().all(|(_, max)| max.is_none()));
+
+        // Switch back to GNOME on tty2 -> immediately reverts to base profile
+        assert!(ov.update_active_vt(Some("tty2".into()), &cfg));
+        assert!(!ov.vt_performance_active);
+        assert_eq!(ov.effective_profile(PowerProfile::Balanced, now), PowerProfile::Balanced);
+
+        // Wildcard performance_vts = ["*"] escalates any non-bridge VT while keeping GNOME bridge Balanced
+        cfg.performance_vts = vec!["*".into()];
+        ov.focus_active = true;
+        ov.register_focus_bridge_vt(Some("tty2".into()), &cfg);
+        assert!(!ov.vt_performance_active);
+        assert_eq!(ov.effective_profile(PowerProfile::Balanced, now), PowerProfile::Balanced);
+
+        ov.update_active_vt(Some("tty3".into()), &cfg);
+        assert!(ov.vt_performance_active);
+        assert_eq!(ov.effective_profile(PowerProfile::Balanced, now), PowerProfile::Performance);
+
+        ov.update_active_vt(Some("tty2".into()), &cfg);
+        assert!(!ov.vt_performance_active);
+        assert_eq!(ov.effective_profile(PowerProfile::Balanced, now), PowerProfile::Balanced);
+    }
+
+    #[test]
+    fn active_vt_focus_follows_power_boosts_foreground_vt_and_demotes_hidden_gnome_and_other_vts() {
+        let cfg = Config::default();
+        let mut ov = RuntimeOverlays::default();
+        let now = Instant::now();
+
+        // GNOME focus bridge on tty2 reports Firefox focused
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(100),
+                tokens: vec!["firefox".into()],
+            },
+            now,
+            Duration::from_secs(3),
+        );
+        ov.register_focus_bridge_vt(Some("tty2".into()), &cfg);
+
+        let tty2_sess = VtSessionInfo {
+            vt: "tty2".into(),
+            uid: Some(1000),
+            scope: Some("session-6.scope".into()),
+            desktop: None,
+            service: Some("gdm-password".into()),
+            session_type: Some("wayland".into()),
+            leader_pid: Some(2940),
+        };
+        let tty3_sess = VtSessionInfo {
+            vt: "tty3".into(),
+            uid: Some(1000),
+            scope: Some("session-302.scope".into()),
+            desktop: Some("bareland".into()),
+            service: Some("login".into()),
+            session_type: Some("wayland".into()),
+            leader_pid: Some(28951),
+        };
+        let tty10_sess = VtSessionInfo {
+            vt: "tty10".into(),
+            uid: Some(1000),
+            scope: Some("session-305.scope".into()),
+            desktop: Some("gamescope".into()),
+            service: Some("login".into()),
+            session_type: Some("wayland".into()),
+            leader_pid: Some(82882),
+        };
+
+        let mut tty9_shell = mk_proc(901, 900, "zsh", Some("zsh"), "0::/user.slice/user-1000.slice/session-900.scope");
+        tty9_shell.tty_nr = (4 << 8) | 9; // /dev/tty9
+
+        let procs = vec![
+            // GNOME Firefox on tty2
+            mk_proc(100, 1, "firefox", Some("firefox"), "0::/user.slice/user-1000.slice/app.slice/app-firefox.scope"),
+            // bareland + kukka + zsh + agy on tty3
+            mk_proc(28951, 1, "bareland", Some("bareland"), "0::/user.slice/user-1000.slice/session-302.scope"),
+            mk_proc(29032, 28951, "kukka", Some("kukka"), "0::/user.slice/user-1000.slice/session-302.scope"),
+            mk_proc(29059, 29032, "zsh", Some("zsh"), "0::/user.slice/user-1000.slice/session-302.scope"),
+            mk_proc(50158, 29059, "agy", Some("agy"), "0::/user.slice/user-1000.slice/session-302.scope"),
+            // Container spawned from tty3 -> stays isolated on LP-E
+            mk_proc(50999, 29059, "rustc", Some("rustc"), "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abc.scope/container"),
+            // kmscon + logged-in shell on tty4
+            mk_proc(400, 1, "kmscon", Some("kmscon"), "0::/system.slice/system-kmsconvt.slice/kmsconvt@tty4.service"),
+            mk_proc(401, 400, "login", Some("login"), "0::/system.slice/system-kmsconvt.slice/kmsconvt@tty4.service"),
+            mk_proc(402, 401, "zsh", Some("zsh"), "0::/user.slice/user-1000.slice/session-400.scope"),
+            // tty9 shell via tty_nr
+            tty9_shell,
+            // Steam Deck / gamescope on tty10
+            mk_proc(82882, 1, "gamescope-vt10", Some("gamescope-vt10"), "0::/user.slice/user-1000.slice/session-305.scope"),
+            mk_proc(107593, 82882, "gamescope-wl", Some("gamescope"), "0::/user.slice/user-1000.slice/session-305.scope"),
+            mk_proc(115046, 107593, "steam", Some("steam"), "0::/user.slice/user-1000.slice/session-305.scope"),
+        ];
+
+        // 1. On tty2 (GNOME): Firefox is VIP; tty3, tty4, tty9, tty10 are all BG/LP-E
+        ov.update_active_vt_state(Some("tty2".into()), Some(tty2_sess.clone()), &cfg);
+        assert!(!ov.is_vt_focus_active());
+        let m2 = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(m2[&100], ProcessClass::Vip);
+        assert_eq!(m2[&28951], ProcessClass::Other);
+        assert_eq!(m2[&50158], ProcessClass::Other);
+        assert_eq!(m2[&115046], ProcessClass::Other);
+
+        // 2. Switch to tty3 (bareland): tty3 tree gets VIP, hidden GNOME Firefox + tty10 steam drop to LP-E!
+        ov.update_active_vt_state(Some("tty3".into()), Some(tty3_sess), &cfg);
+        assert!(ov.is_vt_focus_active());
+        assert_eq!(ov.focus_label().as_deref(), Some("tty3:bareland"));
+        let m3 = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(m3[&100], ProcessClass::Other);
+        assert_eq!(m3[&28951], ProcessClass::Vip);
+        assert_eq!(m3[&29032], ProcessClass::Vip);
+        assert_eq!(m3[&29059], ProcessClass::Vip);
+        assert_eq!(m3[&50158], ProcessClass::Vip);
+        assert_eq!(m3[&50999], ProcessClass::Other); // container stays LP-E
+        assert_eq!(m3[&115046], ProcessClass::Other);
+
+        // 3. Switch to tty4 (kmscon): kmscon + login + child zsh in session-400.scope all get VIP!
+        ov.update_active_vt_state(Some("tty4".into()), None, &cfg);
+        assert_eq!(ov.focus_label().as_deref(), Some("tty4"));
+        let m4 = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(m4[&400], ProcessClass::Vip);
+        assert_eq!(m4[&401], ProcessClass::Vip);
+        assert_eq!(m4[&402], ProcessClass::Vip);
+        assert_eq!(m4[&100], ProcessClass::Other);
+        assert_eq!(m4[&28951], ProcessClass::Other);
+
+        // 4. Switch to tty9 (raw tty_nr): tty9 shell gets VIP!
+        ov.update_active_vt_state(Some("tty9".into()), None, &cfg);
+        let m9 = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(m9[&901], ProcessClass::Vip);
+        assert_eq!(m9[&100], ProcessClass::Other);
+
+        // 5. Switch to tty10 (Steam Deck / gamescope): gamescope + steam get VIP; tty2/tty3 drop to LP-E!
+        ov.update_active_vt_state(Some("tty10".into()), Some(tty10_sess), &cfg);
+        assert_eq!(ov.focus_label().as_deref(), Some("tty10:gamescope"));
+        let m10 = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(m10[&82882], ProcessClass::Vip);
+        assert_eq!(m10[&107593], ProcessClass::Vip);
+        assert_eq!(m10[&115046], ProcessClass::Vip);
+        assert_eq!(m10[&100], ProcessClass::Other);
+        assert_eq!(m10[&28951], ProcessClass::Other);
+
+        // 6. Switch back to tty2 (GNOME): Firefox immediately regains VIP!
+        ov.update_active_vt_state(Some("tty2".into()), Some(tty2_sess), &cfg);
+        let m2_back = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(m2_back[&100], ProcessClass::Vip);
+        assert_eq!(m2_back[&115046], ProcessClass::Other);
+    }
+
+    #[test]
+    fn platform_profile_override_and_restore_handle_ac_and_base_changes() {
+        let choices = vec![
+            "low-power".to_string(),
+            "balanced".to_string(),
+            "performance".to_string(),
+        ];
+
+        assert_eq!(
+            desired_platform_profile_override(PowerProfile::Balanced, PowerProfile::Performance),
+            Some("performance")
+        );
+        assert_eq!(
+            desired_platform_profile_override(PowerProfile::Performance, PowerProfile::Performance),
+            None
+        );
+        assert_eq!(
+            desired_platform_profile_override(PowerProfile::Balanced, PowerProfile::Balanced),
+            None
+        );
+
+        // Same base and AC state -> restores exact saved platform profile
+        assert_eq!(
+            resolve_platform_profile_restore(
+                PowerProfile::Balanced,
+                false,
+                "low-power",
+                PowerProfile::Balanced,
+                false,
+                &choices
+            )
+            .as_deref(),
+            Some("low-power")
+        );
+
+        // Plugged into AC while on VT10 -> restores "balanced" instead of stale "low-power"
+        assert_eq!(
+            resolve_platform_profile_restore(
+                PowerProfile::Balanced,
+                true,
+                "low-power",
+                PowerProfile::Balanced,
+                false,
+                &choices
+            )
+            .as_deref(),
+            Some("balanced")
+        );
+
+        // Unplugged AC while on VT10 -> restores "low-power"
+        assert_eq!(
+            resolve_platform_profile_restore(
+                PowerProfile::Balanced,
+                false,
+                "balanced",
+                PowerProfile::Balanced,
+                true,
+                &choices
+            )
+            .as_deref(),
+            Some("low-power")
+        );
+
+        // Base profile itself switched to Performance -> do not revert
+        assert_eq!(
+            resolve_platform_profile_restore(
+                PowerProfile::Performance,
+                true,
+                "balanced",
+                PowerProfile::Balanced,
+                true,
+                &choices
+            ),
+            None
+        );
     }
 }

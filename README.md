@@ -55,6 +55,7 @@ Standard Linux power modes are blunt global switches:
 
 - **GNOME Wayland (46-51):** Bundled invisible focus bridge (`gnome-extension/lapmode@perkelelabs.github.io`), installed automatically by `install.sh`. Zero icons, zero menus, purely event-driven on `notify::focus-window`.
 - **Sway / Hyprland / KDE / custom:** Call `lapmode focus <pid> [app_id]` from your focus hook, or write `FOCUS <pid> <app_id>\n` to `/run/lapmode/control.sock`.
+- **Multi-VT Focus-Follows-Power & Gaming VTs (`performance_vts`):** `lapmode` watches `/sys/class/tty/tty0/active` via `POLLPRI` (`<1 ms`). Switching to any non-GNOME VT (for example `bareland` on VT3, `kmscon` on VT4-8, `getty` on VT9, or `gamescope` / Steam Deck on VT10) automatically boosts all processes on the foreground VT to P-cores while demoting hidden GNOME windows and inactive VTs to LP-E. Set `performance_vts = ["tty10"]` (or `["*"]` for all non-GNOME VTs) under `[rules]` in `/etc/lapmode/config.toml` to also escalate to full Performance mode (all cores uncapped, `performance` EPP, ACPI `platform_profile=performance`) while displayed, reverting immediately when switching away.
 - **No focus bridge yet?** Falls back automatically to `fallback_vip` (`firefox`, `telegram`, `slack`) until the first `FOCUS` event arrives.
 
 ## Build (Podman / Docker)

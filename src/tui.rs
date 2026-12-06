@@ -597,6 +597,12 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             .as_deref()
             .and_then(|j| extract_u64(j, "full_leases"))
             .unwrap_or(0);
+        let active_vt = live_json
+            .as_deref()
+            .and_then(|j| extract_str(j, "active_vt"));
+        let vt_performance = live_json
+            .as_deref()
+            .is_some_and(|j| j.contains("\"vt_performance\":true"));
         let avg5_mw = live_json
             .as_deref()
             .and_then(|j| extract_u64(j, "avg5_mw"))
@@ -840,7 +846,9 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         } else {
             ""
         };
-        let extra = if turbo_secs > 0 {
+        let extra = if vt_performance {
+            format!("  \x1b[1;35m[VT {}]\x1b[0m", active_vt.as_deref().unwrap_or("perf"))
+        } else if turbo_secs > 0 {
             format!("  \x1b[1;35m[FULL SEND {turbo_secs}s]\x1b[0m")
         } else if full_leases > 0 {
             format!("  \x1b[1;35m[CLI LEASE x{full_leases}]\x1b[0m")

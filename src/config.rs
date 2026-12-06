@@ -68,6 +68,9 @@ pub struct Config {
     pub vip_desktop: Vec<String>,
     pub exempt: Vec<String>,
     pub managed_system_bg: Vec<String>,
+    /// Virtual terminals (normalized `tty<N>`, e.g. `tty10`) that automatically activate
+    /// full Performance mode while displayed on screen and revert immediately on switch-away.
+    pub performance_vts: Vec<String>,
     pub power_saver: ProfileSettings,
     pub balanced: ProfileSettings,
     pub balanced_ac: ProfileSettings,
@@ -156,6 +159,27 @@ pub fn normalize_vip_pattern(raw: &str) -> Result<String, String> {
     }
 }
 
+/// Normalize a Linux virtual terminal identifier (`tty10`, `vt10`, `10`, `/dev/tty10`)
+/// into the canonical sysfs form (`tty10`, matching `/sys/class/tty/tty0/active`).
+/// Linux supports VTs 1..=63 (`tty0` is the alias for the active VT and is rejected).
+pub fn normalize_vt_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let trimmed = trimmed.strip_prefix("/dev/").unwrap_or(&trimmed);
+    let num_str = trimmed
+        .strip_prefix("tty")
+        .or_else(|| trimmed.strip_prefix("vt"))
+        .unwrap_or(trimmed);
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let num: u32 = num_str.parse().ok()?;
+    if (1..=63).contains(&num) {
+        Some(format!("tty{num}"))
+    } else {
+        None
+    }
+}
+
 pub fn parse_duration_secs(raw: &str) -> Result<u64, String> {
     let s = raw.trim().to_ascii_lowercase();
     if s == "off" || s == "0" || s == "cancel" {
@@ -178,6 +202,22 @@ pub fn parse_duration_secs(raw: &str) -> Result<u64, String> {
 }
 
 impl Config {
+    pub fn is_performance_vt(&self, vt: &str) -> bool {
+        self.matches_performance_vt(vt, false)
+    }
+
+    /// Returns true if `vt` should trigger full `Performance` mode.
+    /// Exact VT entries (e.g. `tty10`) match that VT directly; `"*"` matches every VT
+    /// that is not owned by a compositor focus bridge (e.g. GNOME on `tty2`).
+    pub fn matches_performance_vt(&self, vt: &str, is_bridge_vt: bool) -> bool {
+        let Some(norm) = normalize_vt_name(vt) else {
+            return false;
+        };
+        self.performance_vts
+            .iter()
+            .any(|entry| entry == &norm || (entry == "*" && !is_bridge_vt))
+    }
+
     pub fn profile_settings(&self, profile: PowerProfile) -> &ProfileSettings {
         self.profile_settings_for(profile, false)
     }
@@ -342,6 +382,7 @@ impl Default for Config {
                 "tracker-miner".into(),
                 "localsearch".into(),
             ],
+            performance_vts: Vec::new(),
             power_saver: ProfileSettings {
                 turbo: false,
                 p_core_epp: "balance_power".into(),
@@ -484,6 +525,25 @@ fn apply_array(
         ("rules", "vip_desktop") => cfg.vip_desktop = values,
         ("rules", "exempt") => cfg.exempt = values,
         ("rules", "managed_system_bg") => cfg.managed_system_bg = values,
+        ("rules", "performance_vts") | ("general", "performance_vts") => {
+            let mut normalized = Vec::with_capacity(values.len());
+            for raw in values {
+                let norm = if matches!(raw.trim().to_ascii_lowercase().as_str(), "*" | "all" | "non-bridge") {
+                    "*".to_string()
+                } else {
+                    let Some(v) = normalize_vt_name(&raw) else {
+                        return Err(format!(
+                            "invalid VT '{raw}' in performance_vts (expected tty1..tty63, vt1..vt63, 1..63, or '*')"
+                        ));
+                    };
+                    v
+                };
+                if !normalized.contains(&norm) {
+                    normalized.push(norm);
+                }
+            }
+            cfg.performance_vts = normalized;
+        }
         _ => return Err(format!("unknown array key [{section}].{key}")),
     }
     Ok(())
@@ -629,5 +689,44 @@ mod tests {
         let text = ov.serialize();
         let parsed = VipOverrides::parse(&text);
         assert_eq!(parsed, ov);
+    }
+
+    #[test]
+    fn normalizes_and_parses_performance_vts() {
+        assert_eq!(normalize_vt_name("tty10").as_deref(), Some("tty10"));
+        assert_eq!(normalize_vt_name("TTY10").as_deref(), Some("tty10"));
+        assert_eq!(normalize_vt_name("vt10").as_deref(), Some("tty10"));
+        assert_eq!(normalize_vt_name("10").as_deref(), Some("tty10"));
+        assert_eq!(normalize_vt_name("/dev/tty10\n").as_deref(), Some("tty10"));
+        assert_eq!(normalize_vt_name("tty0"), None);
+        assert_eq!(normalize_vt_name("tty64"), None);
+        assert_eq!(normalize_vt_name("pts/0"), None);
+        assert_eq!(normalize_vt_name(""), None);
+
+        let toml = r#"
+[rules]
+performance_vts = ["tty10", "vt11", "10"]
+"#;
+        let cfg = Config::parse_toml(toml).expect("valid performance_vts must parse");
+        assert_eq!(cfg.performance_vts, vec!["tty10", "tty11"]);
+        assert!(cfg.is_performance_vt("tty10"));
+        assert!(cfg.is_performance_vt("vt11"));
+        assert!(!cfg.is_performance_vt("tty2"));
+
+        let bad = r#"
+[rules]
+performance_vts = ["tty0"]
+"#;
+        assert!(Config::parse_toml(bad).is_err());
+
+        let wild = r#"
+[rules]
+performance_vts = ["*"]
+"#;
+        let cfg_wild = Config::parse_toml(wild).expect("wildcard performance_vts must parse");
+        assert_eq!(cfg_wild.performance_vts, vec!["*"]);
+        assert!(cfg_wild.matches_performance_vt("tty10", false));
+        assert!(cfg_wild.matches_performance_vt("tty3", false));
+        assert!(!cfg_wild.matches_performance_vt("tty2", true));
     }
 }
