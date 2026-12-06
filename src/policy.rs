@@ -187,8 +187,47 @@ pub fn resolve_lpe_max_mhz(
     }
 }
 
+fn is_glycin_helper(p: &ProcessSnapshot) -> bool {
+    let comm = p.comm.to_ascii_lowercase();
+    let exe = p.exe_name.as_deref().map(|s| s.to_ascii_lowercase());
+    comm.starts_with("glycin-") || exe.as_deref().is_some_and(|e| e.starts_with("glycin-"))
+}
+
+fn is_bwrap(p: &ProcessSnapshot) -> bool {
+    p.comm.eq_ignore_ascii_case("bwrap")
+        || p.exe_name
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case("bwrap"))
+}
+
+/// Walk up a `glycin-*` sandboxed image loader/encoder's parent chain across any `bwrap`
+/// wrapper processes to find the host process that spawned it (e.g. `gnome-shell` or `shotteri`).
+fn glycin_host_ancestor<'a>(
+    p: &ProcessSnapshot,
+    by_pid: &HashMap<i32, &'a ProcessSnapshot>,
+) -> Option<&'a ProcessSnapshot> {
+    if !is_glycin_helper(p) {
+        return None;
+    }
+    let mut ppid = p.ppid;
+    let mut depth = 0;
+    while ppid > 1 && depth < 8 {
+        let parent = *by_pid.get(&ppid)?;
+        if !is_bwrap(parent) {
+            return Some(parent);
+        }
+        if parent.ppid == ppid {
+            return None;
+        }
+        ppid = parent.ppid;
+        depth += 1;
+    }
+    None
+}
+
 /// Returns true if any process currently classified as `ProcessClass::Vip` is NOT a
-/// desktop compositor (`cfg.vip_desktop`) - e.g. a running `always_vip` app or explicit boost.
+/// desktop compositor (`cfg.vip_desktop`) or a compositor-owned `glycin-*` image helper
+/// - e.g. a running `always_vip` app or explicit boost.
 pub fn has_non_desktop_vip(
     procs: &[ProcessSnapshot],
     classes: &HashMap<i32, ProcessClass>,
@@ -199,8 +238,20 @@ pub fn has_non_desktop_vip(
         .iter()
         .map(|s| s.to_ascii_lowercase())
         .collect();
+    let by_pid: HashMap<i32, &ProcessSnapshot> = procs.iter().map(|p| (p.pid, p)).collect();
     procs.iter().any(|p| {
-        classes.get(&p.pid) == Some(&ProcessClass::Vip) && !matches_name(p, &vip_desktop_patterns)
+        if classes.get(&p.pid) != Some(&ProcessClass::Vip) {
+            return false;
+        }
+        if matches_name(p, &vip_desktop_patterns) {
+            return false;
+        }
+        if let Some(host) = glycin_host_ancestor(p, &by_pid)
+            && matches_name(host, &vip_desktop_patterns)
+        {
+            return false;
+        }
+        true
     })
 }
 
@@ -912,9 +963,20 @@ pub fn classify_processes(
         // 2. Focus/app VIP inherits ONLY to descendants sharing the SAME executable (e.g. browser
         //    tabs / renderers), NEVER to external helper binaries or native messaging hosts
         //    (e.g. password-manager browser bridges, speech-dispatcher, crash helpers).
+        // 3. Sandboxed `glycin-*` image encoders/decoders (spawned via `bwrap` by GNOME Shell's
+        //    `Shell.Screenshot` or GTK4 VIP apps) inherit VIP from their host process so screenshots
+        //    and image loads run on P-cores instead of fighting background builds on LP-E, while
+        //    background `glycin-*` workers (e.g. `gnome-software.service`) stay on LP-E.
         let allow_inherit = !is_container_cgroup(&p.cgroup);
+        let glycin_vip = allow_inherit
+            && glycin_host_ancestor(p, &by_pid).is_some_and(|host| {
+                explicit_boost_vip.contains(&host.pid)
+                    || app_vip.contains(&host.pid)
+                    || no_inherit_vip.contains(&host.pid)
+            });
         if allow_inherit
-            && (has_explicit_boost_ancestor(p.ppid, &by_pid, &explicit_boost_vip, &exempt)
+            && (glycin_vip
+                || has_explicit_boost_ancestor(p.ppid, &by_pid, &explicit_boost_vip, &exempt)
                 || has_same_exe_vip_ancestor(p, &by_pid, &app_vip, &no_inherit_vip, &exempt))
         {
             result.insert(p.pid, ProcessClass::Vip);
@@ -2847,5 +2909,115 @@ mod tests {
             resolve_lpe_max_mhz(PowerProfile::Balanced, false, true, Some(1600), &cfg),
             1600
         );
+    }
+
+    #[test]
+    fn glycin_helpers_inherit_vip_from_gnome_shell_and_focused_apps_not_bg_services() {
+        let cfg = Config::default();
+        let mut ov = RuntimeOverlays::default();
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(500),
+                tokens: vec!["loupe".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(3),
+        );
+
+        let procs = vec![
+            // gnome-shell (vip_desktop) -> bwrap -> bwrap -> glycin-image-rs (screenshot encoder)
+            mk_proc(
+                3531,
+                1,
+                "gnome-shell",
+                Some("gnome-shell"),
+                "0::/user.slice/user-1000.slice/user@1000.service/session.slice/org.gnome.Shell@user.service",
+            ),
+            mk_proc(
+                17424,
+                3531,
+                "bwrap",
+                Some("bwrap"),
+                "0::/user.slice/user-1000.slice/user@1000.service/session.slice/org.gnome.Shell@user.service",
+            ),
+            mk_proc(
+                17425,
+                17424,
+                "bwrap",
+                Some("bwrap"),
+                "0::/user.slice/user-1000.slice/user@1000.service/session.slice/org.gnome.Shell@user.service",
+            ),
+            mk_proc(
+                17426,
+                17425,
+                "glycin-image-rs",
+                Some("glycin-image-rs"),
+                "0::/user.slice/user-1000.slice/user@1000.service/session.slice/org.gnome.Shell@user.service",
+            ),
+            // Focused app (loupe) -> bwrap -> glycin-svg
+            mk_proc(
+                500,
+                1,
+                "loupe",
+                Some("loupe"),
+                "0::/user.slice/user-1000.slice/app.slice/app-loupe.scope",
+            ),
+            mk_proc(
+                501,
+                500,
+                "bwrap",
+                Some("bwrap"),
+                "0::/user.slice/user-1000.slice/app.slice/app-loupe.scope",
+            ),
+            mk_proc(
+                502,
+                501,
+                "glycin-svg",
+                Some("glycin-svg"),
+                "0::/user.slice/user-1000.slice/app.slice/app-loupe.scope",
+            ),
+            // Background gnome-software -> bwrap -> glycin-image-rs (must stay BG!)
+            mk_proc(
+                3950,
+                1,
+                "gnome-software",
+                Some("gnome-software"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/gnome-software.service",
+            ),
+            mk_proc(
+                9465,
+                3950,
+                "bwrap",
+                Some("bwrap"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/gnome-software.service",
+            ),
+            mk_proc(
+                9467,
+                9465,
+                "glycin-image-rs",
+                Some("glycin-image-rs"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/gnome-software.service",
+            ),
+        ];
+
+        let classes = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(classes[&17426], ProcessClass::Vip);
+        assert_eq!(classes[&502], ProcessClass::Vip);
+        assert_eq!(classes[&9467], ProcessClass::Other);
+
+        // During input idle: focused app + its glycin drop to BG, while gnome-shell's glycin
+        // remains desktop-VIP AND does NOT block Balanced Idle (idle_quiet = true)!
+        ov.set_input_idle(true);
+        let classes_idle = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(classes_idle[&500], ProcessClass::Other);
+        assert_eq!(classes_idle[&502], ProcessClass::Other);
+        assert_eq!(classes_idle[&17426], ProcessClass::Vip);
+        assert!(is_idle_quiet(
+            &ov,
+            PowerProfile::Balanced,
+            &procs,
+            &classes_idle,
+            &cfg
+        ));
     }
 }

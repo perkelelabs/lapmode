@@ -96,6 +96,7 @@ pub(crate) fn is_noise_app(name: &str, cfg: &Config) -> bool {
         || low.starts_with("evolution-")
         || low.starts_with("ibus-")
         || low.starts_with("gnome-shell-")
+        || low.starts_with("glycin-")
         || low.starts_with("systemd")
         || low.starts_with("python3")
     {
