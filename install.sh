@@ -40,6 +40,26 @@ fi
 echo "==> Installing /etc/tuned/ppd.conf"
 install -m0644 "$ROOT/tuned/ppd.conf" /etc/tuned/ppd.conf
 
+# Guard against a stale /etc/tuned/active_profile (for example a removed custom profile),
+# which causes tuned.service to start with "No tunings will be enabled".
+if [[ -f /etc/tuned/active_profile ]]; then
+    CUR_TUNED="$(cat /etc/tuned/active_profile || true)"
+    STALE_TUNED=""
+    for prof_name in $CUR_TUNED; do
+        if [[ ! -d "/etc/tuned/profiles/$prof_name" \
+           && ! -d "/usr/lib/tuned/profiles/$prof_name" \
+           && ! -d "/etc/tuned/$prof_name" \
+           && ! -d "/usr/lib/tuned/$prof_name" ]]; then
+            STALE_TUNED="$prof_name"
+            break
+        fi
+    done
+    if [[ -n "$STALE_TUNED" ]]; then
+        echo "==> Resetting stale /etc/tuned/active_profile ('$STALE_TUNED') to lapmode-balanced"
+        printf 'lapmode-balanced\n' > /etc/tuned/active_profile
+    fi
+fi
+
 echo "==> Installing and enabling systemd service lapmode.service"
 install -Dm0644 "$ROOT/systemd/lapmode.service" /etc/systemd/system/lapmode.service
 systemctl daemon-reload

@@ -591,6 +591,10 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         let idle_media_keep = live_json
             .as_deref()
             .is_some_and(|j| j.contains("\"idle_media_keep\":true"));
+        let idle_quiet = live_json
+            .as_deref()
+            .map(|j| j.contains("\"idle_quiet\":true"))
+            .unwrap_or(input_idle && !idle_media_keep && eff_prof != "performance");
         let focused = live_json
             .as_deref()
             .and_then(|j| extract_str(j, "focused"))
@@ -755,9 +759,25 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                 format!(
                     "\x1b[2m{ts}\x1b[0m  \x1b[1;33m▶ MEDIA  \x1b[0m  input idle, but {focused} active (GPU/audio) -> kept on P-cores"
                 )
+            } else if idle_quiet {
+                let bg_desc = if on_ac {
+                    "P-cores sleeping (compositor on LP-E)".to_string()
+                } else {
+                    format!(
+                        "P-cores sleeping, BG {bg_pool_str} @ {} MHz",
+                        if lpe_max_mhz > 0 {
+                            lpe_max_mhz.to_string()
+                        } else {
+                            "max".to_string()
+                        }
+                    )
+                };
+                format!(
+                    "\x1b[2m{ts}\x1b[0m  \x1b[1;32m☾ IDLE   \x1b[0m  no input -> {bg_desc}"
+                )
             } else if input_idle {
                 format!(
-                    "\x1b[2m{ts}\x1b[0m  \x1b[1;32m☾ IDLE   \x1b[0m  no input for 10s -> demoted {focused} to LP-E"
+                    "\x1b[2m{ts}\x1b[0m  \x1b[1;32m☾ IDLE   \x1b[0m  no input -> demoted {focused} to LP-E"
                 )
             } else {
                 format!(
@@ -870,7 +890,9 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         let prof_badge = match PowerProfile::parse_any(&eff_prof) {
             Some(PowerProfile::PowerSaver) => "\x1b[1;30;46m POWER-SAVER \x1b[0m",
             Some(PowerProfile::Performance) => "\x1b[1;37;41m PERFORMANCE \x1b[0m",
+            _ if on_ac && idle_quiet => "\x1b[1;30;42m BALANCED AC IDLE \x1b[0m",
             _ if on_ac => "\x1b[1;30;42m BALANCED AC++ \x1b[0m",
+            _ if idle_quiet => "\x1b[1;30;46m BALANCED IDLE \x1b[0m",
             _ => "\x1b[1;30;42m BALANCED \x1b[0m",
         };
         let turbo_str = match no_turbo {
@@ -880,6 +902,8 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         };
         let idle_badge = if input_idle && idle_media_keep {
             " \x1b[1;33m[IDLE:MEDIA]\x1b[0m"
+        } else if idle_quiet {
+            " \x1b[1;36m[P-SLEEP]\x1b[0m"
         } else if input_idle {
             " \x1b[1;32m[IDLE->LP-E]\x1b[0m"
         } else {
@@ -1126,7 +1150,8 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                 }
             })
             .collect();
-        let (vip_line, bg_line) = format_monitor_apps_lines(is_full_send, &vip_list, &bg_list);
+        let (vip_line, bg_line) =
+            format_monitor_apps_lines(is_full_send, idle_quiet, &vip_list, &bg_list);
         writeln!(out, "\x1b[2K  \x1b[1;31m▲ P-CORE APPS :\x1b[0m {vip_line}")?;
         writeln!(out, "\x1b[2K  \x1b[1;32m▼ LP-E APPS   :\x1b[0m {bg_line}")?;
         writeln!(
@@ -1326,6 +1351,7 @@ fn resolve_monitor_power(bat_now_w: f64, pkg_now_w: f64) -> (f64, bool, &'static
 
 fn format_monitor_apps_lines(
     is_full_send: bool,
+    idle_quiet: bool,
     vip_list: &[String],
     bg_list: &[String],
 ) -> (String, String) {
@@ -1336,7 +1362,11 @@ fn format_monitor_apps_lines(
             truncate_join(vip_list, 48)
         )
     } else if vip_list.is_empty() {
-        "(idle compositor only)".to_string()
+        if idle_quiet {
+            "(sleeping - LP-E only)".to_string()
+        } else {
+            "(idle compositor only)".to_string()
+        }
     } else {
         truncate_join(vip_list, 60)
     };
@@ -1551,16 +1581,19 @@ mod tests {
     #[test]
     fn full_send_and_balanced_app_lines_format_cleanly_without_wrapping() {
         let many: Vec<String> = (1..=15).map(|i| format!("longappname{i}(4)")).collect();
-        let (vip_perf, bg_perf) = format_monitor_apps_lines(true, &many, &[]);
+        let (vip_perf, bg_perf) = format_monitor_apps_lines(true, false, &many, &[]);
         assert!(vip_perf.starts_with("ALL (15) -> "));
         assert!(vip_perf.contains("+"));
         assert!(vip_perf.chars().count() <= 64);
         assert!(bg_perf.contains("Full Send"));
 
-        let (vip_idle, bg_bal) = format_monitor_apps_lines(false, &[], &many);
+        let (vip_idle, bg_bal) = format_monitor_apps_lines(false, false, &[], &many);
         assert_eq!(vip_idle, "(idle compositor only)");
         assert!(bg_bal.contains("+"));
         assert!(bg_bal.chars().count() <= 62);
+
+        let (vip_sleep, _) = format_monitor_apps_lines(false, true, &[], &many);
+        assert_eq!(vip_sleep, "(sleeping - LP-E only)");
     }
 
     #[test]

@@ -23,6 +23,7 @@ Standard Linux power modes are blunt global switches:
 
 2. **Three native GNOME Power Modes that finally make sense:**
    - **Balanced *(default, clean top bar with no icon)* = Daily Driver:** Focused window gets full P-core turbo; background stays on LP-E with full `powersave` battery tweaks on battery.
+   - **Balanced Idle *(automatic after 10 s hands-off)*:** When no keyboard/mouse input arrives (and no heavy media/GPU render or `always_vip` app is active), `lapmode` parks even the desktop compositor on LP-E (`uclamp_min=0`, `turbo=off`, `epp=power`) so P-cores and L3 sleep in deep C10, and on battery throttles background work to `e-1 @ 1000 MHz`. First keypress or pointer touch wakes P-cores immediately via evdev.
    - **Power Saver *(leaf icon)* = Ultra Eco / Long Flight:** Turbo disabled globally (`boost=0`); focused app still gets P-core preference (non-turbo) while background stays tightly locked to LP-E.
    - **Performance *(gauge icon)* = Full Send:** All processes uncapped on all cores, full turbo, `performance` EPP.
 

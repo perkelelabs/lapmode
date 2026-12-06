@@ -136,27 +136,114 @@ pub struct RuntimeOverlays {
     pub vt_performance_active: bool,
 }
 
+/// LP-E frequency ceiling (MHz) applied automatically on battery during quiet idle
+/// (V/f sweet spot: avoids upper voltage curve without falling off race-to-idle).
+pub const IDLE_QUIET_BATTERY_LPE_MAX_MHZ: u64 = 1000;
+
+/// Resolve the effective background CPU pool for a given profile, power state, idle state,
+/// and optional manual override.
+pub fn resolve_other_cpus(
+    profile: PowerProfile,
+    on_ac: bool,
+    idle_quiet: bool,
+    bg_pool_override: Option<CpuPool>,
+    cfg: &Config,
+) -> CpuPool {
+    if profile == PowerProfile::Performance {
+        CpuPool::All
+    } else if let Some(ov) = bg_pool_override {
+        ov
+    } else if idle_quiet && !on_ac {
+        CpuPool::EffSingle
+    } else {
+        cfg.profile_settings_for(profile, on_ac).other_cpus
+    }
+}
+
+/// Resolve the effective LP-E frequency ceiling (MHz, `0` = uncapped) for a given profile,
+/// power state, idle state, and optional manual override.
+pub fn resolve_lpe_max_mhz(
+    profile: PowerProfile,
+    on_ac: bool,
+    idle_quiet: bool,
+    lpe_max_mhz_override: Option<u64>,
+    cfg: &Config,
+) -> u64 {
+    if profile == PowerProfile::Performance {
+        0
+    } else if let Some(ov) = lpe_max_mhz_override {
+        ov
+    } else {
+        let configured = cfg.profile_settings_for(profile, on_ac).e_core_max_freq_mhz;
+        if idle_quiet && !on_ac {
+            if configured == 0 {
+                IDLE_QUIET_BATTERY_LPE_MAX_MHZ
+            } else {
+                configured.min(IDLE_QUIET_BATTERY_LPE_MAX_MHZ)
+            }
+        } else {
+            configured
+        }
+    }
+}
+
+/// Returns true if any process currently classified as `ProcessClass::Vip` is NOT a
+/// desktop compositor (`cfg.vip_desktop`) - e.g. a running `always_vip` app or explicit boost.
+pub fn has_non_desktop_vip(
+    procs: &[ProcessSnapshot],
+    classes: &HashMap<i32, ProcessClass>,
+    cfg: &Config,
+) -> bool {
+    let vip_desktop_patterns: Vec<String> = cfg
+        .vip_desktop
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    procs.iter().any(|p| {
+        classes.get(&p.pid) == Some(&ProcessClass::Vip) && !matches_name(p, &vip_desktop_patterns)
+    })
+}
+
+/// Returns true when the system is in quiet idle ("Balanced Idle" / P-core sleep):
+/// hands off keyboard/mouse, no heavy foreground media, no CLI PID boosts, not in Performance,
+/// and no non-compositor VIP app (such as an `always_vip` workload) running.
+pub fn is_idle_quiet(
+    overlays: &RuntimeOverlays,
+    effective: PowerProfile,
+    procs: &[ProcessSnapshot],
+    classes: &HashMap<i32, ProcessClass>,
+    cfg: &Config,
+) -> bool {
+    overlays.user_input_idle
+        && !overlays.idle_media_keep
+        && overlays.boosted_pids.is_empty()
+        && effective != PowerProfile::Performance
+        && !has_non_desktop_vip(procs, classes, cfg)
+}
+
 impl RuntimeOverlays {
     pub fn is_focus_boost_active(&self) -> bool {
         !self.user_input_idle || self.idle_media_keep
     }
 
-    pub fn effective_other_cpus(&self, profile: PowerProfile, on_ac: bool, cfg: &Config) -> CpuPool {
-        if profile == PowerProfile::Performance {
-            CpuPool::All
-        } else {
-            self.bg_pool_override
-                .unwrap_or(cfg.profile_settings_for(profile, on_ac).other_cpus)
-        }
+    pub fn effective_other_cpus(
+        &self,
+        profile: PowerProfile,
+        on_ac: bool,
+        idle_quiet: bool,
+        cfg: &Config,
+    ) -> CpuPool {
+        resolve_other_cpus(profile, on_ac, idle_quiet, self.bg_pool_override, cfg)
     }
 
-    pub fn effective_lpe_max_mhz(&self, profile: PowerProfile, on_ac: bool, cfg: &Config) -> u64 {
-        if profile == PowerProfile::Performance {
-            0
-        } else {
-            self.lpe_max_mhz_override
-                .unwrap_or(cfg.profile_settings_for(profile, on_ac).e_core_max_freq_mhz)
-        }
+    pub fn effective_lpe_max_mhz(
+        &self,
+        profile: PowerProfile,
+        on_ac: bool,
+        idle_quiet: bool,
+        cfg: &Config,
+    ) -> u64 {
+        resolve_lpe_max_mhz(profile, on_ac, idle_quiet, self.lpe_max_mhz_override, cfg)
     }
 
     pub fn clear_tuning_overrides(&mut self) {
@@ -393,7 +480,10 @@ impl RuntimeOverlays {
 
     /// Next deadline when an ephemeral timer (focus grace or turbo) will expire.
     pub fn next_deadline(&self) -> Option<Instant> {
-        match (self.turbo_until, self.previous_focus.as_ref().map(|(_, t)| *t)) {
+        match (
+            self.turbo_until,
+            self.previous_focus.as_ref().map(|(_, t)| *t),
+        ) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
             (None, Some(b)) => Some(b),
@@ -460,7 +550,10 @@ pub fn process_matches_active_vt(p: &ProcessSnapshot, overlays: &RuntimeOverlays
         return false;
     };
     if let Some(sess) = &overlays.active_vt_session {
-        if sess.leader_pid.is_some_and(|lpid| lpid > 2 && p.pid == lpid) {
+        if sess
+            .leader_pid
+            .is_some_and(|lpid| lpid > 2 && p.pid == lpid)
+        {
             return true;
         }
         if let Some(scope) = sess.scope.as_deref()
@@ -471,10 +564,9 @@ pub fn process_matches_active_vt(p: &ProcessSnapshot, overlays: &RuntimeOverlays
         }
     }
     let unit_suffix = format!("@{vt}.service");
-    if p.cgroup
-        .split('/')
-        .any(|seg| seg.eq_ignore_ascii_case(&unit_suffix) || seg.to_ascii_lowercase().ends_with(&unit_suffix))
-    {
+    if p.cgroup.split('/').any(|seg| {
+        seg.eq_ignore_ascii_case(&unit_suffix) || seg.to_ascii_lowercase().ends_with(&unit_suffix)
+    }) {
         return true;
     }
     if let Some(vt_num) = vt.strip_prefix("tty").and_then(|n| n.parse::<u32>().ok())
@@ -1016,11 +1108,8 @@ impl PolicyState {
         topo: &CpuTopology,
     ) -> DesiredSysfs {
         let s = cfg.profile_settings_for(profile, on_ac);
-        let eff_lpe_mhz = if profile == PowerProfile::Performance {
-            0
-        } else {
-            lpe_max_mhz_override.unwrap_or(s.e_core_max_freq_mhz)
-        };
+        let eff_lpe_mhz =
+            resolve_lpe_max_mhz(profile, on_ac, idle_quiet, lpe_max_mhz_override, cfg);
         let want_turbo = turbo_override.unwrap_or(s.turbo);
         let mut per_cpu_epp = Vec::with_capacity(topo.all_cpus.len());
         let mut per_cpu_max_khz = Vec::with_capacity(topo.all_cpus.len());
@@ -1094,11 +1183,12 @@ impl PolicyState {
         let target = match class {
             ProcessClass::Vip => {
                 if idle_quiet {
-                    // During quiet idle (compositor-only), keep affinity on all cores for zero
-                    // wake-up latency, but drop uclamp_min to 0 so tiny compositor ticks do not
-                    // force schedutil/HWP to boost P-cores above 400 MHz.
+                    // During quiet idle (compositor-only, no active input/media/always-VIP),
+                    // park the compositor on the LP-E island (`CpuPool::Eff`) with uclamp_min=0
+                    // so P-cores + L3 sleep in deep C10 while avoiding contention with e-1 BG.
+                    // Wakes back to P-cores in <1 ms on the very first evdev input event.
                     ThreadTarget {
-                        cpu_pool: s.vip_cpus,
+                        cpu_pool: CpuPool::Eff,
                         uclamp_min: 0,
                         uclamp_max: s.vip_uclamp_max,
                         nice: Some(orig_nice),
@@ -1116,7 +1206,13 @@ impl PolicyState {
             ProcessClass::Other => {
                 let desired_nice = orig_nice.max(s.other_nice);
                 ThreadTarget {
-                    cpu_pool: bg_pool_override.unwrap_or(s.other_cpus),
+                    cpu_pool: resolve_other_cpus(
+                        profile,
+                        on_ac,
+                        idle_quiet,
+                        bg_pool_override,
+                        cfg,
+                    ),
                     uclamp_min: s.other_uclamp_min,
                     uclamp_max: s.other_uclamp_max,
                     nice: Some(desired_nice),
@@ -1167,10 +1263,26 @@ mod tests {
 
     fn sample_topo() -> CpuTopology {
         CpuTopology::from_infos(vec![
-            CpuInfo { id: 0, capacity: Some(1024), max_freq_khz: Some(2100000) },
-            CpuInfo { id: 1, capacity: Some(1024), max_freq_khz: Some(2100000) },
-            CpuInfo { id: 4, capacity: Some(682), max_freq_khz: Some(1600000) },
-            CpuInfo { id: 5, capacity: Some(682), max_freq_khz: Some(1600000) },
+            CpuInfo {
+                id: 0,
+                capacity: Some(1024),
+                max_freq_khz: Some(2100000),
+            },
+            CpuInfo {
+                id: 1,
+                capacity: Some(1024),
+                max_freq_khz: Some(2100000),
+            },
+            CpuInfo {
+                id: 4,
+                capacity: Some(682),
+                max_freq_khz: Some(1600000),
+            },
+            CpuInfo {
+                id: 5,
+                capacity: Some(682),
+                max_freq_khz: Some(1600000),
+            },
         ])
     }
 
@@ -1205,9 +1317,27 @@ mod tests {
         let grace = Duration::from_secs(3);
 
         let procs = vec![
-            mk_proc(100, 1, "firefox", Some("firefox"), "0::/user.slice/user-1000.slice/session.slice/xdg-desktop-portal.service"),
-            mk_proc(101, 100, "Isolated Web Co", Some("firefox"), "0::/user.slice/user-1000.slice/session.slice/xdg-desktop-portal.service"),
-            mk_proc(200, 1, "powernote", Some("powernote"), "0::/user.slice/user-1000.slice/app.slice/app-gnome-powernote.scope"),
+            mk_proc(
+                100,
+                1,
+                "firefox",
+                Some("firefox"),
+                "0::/user.slice/user-1000.slice/session.slice/xdg-desktop-portal.service",
+            ),
+            mk_proc(
+                101,
+                100,
+                "Isolated Web Co",
+                Some("firefox"),
+                "0::/user.slice/user-1000.slice/session.slice/xdg-desktop-portal.service",
+            ),
+            mk_proc(
+                200,
+                1,
+                "powernote",
+                Some("powernote"),
+                "0::/user.slice/user-1000.slice/app.slice/app-gnome-powernote.scope",
+            ),
         ];
 
         // Before focus bridge connects: fallback_vip keeps Firefox VIP, Powernote is Other
@@ -1261,9 +1391,27 @@ mod tests {
         ov.boosted_pids.insert(900);
 
         let procs = vec![
-            mk_proc(800, 1, "lapmode", Some("lapmode"), "0::/system.slice/lapmode.service"),
-            mk_proc(900, 1, "lapmode", Some("lapmode"), "0::/user.slice/user-1000.slice/term.scope"),
-            mk_proc(901, 900, "make", Some("make"), "0::/user.slice/user-1000.slice/term.scope"),
+            mk_proc(
+                800,
+                1,
+                "lapmode",
+                Some("lapmode"),
+                "0::/system.slice/lapmode.service",
+            ),
+            mk_proc(
+                900,
+                1,
+                "lapmode",
+                Some("lapmode"),
+                "0::/user.slice/user-1000.slice/term.scope",
+            ),
+            mk_proc(
+                901,
+                900,
+                "make",
+                Some("make"),
+                "0::/user.slice/user-1000.slice/term.scope",
+            ),
         ];
 
         let map = classify_processes(&procs, &cfg, &ov);
@@ -1276,19 +1424,34 @@ mod tests {
     fn turbo_timer_and_full_lease_override_effective_profile() {
         let mut ov = RuntimeOverlays::default();
         let t0 = Instant::now();
-        assert_eq!(ov.effective_profile(PowerProfile::Balanced, t0), PowerProfile::Balanced);
+        assert_eq!(
+            ov.effective_profile(PowerProfile::Balanced, t0),
+            PowerProfile::Balanced
+        );
 
         ov.set_turbo_seconds(t0, 120);
-        assert_eq!(ov.effective_profile(PowerProfile::Balanced, t0), PowerProfile::Performance);
+        assert_eq!(
+            ov.effective_profile(PowerProfile::Balanced, t0),
+            PowerProfile::Performance
+        );
 
         let t_later = t0 + Duration::from_secs(121);
         ov.prune(t_later, &HashSet::new());
-        assert_eq!(ov.effective_profile(PowerProfile::Balanced, t_later), PowerProfile::Balanced);
+        assert_eq!(
+            ov.effective_profile(PowerProfile::Balanced, t_later),
+            PowerProfile::Balanced
+        );
 
         ov.full_lease_pids.insert(888);
-        assert_eq!(ov.effective_profile(PowerProfile::Balanced, t_later), PowerProfile::Performance);
+        assert_eq!(
+            ov.effective_profile(PowerProfile::Balanced, t_later),
+            PowerProfile::Performance
+        );
         ov.prune(t_later, &HashSet::new());
-        assert_eq!(ov.effective_profile(PowerProfile::Balanced, t_later), PowerProfile::Balanced);
+        assert_eq!(
+            ov.effective_profile(PowerProfile::Balanced, t_later),
+            PowerProfile::Balanced
+        );
     }
 
     #[test]
@@ -1296,8 +1459,20 @@ mod tests {
         let cfg = Config::default();
         let ov = RuntimeOverlays::default();
         let procs = vec![
-            mk_proc(3225, 1, "gnome-shell", Some("gnome-shell"), "0::/user.slice/user-1000.slice/user@1000.service/session.slice/org.gnome.Shell@wayland.service"),
-            mk_proc(544715, 3225, "1password", Some("1password"), "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.onepassword.OnePassword-544715.scope"),
+            mk_proc(
+                3225,
+                1,
+                "gnome-shell",
+                Some("gnome-shell"),
+                "0::/user.slice/user-1000.slice/user@1000.service/session.slice/org.gnome.Shell@wayland.service",
+            ),
+            mk_proc(
+                544715,
+                3225,
+                "1password",
+                Some("1password"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.onepassword.OnePassword-544715.scope",
+            ),
         ];
         let map = classify_processes(&procs, &cfg, &ov);
         assert_eq!(map[&3225], ProcessClass::Vip);
@@ -1346,14 +1521,50 @@ mod tests {
         inactive_btop.tpgid = 984252;
 
         let procs = vec![
-            mk_proc(1267230, 1, "kukka", Some("kukka"), "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-dev.kukka.Kukka-2545999762.scope"),
-            mk_proc(1267253, 1, "kukka-host-agen", Some("kukka-host-agent"), "0::/user.slice/user-1000.slice/user@1000.service/app.slice/flatpak-session-helper.service"),
+            mk_proc(
+                1267230,
+                1,
+                "kukka",
+                Some("kukka"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-dev.kukka.Kukka-2545999762.scope",
+            ),
+            mk_proc(
+                1267253,
+                1,
+                "kukka-host-agen",
+                Some("kukka-host-agent"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/flatpak-session-helper.service",
+            ),
             active_agy,
             inactive_btop,
-            mk_proc(531007, 385405, "ping", Some("ping"), "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-8426ac4a.scope"),
-            mk_proc(1294291, 1294013, "podman", Some("podman"), "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-c4b0d759.scope"),
-            mk_proc(1300271, 1295557, "rustc", Some("rustc"), "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-357e81d8.scope/container"),
-            mk_proc(1267999, 1267230, "zsh", Some("zsh"), "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-dev.kukka.Kukka-2545999762.scope"),
+            mk_proc(
+                531007,
+                385405,
+                "ping",
+                Some("ping"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-8426ac4a.scope",
+            ),
+            mk_proc(
+                1294291,
+                1294013,
+                "podman",
+                Some("podman"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-c4b0d759.scope",
+            ),
+            mk_proc(
+                1300271,
+                1295557,
+                "rustc",
+                Some("rustc"),
+                "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-357e81d8.scope/container",
+            ),
+            mk_proc(
+                1267999,
+                1267230,
+                "zsh",
+                Some("zsh"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-dev.kukka.Kukka-2545999762.scope",
+            ),
         ];
 
         let map = classify_processes(&procs, &cfg, &ov);
@@ -1381,8 +1592,20 @@ mod tests {
         );
 
         let procs = vec![
-            mk_proc(100, 1, "firefox", Some("firefox"), "0::/user.slice/ff.scope"),
-            mk_proc(101, 100, "Isolated Web Co", Some("firefox"), "0::/user.slice/ff.scope"),
+            mk_proc(
+                100,
+                1,
+                "firefox",
+                Some("firefox"),
+                "0::/user.slice/ff.scope",
+            ),
+            mk_proc(
+                101,
+                100,
+                "Isolated Web Co",
+                Some("firefox"),
+                "0::/user.slice/ff.scope",
+            ),
         ];
 
         // Active user -> VIP on P-cores
@@ -1431,13 +1654,43 @@ mod tests {
         );
 
         let procs = vec![
-            mk_proc(100, 1, "firefox", Some("firefox"), "0::/user.slice/xdg-desktop-portal.service"),
+            mk_proc(
+                100,
+                1,
+                "firefox",
+                Some("firefox"),
+                "0::/user.slice/xdg-desktop-portal.service",
+            ),
             // Same-exe tab process -> inherits VIP
-            mk_proc(101, 100, "Isolated Web Co", Some("firefox"), "0::/user.slice/xdg-desktop-portal.service"),
+            mk_proc(
+                101,
+                100,
+                "Isolated Web Co",
+                Some("firefox"),
+                "0::/user.slice/xdg-desktop-portal.service",
+            ),
             // External native messaging host / helper (different exe!) -> stays BG on LP-E
-            mk_proc(102, 100, "1Password-Brows", Some("1Password-BrowserSupport"), "0::/user.slice/xdg-desktop-portal.service"),
-            mk_proc(103, 100, "crashhelper", Some("crashhelper"), "0::/user.slice/xdg-desktop-portal.service"),
-            mk_proc(104, 100, "sd_espeak-ng", Some("sd_espeak-ng"), "0::/user.slice/xdg-desktop-portal.service"),
+            mk_proc(
+                102,
+                100,
+                "1Password-Brows",
+                Some("1Password-BrowserSupport"),
+                "0::/user.slice/xdg-desktop-portal.service",
+            ),
+            mk_proc(
+                103,
+                100,
+                "crashhelper",
+                Some("crashhelper"),
+                "0::/user.slice/xdg-desktop-portal.service",
+            ),
+            mk_proc(
+                104,
+                100,
+                "sd_espeak-ng",
+                Some("sd_espeak-ng"),
+                "0::/user.slice/xdg-desktop-portal.service",
+            ),
         ];
 
         let map = classify_processes(&procs, &cfg, &ov);
@@ -1452,17 +1705,41 @@ mod tests {
     fn state_machine_transitions_and_restores_cleanly() {
         let cfg = Config::default();
         let mut st = PolicyState::default();
-        let vip = ThreadKey { tid: 100, starttime: 1 };
-        let other = ThreadKey { tid: 400, starttime: 2 };
+        let vip = ThreadKey {
+            tid: 100,
+            starttime: 1,
+        };
+        let other = ThreadKey {
+            tid: 400,
+            starttime: 2,
+        };
 
         let t_vip = st
-            .plan_thread(vip, ProcessClass::Vip, 0, PowerProfile::Balanced, false, false, None, &cfg)
+            .plan_thread(
+                vip,
+                ProcessClass::Vip,
+                0,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg,
+            )
             .unwrap();
         assert_eq!(t_vip.uclamp_min, 768);
         assert_eq!(t_vip.nice, Some(-5));
 
         let t_other = st
-            .plan_thread(other, ProcessClass::Other, 0, PowerProfile::Balanced, false, false, None, &cfg)
+            .plan_thread(
+                other,
+                ProcessClass::Other,
+                0,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg,
+            )
             .unwrap();
         assert_eq!(t_other.cpu_pool, CpuPool::EffHalf);
         assert_eq!(t_other.uclamp_max, 256);
@@ -1470,7 +1747,16 @@ mod tests {
 
         // On AC power in Balanced, background unlocks all LP-E cores (`Eff`) at higher uclamp
         let t_other_ac = st
-            .plan_thread(other, ProcessClass::Other, 15, PowerProfile::Balanced, true, false, None, &cfg)
+            .plan_thread(
+                other,
+                ProcessClass::Other,
+                15,
+                PowerProfile::Balanced,
+                true,
+                false,
+                None,
+                &cfg,
+            )
             .unwrap();
         assert_eq!(t_other_ac.cpu_pool, CpuPool::Eff);
         assert_eq!(t_other_ac.uclamp_max, 512);
@@ -1492,11 +1778,29 @@ mod tests {
         assert_eq!(t_other_1.cpu_pool, CpuPool::EffSingle);
 
         let r_vip = st
-            .plan_thread(vip, ProcessClass::Vip, -5, PowerProfile::Performance, false, false, None, &cfg)
+            .plan_thread(
+                vip,
+                ProcessClass::Vip,
+                -5,
+                PowerProfile::Performance,
+                false,
+                false,
+                None,
+                &cfg,
+            )
             .unwrap();
         assert_eq!(r_vip.nice, Some(0));
         let r_other = st
-            .plan_thread(other, ProcessClass::Other, 15, PowerProfile::Performance, false, false, None, &cfg)
+            .plan_thread(
+                other,
+                ProcessClass::Other,
+                15,
+                PowerProfile::Performance,
+                false,
+                false,
+                None,
+                &cfg,
+            )
             .unwrap();
         assert_eq!(r_other.cpu_pool, CpuPool::All);
         assert_eq!(r_other.nice, Some(0));
@@ -1507,12 +1811,27 @@ mod tests {
     fn bg_thread_inheriting_vip_nice_is_still_demoted_while_rt_audio_stays_untouched() {
         let cfg = Config::default();
         let mut st = PolicyState::default();
-        let leaked_tab = ThreadKey { tid: 500, starttime: 10 };
-        let audio_thread = ThreadKey { tid: 600, starttime: 20 };
+        let leaked_tab = ThreadKey {
+            tid: 500,
+            starttime: 10,
+        };
+        let audio_thread = ThreadKey {
+            tid: 600,
+            starttime: 20,
+        };
 
         // A child thread spawned while its parent had vip_nice = -5 must still demote to LP-E!
         let t_tab = st
-            .plan_thread(leaked_tab, ProcessClass::Other, -5, PowerProfile::Balanced, false, false, None, &cfg)
+            .plan_thread(
+                leaked_tab,
+                ProcessClass::Other,
+                -5,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg,
+            )
             .expect("previously VIP -5 thread must be demoted when backgrounded");
         assert_eq!(t_tab.cpu_pool, CpuPool::EffHalf);
         assert_eq!(t_tab.uclamp_min, 0);
@@ -1521,8 +1840,17 @@ mod tests {
 
         // Genuine high-priority audio thread (nice -11) stays untouched
         assert!(
-            st.plan_thread(audio_thread, ProcessClass::Other, -11, PowerProfile::Balanced, false, false, None, &cfg)
-                .is_none()
+            st.plan_thread(
+                audio_thread,
+                ProcessClass::Other,
+                -11,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg
+            )
+            .is_none()
         );
     }
 
@@ -1530,7 +1858,15 @@ mod tests {
     fn desired_sysfs_and_compositor_uclamp_relax_during_idle_quiet() {
         let cfg = Config::default();
         let topo = sample_topo();
-        let sys_bal = PolicyState::desired_sysfs(PowerProfile::Balanced, false, false, None, None, &cfg, &topo);
+        let sys_bal = PolicyState::desired_sysfs(
+            PowerProfile::Balanced,
+            false,
+            false,
+            None,
+            None,
+            &cfg,
+            &topo,
+        );
         assert!(!sys_bal.no_turbo);
         assert_eq!(
             sys_bal.per_cpu_epp,
@@ -1551,7 +1887,15 @@ mod tests {
             ]
         );
 
-        let sys_bal_ac = PolicyState::desired_sysfs(PowerProfile::Balanced, true, false, None, None, &cfg, &topo);
+        let sys_bal_ac = PolicyState::desired_sysfs(
+            PowerProfile::Balanced,
+            true,
+            false,
+            None,
+            None,
+            &cfg,
+            &topo,
+        );
         assert!(!sys_bal_ac.no_turbo);
         assert_eq!(
             sys_bal_ac.per_cpu_epp,
@@ -1572,7 +1916,15 @@ mod tests {
             ]
         );
 
-        let sys_override = PolicyState::desired_sysfs(PowerProfile::Balanced, false, false, Some(1300), Some(false), &cfg, &topo);
+        let sys_override = PolicyState::desired_sysfs(
+            PowerProfile::Balanced,
+            false,
+            false,
+            Some(1300),
+            Some(false),
+            &cfg,
+            &topo,
+        );
         assert!(sys_override.no_turbo);
         assert_eq!(
             sys_override.per_cpu_max_khz,
@@ -1584,7 +1936,15 @@ mod tests {
             ]
         );
 
-        let sys_idle = PolicyState::desired_sysfs(PowerProfile::Balanced, false, true, None, None, &cfg, &topo);
+        let sys_idle = PolicyState::desired_sysfs(
+            PowerProfile::Balanced,
+            false,
+            true,
+            None,
+            None,
+            &cfg,
+            &topo,
+        );
         assert!(sys_idle.no_turbo);
         assert_eq!(
             sys_idle.per_cpu_epp,
@@ -1595,22 +1955,176 @@ mod tests {
                 (5, "power".into()),
             ]
         );
+        assert_eq!(
+            sys_idle.per_cpu_max_khz,
+            vec![
+                (0, None),
+                (1, None),
+                (4, Some(1_000_000)),
+                (5, Some(1_000_000)),
+            ]
+        );
 
-        // Compositor VIP thread drops uclamp_min to 0 while idle_quiet so P-cores sleep at 400 MHz
+        // On AC during idle_quiet: turbo off + power EPP, but LP-E keeps AC 2400 MHz cap
+        let sys_idle_ac = PolicyState::desired_sysfs(
+            PowerProfile::Balanced,
+            true,
+            true,
+            None,
+            None,
+            &cfg,
+            &topo,
+        );
+        assert!(sys_idle_ac.no_turbo);
+        assert_eq!(
+            sys_idle_ac.per_cpu_max_khz,
+            vec![
+                (0, None),
+                (1, None),
+                (4, Some(2_400_000)),
+                (5, Some(2_400_000)),
+            ]
+        );
+
+        // Compositor VIP thread parks on LP-E (`CpuPool::Eff`) with uclamp_min=0 during idle_quiet
+        // so P-cores + L3 sleep in C10 without competing with e-1 background threads.
         let mut st = PolicyState::default();
-        let comp = ThreadKey { tid: 700, starttime: 30 };
+        let comp = ThreadKey {
+            tid: 700,
+            starttime: 30,
+        };
+        let bg = ThreadKey {
+            tid: 701,
+            starttime: 31,
+        };
         let t_active = st
-            .plan_thread(comp, ProcessClass::Vip, 0, PowerProfile::Balanced, false, false, None, &cfg)
+            .plan_thread(
+                comp,
+                ProcessClass::Vip,
+                0,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg,
+            )
             .unwrap();
+        assert_eq!(t_active.cpu_pool, CpuPool::All);
         assert_eq!(t_active.uclamp_min, 768);
-        let t_idle = st
-            .plan_thread(comp, ProcessClass::Vip, -5, PowerProfile::Balanced, false, true, None, &cfg)
+        let bg_active = st
+            .plan_thread(
+                bg,
+                ProcessClass::Other,
+                0,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg,
+            )
             .unwrap();
-        assert_eq!(t_idle.cpu_pool, CpuPool::All);
+        assert_eq!(bg_active.cpu_pool, CpuPool::EffHalf);
+
+        let t_idle = st
+            .plan_thread(
+                comp,
+                ProcessClass::Vip,
+                -5,
+                PowerProfile::Balanced,
+                false,
+                true,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(t_idle.cpu_pool, CpuPool::Eff);
         assert_eq!(t_idle.uclamp_min, 0);
         assert_eq!(t_idle.nice, Some(0));
 
-        let sys_eco = PolicyState::desired_sysfs(PowerProfile::PowerSaver, false, false, None, None, &cfg, &topo);
+        // Background drops automatically from e-half -> e-1 on battery during idle_quiet
+        let bg_idle = st
+            .plan_thread(
+                bg,
+                ProcessClass::Other,
+                15,
+                PowerProfile::Balanced,
+                false,
+                true,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(bg_idle.cpu_pool, CpuPool::EffSingle);
+
+        // On AC during idle_quiet, background stays on full LP-E (`CpuPool::Eff`)
+        let bg_idle_ac = st
+            .plan_thread(
+                bg,
+                ProcessClass::Other,
+                15,
+                PowerProfile::Balanced,
+                true,
+                true,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(bg_idle_ac.cpu_pool, CpuPool::Eff);
+
+        // Manual BG pool override takes precedence even during battery idle_quiet
+        let bg_idle_override = st
+            .plan_thread(
+                bg,
+                ProcessClass::Other,
+                15,
+                PowerProfile::Balanced,
+                false,
+                true,
+                Some(CpuPool::Eff),
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(bg_idle_override.cpu_pool, CpuPool::Eff);
+
+        // Wakeup restores compositor to P-cores and background to e-half on battery
+        let t_wake = st
+            .plan_thread(
+                comp,
+                ProcessClass::Vip,
+                0,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(t_wake.cpu_pool, CpuPool::All);
+        assert_eq!(t_wake.uclamp_min, 768);
+        assert_eq!(t_wake.nice, Some(-5));
+        let bg_wake = st
+            .plan_thread(
+                bg,
+                ProcessClass::Other,
+                15,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(bg_wake.cpu_pool, CpuPool::EffHalf);
+
+        let sys_eco = PolicyState::desired_sysfs(
+            PowerProfile::PowerSaver,
+            false,
+            false,
+            None,
+            None,
+            &cfg,
+            &topo,
+        );
         assert!(sys_eco.no_turbo);
         assert_eq!(
             sys_eco.per_cpu_max_khz,
@@ -1622,10 +2136,26 @@ mod tests {
             ]
         );
 
-        let sys_eco_turbo = PolicyState::desired_sysfs(PowerProfile::PowerSaver, false, false, None, Some(true), &cfg, &topo);
+        let sys_eco_turbo = PolicyState::desired_sysfs(
+            PowerProfile::PowerSaver,
+            false,
+            false,
+            None,
+            Some(true),
+            &cfg,
+            &topo,
+        );
         assert!(!sys_eco_turbo.no_turbo);
 
-        let sys_perf = PolicyState::desired_sysfs(PowerProfile::Performance, true, false, Some(1000), None, &cfg, &topo);
+        let sys_perf = PolicyState::desired_sysfs(
+            PowerProfile::Performance,
+            true,
+            false,
+            Some(1000),
+            None,
+            &cfg,
+            &topo,
+        );
         assert!(!sys_perf.no_turbo);
         assert_eq!(
             sys_perf.per_cpu_max_khz,
@@ -1881,15 +2411,27 @@ mod tests {
         // Normal GNOME session on tty2 -> stays on base profile
         assert!(ov.update_active_vt(Some("tty2".into()), &cfg));
         assert!(!ov.vt_performance_active);
-        assert_eq!(ov.effective_profile(PowerProfile::Balanced, now), PowerProfile::Balanced);
-        assert_eq!(ov.effective_profile(PowerProfile::PowerSaver, now), PowerProfile::PowerSaver);
+        assert_eq!(
+            ov.effective_profile(PowerProfile::Balanced, now),
+            PowerProfile::Balanced
+        );
+        assert_eq!(
+            ov.effective_profile(PowerProfile::PowerSaver, now),
+            PowerProfile::PowerSaver
+        );
 
         // Switch to VT10 (Steam Deck / gamescope) -> immediate Performance even when input is idle
         ov.set_input_idle(true);
         assert!(ov.update_active_vt(Some("tty10".into()), &cfg));
         assert!(ov.vt_performance_active);
-        assert_eq!(ov.effective_profile(PowerProfile::Balanced, now), PowerProfile::Performance);
-        assert_eq!(ov.effective_profile(PowerProfile::PowerSaver, now), PowerProfile::Performance);
+        assert_eq!(
+            ov.effective_profile(PowerProfile::Balanced, now),
+            PowerProfile::Performance
+        );
+        assert_eq!(
+            ov.effective_profile(PowerProfile::PowerSaver, now),
+            PowerProfile::Performance
+        );
 
         let topo = sample_topo();
         let sys_vt10 = PolicyState::desired_sysfs(
@@ -1902,28 +2444,50 @@ mod tests {
             &topo,
         );
         assert!(!sys_vt10.no_turbo);
-        assert!(sys_vt10.per_cpu_epp.iter().all(|(_, epp)| epp == "performance"));
-        assert!(sys_vt10.per_cpu_max_khz.iter().all(|(_, max)| max.is_none()));
+        assert!(
+            sys_vt10
+                .per_cpu_epp
+                .iter()
+                .all(|(_, epp)| epp == "performance")
+        );
+        assert!(
+            sys_vt10
+                .per_cpu_max_khz
+                .iter()
+                .all(|(_, max)| max.is_none())
+        );
 
         // Switch back to GNOME on tty2 -> immediately reverts to base profile
         assert!(ov.update_active_vt(Some("tty2".into()), &cfg));
         assert!(!ov.vt_performance_active);
-        assert_eq!(ov.effective_profile(PowerProfile::Balanced, now), PowerProfile::Balanced);
+        assert_eq!(
+            ov.effective_profile(PowerProfile::Balanced, now),
+            PowerProfile::Balanced
+        );
 
         // Wildcard performance_vts = ["*"] escalates any non-bridge VT while keeping GNOME bridge Balanced
         cfg.performance_vts = vec!["*".into()];
         ov.focus_active = true;
         ov.register_focus_bridge_vt(Some("tty2".into()), &cfg);
         assert!(!ov.vt_performance_active);
-        assert_eq!(ov.effective_profile(PowerProfile::Balanced, now), PowerProfile::Balanced);
+        assert_eq!(
+            ov.effective_profile(PowerProfile::Balanced, now),
+            PowerProfile::Balanced
+        );
 
         ov.update_active_vt(Some("tty3".into()), &cfg);
         assert!(ov.vt_performance_active);
-        assert_eq!(ov.effective_profile(PowerProfile::Balanced, now), PowerProfile::Performance);
+        assert_eq!(
+            ov.effective_profile(PowerProfile::Balanced, now),
+            PowerProfile::Performance
+        );
 
         ov.update_active_vt(Some("tty2".into()), &cfg);
         assert!(!ov.vt_performance_active);
-        assert_eq!(ov.effective_profile(PowerProfile::Balanced, now), PowerProfile::Balanced);
+        assert_eq!(
+            ov.effective_profile(PowerProfile::Balanced, now),
+            PowerProfile::Balanced
+        );
     }
 
     #[test]
@@ -1971,29 +2535,107 @@ mod tests {
             leader_pid: Some(82882),
         };
 
-        let mut tty9_shell = mk_proc(901, 900, "zsh", Some("zsh"), "0::/user.slice/user-1000.slice/session-900.scope");
+        let mut tty9_shell = mk_proc(
+            901,
+            900,
+            "zsh",
+            Some("zsh"),
+            "0::/user.slice/user-1000.slice/session-900.scope",
+        );
         tty9_shell.tty_nr = (4 << 8) | 9; // /dev/tty9
 
         let procs = vec![
             // GNOME Firefox on tty2
-            mk_proc(100, 1, "firefox", Some("firefox"), "0::/user.slice/user-1000.slice/app.slice/app-firefox.scope"),
+            mk_proc(
+                100,
+                1,
+                "firefox",
+                Some("firefox"),
+                "0::/user.slice/user-1000.slice/app.slice/app-firefox.scope",
+            ),
             // bareland + kukka + zsh + agy on tty3
-            mk_proc(28951, 1, "bareland", Some("bareland"), "0::/user.slice/user-1000.slice/session-302.scope"),
-            mk_proc(29032, 28951, "kukka", Some("kukka"), "0::/user.slice/user-1000.slice/session-302.scope"),
-            mk_proc(29059, 29032, "zsh", Some("zsh"), "0::/user.slice/user-1000.slice/session-302.scope"),
-            mk_proc(50158, 29059, "agy", Some("agy"), "0::/user.slice/user-1000.slice/session-302.scope"),
+            mk_proc(
+                28951,
+                1,
+                "bareland",
+                Some("bareland"),
+                "0::/user.slice/user-1000.slice/session-302.scope",
+            ),
+            mk_proc(
+                29032,
+                28951,
+                "kukka",
+                Some("kukka"),
+                "0::/user.slice/user-1000.slice/session-302.scope",
+            ),
+            mk_proc(
+                29059,
+                29032,
+                "zsh",
+                Some("zsh"),
+                "0::/user.slice/user-1000.slice/session-302.scope",
+            ),
+            mk_proc(
+                50158,
+                29059,
+                "agy",
+                Some("agy"),
+                "0::/user.slice/user-1000.slice/session-302.scope",
+            ),
             // Container spawned from tty3 -> stays isolated on LP-E
-            mk_proc(50999, 29059, "rustc", Some("rustc"), "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abc.scope/container"),
+            mk_proc(
+                50999,
+                29059,
+                "rustc",
+                Some("rustc"),
+                "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abc.scope/container",
+            ),
             // kmscon + logged-in shell on tty4
-            mk_proc(400, 1, "kmscon", Some("kmscon"), "0::/system.slice/system-kmsconvt.slice/kmsconvt@tty4.service"),
-            mk_proc(401, 400, "login", Some("login"), "0::/system.slice/system-kmsconvt.slice/kmsconvt@tty4.service"),
-            mk_proc(402, 401, "zsh", Some("zsh"), "0::/user.slice/user-1000.slice/session-400.scope"),
+            mk_proc(
+                400,
+                1,
+                "kmscon",
+                Some("kmscon"),
+                "0::/system.slice/system-kmsconvt.slice/kmsconvt@tty4.service",
+            ),
+            mk_proc(
+                401,
+                400,
+                "login",
+                Some("login"),
+                "0::/system.slice/system-kmsconvt.slice/kmsconvt@tty4.service",
+            ),
+            mk_proc(
+                402,
+                401,
+                "zsh",
+                Some("zsh"),
+                "0::/user.slice/user-1000.slice/session-400.scope",
+            ),
             // tty9 shell via tty_nr
             tty9_shell,
             // Steam Deck / gamescope on tty10
-            mk_proc(82882, 1, "gamescope-vt10", Some("gamescope-vt10"), "0::/user.slice/user-1000.slice/session-305.scope"),
-            mk_proc(107593, 82882, "gamescope-wl", Some("gamescope"), "0::/user.slice/user-1000.slice/session-305.scope"),
-            mk_proc(115046, 107593, "steam", Some("steam"), "0::/user.slice/user-1000.slice/session-305.scope"),
+            mk_proc(
+                82882,
+                1,
+                "gamescope-vt10",
+                Some("gamescope-vt10"),
+                "0::/user.slice/user-1000.slice/session-305.scope",
+            ),
+            mk_proc(
+                107593,
+                82882,
+                "gamescope-wl",
+                Some("gamescope"),
+                "0::/user.slice/user-1000.slice/session-305.scope",
+            ),
+            mk_proc(
+                115046,
+                107593,
+                "steam",
+                Some("steam"),
+                "0::/user.slice/user-1000.slice/session-305.scope",
+            ),
         ];
 
         // 1. On tty2 (GNOME): Firefox is VIP; tty3, tty4, tty9, tty10 are all BG/LP-E
@@ -2125,6 +2767,85 @@ mod tests {
                 &choices
             ),
             None
+        );
+    }
+
+    #[test]
+    fn idle_quiet_respects_always_vip_and_lower_lpe_cap() {
+        let mut cfg = Config::default();
+        let mut ov = RuntimeOverlays::default();
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(100),
+                tokens: vec!["firefox".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(3),
+        );
+        ov.set_input_idle(true);
+
+        let procs = vec![
+            mk_proc(
+                10,
+                1,
+                "gnome-shell",
+                Some("gnome-shell"),
+                "0::/user.slice/user-1000.slice/session.slice/org.gnome.Shell@wayland.service",
+            ),
+            mk_proc(
+                100,
+                1,
+                "firefox",
+                Some("firefox"),
+                "0::/user.slice/user-1000.slice/app.slice/app-firefox.scope",
+            ),
+            mk_proc(
+                200,
+                1,
+                "obs",
+                Some("obs"),
+                "0::/user.slice/user-1000.slice/app.slice/app-obs.scope",
+            ),
+        ];
+
+        // Normal idle: only compositor (gnome-shell) is VIP -> idle_quiet is true
+        let classes_normal = classify_processes(&procs, &cfg, &ov);
+        assert!(is_idle_quiet(
+            &ov,
+            PowerProfile::Balanced,
+            &procs,
+            &classes_normal,
+            &cfg
+        ));
+
+        // User explicitly pinned `obs` as always_vip -> idle_quiet stays false so obs keeps P-cores
+        ov.add_session_vip("obs".into());
+        let classes_always = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(classes_always[&200], ProcessClass::Vip);
+        assert!(!is_idle_quiet(
+            &ov,
+            PowerProfile::Balanced,
+            &procs,
+            &classes_always,
+            &cfg
+        ));
+
+        // If configured e_core_max_freq_mhz is already lower than 1000 (e.g. 800), never raise it
+        cfg.balanced.e_core_max_freq_mhz = 800;
+        assert_eq!(
+            resolve_lpe_max_mhz(PowerProfile::Balanced, false, true, None, &cfg),
+            800
+        );
+        // If configured is 0 (uncapped), battery idle_quiet caps to 1000 MHz
+        cfg.balanced.e_core_max_freq_mhz = 0;
+        assert_eq!(
+            resolve_lpe_max_mhz(PowerProfile::Balanced, false, true, None, &cfg),
+            IDLE_QUIET_BATTERY_LPE_MAX_MHZ
+        );
+        // Manual LPE override wins over idle_quiet
+        assert_eq!(
+            resolve_lpe_max_mhz(PowerProfile::Balanced, false, true, Some(1600), &cfg),
+            1600
         );
     }
 }

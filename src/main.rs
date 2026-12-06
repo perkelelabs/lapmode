@@ -518,6 +518,9 @@ fn run_status(config_path: &str) {
         .as_deref()
         .map(|j| j.contains("\"idle_media_keep\":true"))
         .unwrap_or(false);
+    let idle_quiet_raw = live_info
+        .as_deref()
+        .map(|j| j.contains("\"idle_quiet\":true"));
     let focused = live_info
         .as_deref()
         .and_then(|j| extract_json_string(j, "focused"));
@@ -553,6 +556,26 @@ fn run_status(config_path: &str) {
         base_profile
     };
     let s = cfg.profile_settings_for(effective_profile, on_ac);
+    let idle_quiet = idle_quiet_raw.unwrap_or(
+        input_idle && !idle_media_keep && effective_profile != PowerProfile::Performance,
+    );
+    let live_bg_pool = live_info
+        .as_deref()
+        .and_then(|j| extract_json_string(j, "bg_pool"))
+        .and_then(|p| CpuPool::parse(&p).ok())
+        .unwrap_or_else(|| {
+            policy::resolve_other_cpus(effective_profile, on_ac, idle_quiet, None, &cfg)
+        });
+    let live_vip_pool = if idle_quiet && effective_profile != PowerProfile::Performance {
+        CpuPool::Eff
+    } else {
+        s.vip_cpus
+    };
+    let live_vip_uclamp_min = if idle_quiet && effective_profile != PowerProfile::Performance {
+        0
+    } else {
+        s.vip_uclamp_min
+    };
 
     if effective_profile != base_profile {
         let mut reasons = Vec::new();
@@ -571,7 +594,17 @@ fn run_status(config_path: &str) {
             reasons.join(", ")
         );
     } else if effective_profile == PowerProfile::Balanced && on_ac {
-        println!("Active profile : balanced (AC++, tuned: {})", raw_profile);
+        let idle_note = if idle_quiet { ", idle: P-sleep" } else { "" };
+        println!(
+            "Active profile : balanced (AC++{idle_note}, tuned: {})",
+            raw_profile
+        );
+    } else if idle_quiet {
+        println!(
+            "Active profile : {} (idle -> P-cores sleeping, tuned: {})",
+            base_profile.as_str(),
+            raw_profile
+        );
     } else {
         println!(
             "Active profile : {} (tuned: {})",
@@ -663,13 +696,18 @@ fn run_status(config_path: &str) {
             None => "unknown",
         }
     );
+    let live_vip_nice = if idle_quiet && effective_profile != PowerProfile::Performance {
+        "orig".to_string()
+    } else {
+        s.vip_nice.to_string()
+    };
     println!(
         "Policy target  : FG/VIP[cpus={}, uclamp={}..{}, nice={}]  BG[cpus={}, uclamp={}..{}, nice={}]",
-        s.vip_cpus.as_str(),
-        s.vip_uclamp_min,
+        live_vip_pool.as_str(),
+        live_vip_uclamp_min,
         s.vip_uclamp_max,
-        s.vip_nice,
-        s.other_cpus.as_str(),
+        live_vip_nice,
+        live_bg_pool.as_str(),
         s.other_uclamp_min,
         s.other_uclamp_max,
         s.other_nice,
@@ -915,6 +953,7 @@ struct DaemonCtx {
     state: PolicyState,
     energy: EnergyTracker,
     last_effective: Option<PowerProfile>,
+    last_idle_quiet: bool,
     last_full_sweep: Instant,
     last_energy_ts: u64,
     last_history_save: Instant,
@@ -996,6 +1035,7 @@ fn run_daemon(config_path: &str) {
         state: PolicyState::default(),
         energy,
         last_effective: None,
+        last_idle_quiet: false,
         last_full_sweep: Instant::now(),
         last_energy_ts: 0,
         last_history_save: Instant::now(),
@@ -1349,14 +1389,19 @@ fn handle_client(
                     .collect::<Vec<_>>()
                     .join(",")
             };
-            let bg_pool = overlays.effective_other_cpus(eff, on_ac, cfg);
+            let idle_quiet = ctx.last_idle_quiet
+                && overlays.user_input_idle
+                && !overlays.idle_media_keep
+                && overlays.boosted_pids.is_empty()
+                && eff != PowerProfile::Performance;
+            let bg_pool = overlays.effective_other_cpus(eff, on_ac, idle_quiet, cfg);
             let bg_cpus = format_cpu_list(topo.cpus_for_pool(bg_pool));
-            let lpe_max_mhz = overlays.effective_lpe_max_mhz(eff, on_ac, cfg);
+            let lpe_max_mhz = overlays.effective_lpe_max_mhz(eff, on_ac, idle_quiet, cfg);
             let has_override = overlays.bg_pool_override.is_some()
                 || overlays.lpe_max_mhz_override.is_some()
                 || overlays.turbo_override.is_some();
             let resp = format!(
-                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"active_vt\":{},\"vt_focus\":{},\"vt_performance\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"pkg_now_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"hist_step_secs\":{},\"hist_power_dw\":[{}],\"hist_pkg_c\":[{}],\"hist_skin_c\":[{}],\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"active_vt\":{},\"vt_focus\":{},\"vt_performance\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"idle_quiet\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"pkg_now_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"hist_step_secs\":{},\"hist_power_dw\":[{}],\"hist_pkg_c\":[{}],\"hist_skin_c\":[{}],\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
                 eff.as_str(),
                 on_ac,
@@ -1367,6 +1412,7 @@ fn handle_client(
                 overlays.focus_active,
                 overlays.user_input_idle,
                 overlays.idle_media_keep,
+                idle_quiet,
                 focused_json,
                 avg5_mw,
                 pkg_mw,
@@ -1792,10 +1838,9 @@ fn reconcile_once(
         ctx.last_effective = Some(effective);
     }
 
-    let idle_quiet = overlays.user_input_idle
-        && !overlays.idle_media_keep
-        && overlays.boosted_pids.is_empty()
-        && effective != PowerProfile::Performance;
+    let classes = classify_processes(&procs, cfg, overlays);
+    let idle_quiet = policy::is_idle_quiet(overlays, effective, &procs, &classes, cfg);
+    ctx.last_idle_quiet = idle_quiet;
 
     // Thermal safety watchdog: if a manual fan override is active and CPU package hits >=75C,
     // immediately hand fan control back to EC auto to prevent overheating.
@@ -1846,9 +1891,7 @@ fn reconcile_once(
         }
     }
     sysfs_writes += linux::apply_sysfs(&desired_sysfs);
-    let eff_bg_pool = overlays.effective_other_cpus(effective, on_ac, cfg);
-
-    let classes = classify_processes(&procs, cfg, overlays);
+    let eff_bg_pool = overlays.effective_other_cpus(effective, on_ac, idle_quiet, cfg);
 
     // Cache clean P-core / LP-E app lists for zero-overhead STATUS / GNOME monitor queries
     {
@@ -1948,51 +1991,58 @@ fn reconcile_once(
     };
     let mut updated_threads = 0usize;
 
-    for p in &procs {
-        if p.is_kernel_thread {
-            continue;
-        }
-        let class = classes.get(&p.pid).copied().unwrap_or(ProcessClass::Exempt);
-        if class == ProcessClass::Exempt && ctx.state.tracked_count() == 0 {
-            continue;
-        }
-
-        let stamp = AppliedPidStamp {
-            starttime: p.starttime,
-            num_threads: p.num_threads,
-            class,
-            profile: effective,
-            on_ac,
-            idle_quiet,
-            bg_pool: eff_bg_pool,
-        };
-
-        // Fast path: skip walking `/proc/<pid>/task` completely if this PID's identity,
-        // thread count, classification, active profile, AC state, idle state, and BG pool are unchanged.
-        if !do_prune_threads && ctx.applied_pids.get(&p.pid) == Some(&stamp) {
-            continue;
-        }
-
-        let threads = linux::list_process_threads(p.pid);
-        for t in threads {
-            if do_prune_threads {
-                live_keys.insert(t.key);
+    // Apply VIP processes (compositor + focused app) FIRST so wakeups from Balanced Idle
+    // restore P-cores in <1 ms even when 1,500+ background threads are also changing pools.
+    for vip_pass in [true, false] {
+        for p in &procs {
+            if p.is_kernel_thread {
+                continue;
             }
-            if let Some(target) = ctx.state.plan_thread(
-                t.key,
+            let class = classes.get(&p.pid).copied().unwrap_or(ProcessClass::Exempt);
+            if (class == ProcessClass::Vip) != vip_pass {
+                continue;
+            }
+            if class == ProcessClass::Exempt && ctx.state.tracked_count() == 0 {
+                continue;
+            }
+
+            let stamp = AppliedPidStamp {
+                starttime: p.starttime,
+                num_threads: p.num_threads,
                 class,
-                t.nice,
-                effective,
+                profile: effective,
                 on_ac,
                 idle_quiet,
-                overlays.bg_pool_override,
-                cfg,
-            ) && linux::apply_thread_target(t.key.tid, t.nice, &target, topo)
-            {
-                updated_threads += 1;
+                bg_pool: eff_bg_pool,
+            };
+
+            // Fast path: skip walking `/proc/<pid>/task` completely if this PID's identity,
+            // thread count, classification, active profile, AC state, idle state, and BG pool are unchanged.
+            if !do_prune_threads && ctx.applied_pids.get(&p.pid) == Some(&stamp) {
+                continue;
             }
+
+            let threads = linux::list_process_threads(p.pid);
+            for t in threads {
+                if do_prune_threads {
+                    live_keys.insert(t.key);
+                }
+                if let Some(target) = ctx.state.plan_thread(
+                    t.key,
+                    class,
+                    t.nice,
+                    effective,
+                    on_ac,
+                    idle_quiet,
+                    overlays.bg_pool_override,
+                    cfg,
+                ) && linux::apply_thread_target(t.key.tid, t.nice, &target, topo)
+                {
+                    updated_threads += 1;
+                }
+            }
+            ctx.applied_pids.insert(p.pid, stamp);
         }
-        ctx.applied_pids.insert(p.pid, stamp);
     }
 
     if do_prune_threads {
@@ -2001,11 +2051,13 @@ fn reconcile_once(
     }
 
     if profile_changed || sysfs_writes > 0 || updated_threads > 0 {
-        let idle_tag = if overlays.user_input_idle {
+        let idle_tag = if idle_quiet {
+            " idle=quiet(p-sleep)"
+        } else if overlays.user_input_idle {
             if overlays.idle_media_keep {
                 " idle=media"
             } else {
-                " idle=lpe"
+                " idle=vip"
             }
         } else {
             ""

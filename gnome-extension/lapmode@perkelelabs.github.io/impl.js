@@ -485,12 +485,18 @@ class LapmodePanelIndicator {
         this._setLabelStyle(disp.tint);
 
         // Header badge & turbo
+        const idleQuiet = Boolean(st.idle_quiet);
         if (prof === 'power-saver') {
-            this._modeBadge.set_text('ECO');
+            this._modeBadge.set_text(idleQuiet ? 'ECO IDLE' : 'ECO');
             this._modeBadge.style_class = 'lapmode-badge lapmode-badge-eco';
         } else if (prof === 'performance') {
             this._modeBadge.set_text(turboSecs > 0 ? `FULL SEND ${turboSecs}s` : 'PERFORMANCE');
             this._modeBadge.style_class = 'lapmode-badge lapmode-badge-perf';
+        } else if (idleQuiet) {
+            this._modeBadge.set_text(onAc ? 'BALANCED AC IDLE' : 'BALANCED IDLE');
+            this._modeBadge.style_class = onAc
+                ? 'lapmode-badge'
+                : 'lapmode-badge lapmode-badge-eco';
         } else {
             this._modeBadge.set_text(onAc ? 'BALANCED AC++' : 'BALANCED');
             this._modeBadge.style_class = 'lapmode-badge';
@@ -569,7 +575,7 @@ class LapmodePanelIndicator {
         this._pAppsLbl.set_text(
             prof === 'performance'
                 ? `▲ P-CORE: ALL (${pApps.join(', ')})`
-                : `▲ P-CORE: ${pApps.length ? pApps.join(', ') : '(compositor only)'}`
+                : `▲ P-CORE: ${pApps.length ? pApps.join(', ') : (idleQuiet ? '(sleeping - LP-E only)' : '(compositor only)')}`
         );
         this._eAppsLbl.set_text(
             prof === 'performance'
