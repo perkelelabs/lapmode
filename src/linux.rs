@@ -6,7 +6,7 @@ use std::mem;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -244,9 +244,11 @@ pub fn resolve_peer_vt_from_meta(
     for seg in cgroup.split('/') {
         if seg.starts_with("session-")
             && seg.ends_with(".scope")
-            && let Some(sess) = sessions
-                .iter()
-                .find(|s| s.scope.as_deref().is_some_and(|sc| sc.eq_ignore_ascii_case(seg)))
+            && let Some(sess) = sessions.iter().find(|s| {
+                s.scope
+                    .as_deref()
+                    .is_some_and(|sc| sc.eq_ignore_ascii_case(seg))
+            })
         {
             return Some(sess.vt.clone());
         }
@@ -400,9 +402,8 @@ pub fn apply_sysfs(desired: &DesiredSysfs) -> usize {
     }
 
     for (cpu, epp) in &desired.per_cpu_epp {
-        let path_str = format!(
-            "/sys/devices/system/cpu/cpu{cpu}/cpufreq/energy_performance_preference"
-        );
+        let path_str =
+            format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/energy_performance_preference");
         let path = Path::new(&path_str);
         if path.exists() && write_sysfs_if_changed(path, epp) {
             writes += 1;
@@ -445,10 +446,8 @@ pub fn restore_cpu_freq_limits(topo: &CpuTopology) {
         if let Ok(hw_max) = fs::read_to_string(format!("{base}/cpuinfo_max_freq")) {
             let trimmed = hw_max.trim();
             if !trimmed.is_empty() {
-                let _ = write_sysfs_if_changed(
-                    Path::new(&format!("{base}/scaling_max_freq")),
-                    trimmed,
-                );
+                let _ =
+                    write_sysfs_if_changed(Path::new(&format!("{base}/scaling_max_freq")), trimmed);
             }
         }
     }
@@ -463,7 +462,11 @@ fn write_sysfs_if_changed(path: &Path, desired: &str) -> bool {
     match fs::write(path, format!("{desired}\n")) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("lapmode: failed to write {}='{}': {e}", path.display(), desired);
+            eprintln!(
+                "lapmode: failed to write {}='{}': {e}",
+                path.display(),
+                desired
+            );
             false
         }
     }
@@ -501,11 +504,21 @@ pub struct ThermalSnapshot {
     pub fan_control_enabled: bool,
 }
 
-/// Read live CPU package, chassis skin, Wi-Fi temperatures and fan telemetry from sysfs/procfs.
-pub fn read_thermal_snapshot() -> ThermalSnapshot {
+/// Read CPU package, chassis skin, and Wi-Fi temperatures without triggering EC fan reads
+/// or ACPI EC-backed fallback zones (`acpitz`, `TCPU`) when zero-EC sensors are present.
+pub fn read_temps_only() -> ThermalSnapshot {
     let mut snap = ThermalSnapshot::default();
-    let mut tcpu_fallback: Option<f64> = None;
-    let mut acpitz_fallback: Option<f64> = None;
+    let mut tcpu_paths: Vec<PathBuf> = Vec::new();
+    let mut acpitz_paths: Vec<PathBuf> = Vec::new();
+
+    let read_temp_c = |base: &Path| -> Option<f64> {
+        let temp_raw = fs::read_to_string(base.join("temp")).ok()?;
+        let milli_c = temp_raw.trim().parse::<i64>().ok()?;
+        if milli_c <= 0 || milli_c > 125_000 {
+            return None;
+        }
+        Some(milli_c as f64 / 1000.0)
+    };
 
     if let Ok(entries) = fs::read_dir("/sys/class/thermal") {
         for entry in entries.flatten() {
@@ -520,39 +533,96 @@ pub fn read_thermal_snapshot() -> ThermalSnapshot {
             let Ok(ztype) = fs::read_to_string(base.join("type")) else {
                 continue;
             };
-            let Ok(temp_raw) = fs::read_to_string(base.join("temp")) else {
-                continue;
-            };
-            let Ok(milli_c) = temp_raw.trim().parse::<i64>() else {
-                continue;
-            };
-            if milli_c <= 0 || milli_c > 125_000 {
-                continue;
-            }
-            let c = milli_c as f64 / 1000.0;
             let zt = ztype.trim();
             if zt == "x86_pkg_temp" {
-                snap.pkg_temp_c = Some(c);
-            } else if zt == "TCPU" || zt == "TCPU_PCI" {
-                tcpu_fallback = Some(tcpu_fallback.map_or(c, |prev| prev.max(c)));
+                if let Some(c) = read_temp_c(&base) {
+                    snap.pkg_temp_c = Some(c);
+                }
             } else if zt.starts_with("SEN") || zt.eq_ignore_ascii_case("tskin") {
-                snap.skin_temp_c = Some(snap.skin_temp_c.map_or(c, |prev| prev.max(c)));
-            } else if zt == "acpitz" {
-                acpitz_fallback = Some(c);
+                if let Some(c) = read_temp_c(&base) {
+                    snap.skin_temp_c = Some(snap.skin_temp_c.map_or(c, |prev| prev.max(c)));
+                }
             } else if zt.starts_with("iwlwifi") {
-                snap.wifi_temp_c = Some(c);
+                if let Some(c) = read_temp_c(&base) {
+                    snap.wifi_temp_c = Some(c);
+                }
+            } else if zt == "TCPU" || zt == "TCPU_PCI" {
+                tcpu_paths.push(base);
+            } else if zt == "acpitz" {
+                acpitz_paths.push(base);
             }
         }
     }
 
+    // Only touch ACPI EC-backed fallback zones if zero-EC sensors were absent.
     if snap.pkg_temp_c.is_none() {
-        snap.pkg_temp_c = tcpu_fallback.or(acpitz_fallback);
+        for p in &tcpu_paths {
+            if let Some(c) = read_temp_c(p) {
+                snap.pkg_temp_c = Some(snap.pkg_temp_c.map_or(c, |prev| prev.max(c)));
+            }
+        }
     }
-    if snap.skin_temp_c.is_none() {
-        snap.skin_temp_c = acpitz_fallback;
+    if snap.pkg_temp_c.is_none() || snap.skin_temp_c.is_none() {
+        let mut acpitz_c: Option<f64> = None;
+        for p in &acpitz_paths {
+            if let Some(c) = read_temp_c(p) {
+                acpitz_c = Some(c);
+                break;
+            }
+        }
+        if snap.pkg_temp_c.is_none() {
+            snap.pkg_temp_c = acpitz_c;
+        }
+        if snap.skin_temp_c.is_none() {
+            snap.skin_temp_c = acpitz_c;
+        }
     }
 
-    // Fan RPMs from hwmon (prefer thinkpad hwmon; fall back to any hwmon with fan*_input)
+    snap
+}
+
+#[derive(Debug, Clone)]
+struct FanTelemetryCacheEntry {
+    at: std::time::Instant,
+    fan_rpms: Vec<u32>,
+    fan_level: Option<String>,
+    fan1_level: Option<String>,
+    fan2_level: Option<String>,
+    dual_fan_available: bool,
+    fan_control_enabled: bool,
+}
+
+fn fan_telemetry_cache() -> &'static Mutex<Option<FanTelemetryCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<FanTelemetryCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn invalidate_fan_cache() {
+    if let Ok(mut guard) = fan_telemetry_cache().lock() {
+        *guard = None;
+    }
+}
+
+/// Read live CPU package, chassis skin, Wi-Fi temperatures and fan telemetry from sysfs/procfs.
+/// EC fan queries are cached briefly (2s) and invalidated on every fan write to avoid EC GPE storms.
+pub fn read_thermal_snapshot() -> ThermalSnapshot {
+    let mut snap = read_temps_only();
+
+    const FAN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+    if let Ok(guard) = fan_telemetry_cache().lock()
+        && let Some(cached) = guard.as_ref()
+        && cached.at.elapsed() < FAN_CACHE_TTL
+    {
+        snap.fan_rpms = cached.fan_rpms.clone();
+        snap.fan_level = cached.fan_level.clone();
+        snap.fan1_level = cached.fan1_level.clone();
+        snap.fan2_level = cached.fan2_level.clone();
+        snap.dual_fan_available = cached.dual_fan_available;
+        snap.fan_control_enabled = cached.fan_control_enabled;
+        return snap;
+    }
+
+    // Fan RPMs from hwmon (prefer thinkpad hwmon; skip acpi_fan before touching its files)
     let mut tp_fans: Vec<(String, u32)> = Vec::new();
     let mut other_fans: Vec<(String, u32)> = Vec::new();
     if let Ok(entries) = fs::read_dir("/sys/class/hwmon") {
@@ -561,28 +631,35 @@ pub fn read_thermal_snapshot() -> ThermalSnapshot {
             let hw_name = fs::read_to_string(base.join("name"))
                 .map(|s| s.trim().to_string())
                 .unwrap_or_default();
+            if hw_name == "acpi_fan" {
+                continue;
+            }
             if let Ok(files) = fs::read_dir(&base) {
                 for f in files.flatten() {
                     let fname = f.file_name();
                     let Some(fn_str) = fname.to_str() else {
                         continue;
                     };
-                    if fn_str.starts_with("fan") && fn_str.ends_with("_input") {
-                        if let Ok(val) = fs::read_to_string(f.path())
-                            && let Ok(rpm) = val.trim().parse::<u32>()
-                        {
-                            if hw_name == "thinkpad" {
-                                tp_fans.push((fn_str.to_string(), rpm));
-                            } else if hw_name != "acpi_fan" {
-                                other_fans.push((fn_str.to_string(), rpm));
-                            }
+                    if fn_str.starts_with("fan")
+                        && fn_str.ends_with("_input")
+                        && let Ok(val) = fs::read_to_string(f.path())
+                        && let Ok(rpm) = val.trim().parse::<u32>()
+                    {
+                        if hw_name == "thinkpad" {
+                            tp_fans.push((fn_str.to_string(), rpm));
+                        } else {
+                            other_fans.push((fn_str.to_string(), rpm));
                         }
                     }
                 }
             }
         }
     }
-    let mut fans = if !tp_fans.is_empty() { tp_fans } else { other_fans };
+    let mut fans = if !tp_fans.is_empty() {
+        tp_fans
+    } else {
+        other_fans
+    };
     fans.sort_by(|a, b| a.0.cmp(&b.0));
     snap.fan_rpms = fans
         .into_iter()
@@ -642,6 +719,18 @@ pub fn read_thermal_snapshot() -> ThermalSnapshot {
                 .unwrap_or(false);
     }
 
+    if let Ok(mut guard) = fan_telemetry_cache().lock() {
+        *guard = Some(FanTelemetryCacheEntry {
+            at: std::time::Instant::now(),
+            fan_rpms: snap.fan_rpms.clone(),
+            fan_level: snap.fan_level.clone(),
+            fan1_level: snap.fan1_level.clone(),
+            fan2_level: snap.fan2_level.clone(),
+            dual_fan_available: snap.dual_fan_available,
+            fan_control_enabled: snap.fan_control_enabled,
+        });
+    }
+
     snap
 }
 
@@ -651,7 +740,9 @@ fn validate_fan_level(level: &str) -> Result<String, String> {
     if valid {
         Ok(norm)
     } else {
-        Err(format!("invalid fan level '{level}' (expected auto or 0..7)"))
+        Err(format!(
+            "invalid fan level '{level}' (expected auto or 0..7)"
+        ))
     }
 }
 
@@ -668,8 +759,12 @@ pub fn set_thinkpad_fan_level(level: &str) -> Result<(), String> {
     if !ctrl {
         return Err("fan_control_disabled".to_string());
     }
-    fs::write(fan_path, format!("level {norm}\n"))
-        .map_err(|e| format!("write /proc/acpi/ibm/fan failed: {e}"))
+    let res = fs::write(fan_path, format!("level {norm}\n"))
+        .map_err(|e| format!("write /proc/acpi/ibm/fan failed: {e}"));
+    if res.is_ok() {
+        invalidate_fan_cache();
+    }
+    res
 }
 
 /// Pure per-fan target shadow state for ThinkPad dual-fan ECs whose `0x2F` readback
@@ -719,10 +814,7 @@ impl FanLevelShadow {
             self.fan2 = Some(r2.to_string());
             return (self.fan1.clone(), self.fan2.clone());
         }
-        if self.last_written.as_deref() == Some(r1)
-            && self.fan1.is_some()
-            && self.fan2.is_some()
-        {
+        if self.last_written.as_deref() == Some(r1) && self.fan1.is_some() && self.fan2.is_some() {
             // Raw EC readback is echoing our last write; return the latched targets.
             return (self.fan1.clone(), self.fan2.clone());
         }
@@ -756,6 +848,7 @@ pub fn set_dual_fan_levels(f1: &str, f2: &str) -> Result<(), String> {
         if let Ok(mut sh) = fan_shadow().lock() {
             sh.record_write(2, &n2);
         }
+        invalidate_fan_cache();
         return Ok(());
     }
     if n1 == n2 {
@@ -779,6 +872,7 @@ pub fn set_single_fan_level(fan_idx: u8, level: &str) -> Result<(), String> {
     if let Ok(mut sh) = fan_shadow().lock() {
         sh.record_write(fan_idx, &norm);
     }
+    invalidate_fan_cache();
     Ok(())
 }
 
@@ -808,35 +902,43 @@ pub fn is_on_ac_power() -> bool {
     let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
         return false;
     };
+    let mut mains_paths: Vec<PathBuf> = Vec::new();
     let mut saw_battery = false;
     let mut bat_non_discharging = false;
+    let mut bat_known_status = false;
     for entry in entries.flatten() {
         let base = entry.path();
         let kind = fs::read_to_string(base.join("type"))
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
-        if kind.eq_ignore_ascii_case("Mains") {
-            if fs::read_to_string(base.join("online"))
-                .map(|s| s.trim() == "1")
-                .unwrap_or(false)
-            {
-                return true;
-            }
-        } else if kind.eq_ignore_ascii_case("Battery") {
+        if kind.eq_ignore_ascii_case("Battery") {
             saw_battery = true;
             let st = fs::read_to_string(base.join("status"))
                 .map(|s| s.trim().to_ascii_lowercase())
                 .unwrap_or_default();
-            if matches!(st.as_str(), "charging" | "full" | "not charging") {
+            if st == "discharging" {
+                bat_known_status = true;
+            } else if matches!(st.as_str(), "charging" | "full" | "not charging") {
+                bat_known_status = true;
                 bat_non_discharging = true;
             }
+        } else if kind.eq_ignore_ascii_case("Mains") {
+            mains_paths.push(base);
         }
     }
-    if !saw_battery {
-        true
-    } else {
-        bat_non_discharging
+    // Prefer kernel-cached Battery status (0 EC GPE interrupts) over Mains/online (+2 EC GPE).
+    if saw_battery && bat_known_status {
+        return bat_non_discharging;
     }
+    for base in mains_paths {
+        if fs::read_to_string(base.join("online"))
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    !saw_battery
 }
 
 /// Read primary laptop battery telemetry from `/sys/class/power_supply/BAT*`.
@@ -848,11 +950,7 @@ pub fn read_battery_sample() -> BatterySample {
     };
     let mut bat_dirs: Vec<_> = entries
         .flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with("BAT"))
-        })
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("BAT")))
         .map(|e| e.path())
         .collect();
     bat_dirs.sort();
@@ -1318,16 +1416,12 @@ pub fn apply_thread_target(
         for &cpu in desired_cpus {
             libc::CPU_SET(cpu, &mut desired_set);
         }
-        let need_affinity = if libc::sched_getaffinity(
-            tid,
-            mem::size_of::<libc::cpu_set_t>(),
-            &mut cur_set,
-        ) == 0
-        {
-            !libc::CPU_EQUAL(&cur_set, &desired_set)
-        } else {
-            false
-        };
+        let need_affinity =
+            if libc::sched_getaffinity(tid, mem::size_of::<libc::cpu_set_t>(), &mut cur_set) == 0 {
+                !libc::CPU_EQUAL(&cur_set, &desired_set)
+            } else {
+                false
+            };
         if need_affinity
             && libc::sched_setaffinity(tid, mem::size_of::<libc::cpu_set_t>(), &desired_set) == 0
         {
@@ -1335,8 +1429,7 @@ pub fn apply_thread_target(
         }
     }
 
-    if cur_attr.sched_util_min != target.uclamp_min
-        || cur_attr.sched_util_max != target.uclamp_max
+    if cur_attr.sched_util_min != target.uclamp_min || cur_attr.sched_util_max != target.uclamp_max
     {
         let mut new_attr = SchedAttr {
             size: mem::size_of::<SchedAttr>() as u32,
@@ -1376,7 +1469,8 @@ pub fn bind_control_socket() -> Result<UnixListener, String> {
     fs::create_dir_all(SOCKET_DIR).map_err(|e| format!("create {SOCKET_DIR}: {e}"))?;
     let _ = fs::set_permissions(SOCKET_DIR, fs::Permissions::from_mode(0o755));
     let _ = fs::remove_file(SOCKET_PATH);
-    let listener = UnixListener::bind(SOCKET_PATH).map_err(|e| format!("bind {SOCKET_PATH}: {e}"))?;
+    let listener =
+        UnixListener::bind(SOCKET_PATH).map_err(|e| format!("bind {SOCKET_PATH}: {e}"))?;
     fs::set_permissions(SOCKET_PATH, fs::Permissions::from_mode(0o666))
         .map_err(|e| format!("chmod {SOCKET_PATH}: {e}"))?;
     listener
@@ -1412,8 +1506,9 @@ pub fn get_peer_cred(stream: &UnixStream) -> Option<PeerCred> {
 }
 
 pub fn send_control_command(cmd: &str) -> Result<String, String> {
-    let mut stream = UnixStream::connect(SOCKET_PATH)
-        .map_err(|e| format!("cannot connect to {SOCKET_PATH} (is lapmode.service running?): {e}"))?;
+    let mut stream = UnixStream::connect(SOCKET_PATH).map_err(|e| {
+        format!("cannot connect to {SOCKET_PATH} (is lapmode.service running?): {e}")
+    })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     stream
@@ -1428,8 +1523,9 @@ pub fn send_control_command(cmd: &str) -> Result<String, String> {
 }
 
 pub fn send_control_command_multiline(cmd: &str) -> Result<String, String> {
-    let mut stream = UnixStream::connect(SOCKET_PATH)
-        .map_err(|e| format!("cannot connect to {SOCKET_PATH} (is lapmode.service running?): {e}"))?;
+    let mut stream = UnixStream::connect(SOCKET_PATH).map_err(|e| {
+        format!("cannot connect to {SOCKET_PATH} (is lapmode.service running?): {e}")
+    })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     stream
@@ -1573,8 +1669,9 @@ impl InputIdleMonitor {
                 if fd >= 0 {
                     // Drain any buffered events on newly opened device
                     let mut buf = [0u8; 512];
-                    while unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) }
-                        > 0
+                    while unsafe {
+                        libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    } > 0
                     {}
                     self.fds.push((path, fd));
                 }
@@ -1611,7 +1708,8 @@ impl InputIdleMonitor {
 
         for (idx, (_, fd)) in self.fds.iter().enumerate() {
             loop {
-                let n = unsafe { libc::read(*fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                let n =
+                    unsafe { libc::read(*fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                 if n > 0 {
                     any_bytes = true;
                     continue;
@@ -1649,7 +1747,9 @@ impl InputIdleMonitor {
             }
             self.armed = true;
         }
-        if self.armed && !self.is_idle && now.duration_since(self.last_activity) >= self.idle_timeout
+        if self.armed
+            && !self.is_idle
+            && now.duration_since(self.last_activity) >= self.idle_timeout
         {
             // Final non-blocking check to avoid racing a fresh event
             if self.drain_fds() {
@@ -1896,14 +1996,18 @@ impl EventWatcher {
                 let total = n as usize;
                 while offset + hdr_size <= total {
                     let ev = unsafe {
-                        std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const libc::inotify_event)
+                        std::ptr::read_unaligned(
+                            buf.as_ptr().add(offset) as *const libc::inotify_event
+                        )
                     };
                     if ev.wd == self.tuned_wd && self.tuned_wd >= 0 {
                         tuned_changed = true;
                     } else if ev.wd == self.input_wd && self.input_wd >= 0 {
                         input_changed = true;
                     }
-                    offset = offset.saturating_add(hdr_size).saturating_add(ev.len as usize);
+                    offset = offset
+                        .saturating_add(hdr_size)
+                        .saturating_add(ev.len as usize);
                 }
             }
             if tuned_changed {
@@ -1955,7 +2059,8 @@ mod tests {
         let kp = parse_proc_stat(kthread).expect("must parse kthread");
         assert_ne!(kp.flags & PF_KTHREAD, 0);
 
-        let neg_nice = "3189 (pipewire) S 3028 3189 3189 0 -1 4194304 0 0 0 0 0 0 0 0 9 -11 4 0 555 0 0";
+        let neg_nice =
+            "3189 (pipewire) S 3028 3189 3189 0 -1 4194304 0 0 0 0 0 0 0 0 9 -11 4 0 555 0 0";
         let np = parse_proc_stat(neg_nice).expect("must parse negative nice");
         assert_eq!(np.nice, -11);
     }
@@ -2095,7 +2200,9 @@ B: KEY=17fffffffffffff ffffffffffffffff ffffffffffffffff fffffffffffffffe
         )
         .expect("gamescope session must parse");
         // Manager session with no TTY/VTNR is ignored
-        assert!(parse_systemd_session_file("UID=1000\nTYPE=unspecified\nCLASS=manager\n").is_none());
+        assert!(
+            parse_systemd_session_file("UID=1000\nTYPE=unspecified\nCLASS=manager\n").is_none()
+        );
 
         let sessions = vec![gdm, bareland, gamescope];
 

@@ -5,7 +5,9 @@ use std::mem;
 use crate::config::{Config, PowerProfile, normalize_vip_pattern};
 use crate::energy::{BatteryStatus, app_group_name, format_duration};
 use crate::linux;
-use crate::policy::{FocusTarget, ProcessClass, ProcessSnapshot, RuntimeOverlays, classify_processes};
+use crate::policy::{
+    FocusTarget, ProcessClass, ProcessSnapshot, RuntimeOverlays, classify_processes,
+};
 use crate::topology::CpuTopology;
 
 const IGNORED_TUI_APPS: &[&str] = &[
@@ -148,9 +150,9 @@ pub fn build_vip_entries(
     let mut items: Vec<VipEntry> = counts
         .into_iter()
         .map(|(pattern, (name, proc_count))| {
-            let is_focused = focused_low.as_deref().is_some_and(|f| {
-                f == pattern || f.split('.').any(|seg| seg == pattern)
-            });
+            let is_focused = focused_low
+                .as_deref()
+                .is_some_and(|f| f == pattern || f.split('.').any(|seg| seg == pattern));
             let always = vip_set.contains(&pattern);
             VipEntry {
                 name,
@@ -347,7 +349,11 @@ fn render(
             "\x1b[2mfocus-only\x1b[0m"
         };
         let procs = if item.proc_count > 0 {
-            format!(" ({} proc{})", item.proc_count, if item.proc_count == 1 { "" } else { "s" })
+            format!(
+                " ({} proc{})",
+                item.proc_count,
+                if item.proc_count == 1 { "" } else { "s" }
+            )
         } else {
             String::new()
         };
@@ -621,7 +627,10 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             .and_then(|j| extract_str(j, "bg_pool"))
             .unwrap_or_else(|| {
                 let pe = PowerProfile::parse_any(&eff_prof).unwrap_or(PowerProfile::Balanced);
-                cfg.profile_settings_for(pe, on_ac).other_cpus.as_str().to_string()
+                cfg.profile_settings_for(pe, on_ac)
+                    .other_cpus
+                    .as_str()
+                    .to_string()
             });
         let bg_cpus_str = live_json
             .as_deref()
@@ -653,7 +662,9 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             ov.focus_active = true;
             ov.user_input_idle = input_idle;
             ov.idle_media_keep = idle_media_keep;
-            if let Some(tokens) = live_json.as_deref().and_then(|j| extract_arr(j, "vip_patterns"))
+            if let Some(tokens) = live_json
+                .as_deref()
+                .and_then(|j| extract_arr(j, "vip_patterns"))
             {
                 ov.current_focus = Some(FocusTarget { pid: None, tokens });
             }
@@ -712,9 +723,13 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             && prev_ac != on_ac
         {
             let msg = if on_ac {
-                format!("\x1b[2m{ts}\x1b[0m  \x1b[1;36m⚡ POWER  \x1b[0m  AC plugged in -> BG {bg_cpus_str} @ {lpe_max_mhz} MHz")
+                format!(
+                    "\x1b[2m{ts}\x1b[0m  \x1b[1;36m⚡ POWER  \x1b[0m  AC plugged in -> BG {bg_cpus_str} @ {lpe_max_mhz} MHz"
+                )
             } else {
-                format!("\x1b[2m{ts}\x1b[0m  \x1b[1;32m🔋 POWER  \x1b[0m  On battery -> cool-lap BG {bg_cpus_str} @ {lpe_max_mhz} MHz")
+                format!(
+                    "\x1b[2m{ts}\x1b[0m  \x1b[1;32m🔋 POWER  \x1b[0m  On battery -> cool-lap BG {bg_cpus_str} @ {lpe_max_mhz} MHz"
+                )
             };
             push_event(&mut events, msg);
         }
@@ -737,11 +752,17 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             && pi != (input_idle, idle_media_keep)
         {
             let msg = if input_idle && idle_media_keep {
-                format!("\x1b[2m{ts}\x1b[0m  \x1b[1;33m▶ MEDIA  \x1b[0m  input idle, but {focused} active (GPU/audio) -> kept on P-cores")
+                format!(
+                    "\x1b[2m{ts}\x1b[0m  \x1b[1;33m▶ MEDIA  \x1b[0m  input idle, but {focused} active (GPU/audio) -> kept on P-cores"
+                )
             } else if input_idle {
-                format!("\x1b[2m{ts}\x1b[0m  \x1b[1;32m☾ IDLE   \x1b[0m  no input for 10s -> demoted {focused} to LP-E")
+                format!(
+                    "\x1b[2m{ts}\x1b[0m  \x1b[1;32m☾ IDLE   \x1b[0m  no input for 10s -> demoted {focused} to LP-E"
+                )
             } else {
-                format!("\x1b[2m{ts}\x1b[0m  \x1b[1;31m☀ ACTIVE \x1b[0m  input detected -> snapped {focused} back to P-cores")
+                format!(
+                    "\x1b[2m{ts}\x1b[0m  \x1b[1;31m☀ ACTIVE \x1b[0m  input detected -> snapped {focused} back to P-cores"
+                )
             };
             push_event(&mut events, msg);
         }
@@ -776,7 +797,9 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         if turbo_secs > 0 && prev_turbo == 0 {
             push_event(
                 &mut events,
-                format!("\x1b[2m{ts}\x1b[0m  \x1b[1;35m★ TURBO  \x1b[0m  Full Send active ({turbo_secs}s)"),
+                format!(
+                    "\x1b[2m{ts}\x1b[0m  \x1b[1;35m★ TURBO  \x1b[0m  Full Send active ({turbo_secs}s)"
+                ),
             );
         } else if turbo_secs == 0 && prev_turbo > 0 {
             push_event(
@@ -787,7 +810,23 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         prev_turbo = turbo_secs;
 
         let bat = linux::read_battery_sample();
-        let therm = linux::read_thermal_snapshot();
+        // Avoid duplicating EC fan queries when daemon STATUS already provided fan telemetry.
+        let therm = if let Some(j) = live_json.as_deref() {
+            let mut t = linux::read_temps_only();
+            t.fan_rpms = extract_u16_arr(j, "fan_rpms")
+                .unwrap_or_default()
+                .into_iter()
+                .map(u32::from)
+                .collect();
+            t.fan_level = extract_str(j, "fan_level");
+            t.fan1_level = extract_str(j, "fan1_level");
+            t.fan2_level = extract_str(j, "fan2_level");
+            t.dual_fan_available = j.contains("\"dual_fan\":true");
+            t.fan_control_enabled = j.contains("\"fan_ctrl\":true");
+            t
+        } else {
+            linux::read_thermal_snapshot()
+        };
         let bat_now_w = bat.power_now_uw as f64 / 1_000_000.0;
         let pkg_now_w = pkg_now_mw as f64 / 1000.0;
         let (now_w, using_pkg_w, p_label) = resolve_monitor_power(bat_now_w, pkg_now_w);
@@ -847,7 +886,10 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             ""
         };
         let extra = if vt_performance {
-            format!("  \x1b[1;35m[VT {}]\x1b[0m", active_vt.as_deref().unwrap_or("perf"))
+            format!(
+                "  \x1b[1;35m[VT {}]\x1b[0m",
+                active_vt.as_deref().unwrap_or("perf")
+            )
         } else if turbo_secs > 0 {
             format!("  \x1b[1;35m[FULL SEND {turbo_secs}s]\x1b[0m")
         } else if full_leases > 0 {
@@ -881,7 +923,9 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                 let to_full = if energy_full_wh > energy_now_wh {
                     format!(
                         " (~{} to full)",
-                        format_duration((((energy_full_wh - energy_now_wh) / bat_now_w) * 3600.0) as u64)
+                        format_duration(
+                            (((energy_full_wh - energy_now_wh) / bat_now_w) * 3600.0) as u64
+                        )
                     )
                 } else {
                     String::new()
@@ -904,8 +948,12 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         let pkg_s = fmt_temp(therm.pkg_temp_c, 50.0, 68.0);
         let skin_s = fmt_temp(therm.skin_temp_c, 40.0, 46.0);
         let wifi_s = fmt_temp(therm.wifi_temp_c, 52.0, 62.0);
-        let daemon_f1 = live_json.as_deref().and_then(|j| extract_str(j, "fan1_level"));
-        let daemon_f2 = live_json.as_deref().and_then(|j| extract_str(j, "fan2_level"));
+        let daemon_f1 = live_json
+            .as_deref()
+            .and_then(|j| extract_str(j, "fan1_level"));
+        let daemon_f2 = live_json
+            .as_deref()
+            .and_then(|j| extract_str(j, "fan2_level"));
         let f1_lvl = daemon_f1
             .as_deref()
             .or(therm.fan1_level.as_deref())
@@ -999,7 +1047,10 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             "\x1b[2K  Skin°C : {s_col}{s_spark:<48}\x1b[0m \x1b[1m{skin_now:4.0}°C\x1b[0m \x1b[2m{s_range}\x1b[0m"
         )?;
 
-        writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
+        writeln!(
+            out,
+            "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m"
+        )?;
 
         // Per-CPU live C0 busy% bars + clock speed (2 columns: P-cores left, E-cores right)
         if topo.is_hybrid && topo.perf_cpus.len() == topo.eff_cpus.len() {
@@ -1041,28 +1092,56 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                 let busy = cpu_busy_pct(c.id, &prev_cpu_stat, &cur_cpu_stat);
                 let cur = c.cur_freq_khz.unwrap_or(0) / 1000;
                 let bar = pct_bar(busy, 20, "\x1b[31m");
-                writeln!(out, "\x1b[2K  cpu{:<2} {bar} {:>3.0}% {:>4} MHz", c.id, busy, cur)?;
+                writeln!(
+                    out,
+                    "\x1b[2K  cpu{:<2} {bar} {:>3.0}% {:>4} MHz",
+                    c.id, busy, cur
+                )?;
             }
         }
         prev_cpu_stat = cur_cpu_stat;
 
-        writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
+        writeln!(
+            out,
+            "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m"
+        )?;
 
         let vip_list: Vec<String> = boosted_apps
             .iter()
-            .map(|(k, v)| if *v > 1 { format!("{k}({v})") } else { k.clone() })
+            .map(|(k, v)| {
+                if *v > 1 {
+                    format!("{k}({v})")
+                } else {
+                    k.clone()
+                }
+            })
             .collect();
         let bg_list: Vec<String> = bg_apps
             .iter()
-            .map(|(k, v)| if *v > 1 { format!("{k}({v})") } else { k.clone() })
+            .map(|(k, v)| {
+                if *v > 1 {
+                    format!("{k}({v})")
+                } else {
+                    k.clone()
+                }
+            })
             .collect();
         let (vip_line, bg_line) = format_monitor_apps_lines(is_full_send, &vip_list, &bg_list);
         writeln!(out, "\x1b[2K  \x1b[1;31m▲ P-CORE APPS :\x1b[0m {vip_line}")?;
         writeln!(out, "\x1b[2K  \x1b[1;32m▼ LP-E APPS   :\x1b[0m {bg_line}")?;
-        writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
-        writeln!(out, "\x1b[2K  \x1b[1mLIVE TRANSITIONS\x1b[0m  \x1b[2m(switch windows or use hotkeys below)\x1b[0m")?;
+        writeln!(
+            out,
+            "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m"
+        )?;
+        writeln!(
+            out,
+            "\x1b[2K  \x1b[1mLIVE TRANSITIONS\x1b[0m  \x1b[2m(switch windows or use hotkeys below)\x1b[0m"
+        )?;
         if events.is_empty() {
-            writeln!(out, "\x1b[2K  \x1b[2m(waiting for focus, app, or tuning changes...)\x1b[0m")?;
+            writeln!(
+                out,
+                "\x1b[2K  \x1b[2m(waiting for focus, app, or tuning changes...)\x1b[0m"
+            )?;
             for _ in 0..5 {
                 writeln!(out, "\x1b[2K")?;
             }
@@ -1075,7 +1154,10 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                 }
             }
         }
-        writeln!(out, "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m")?;
+        writeln!(
+            out,
+            "\x1b[2K\x1b[2m──────────────────────────────────────────────────────────────────────────────\x1b[0m"
+        )?;
         writeln!(
             out,
             "\x1b[2K  \x1b[1;36m[1]\x1b[0m Eco  \x1b[1;32m[2]\x1b[0m Bal  \x1b[1;31m[3]\x1b[0m Perf  |  \x1b[1;33m[t]\x1b[0m Turbo  \x1b[1;33m[b]\x1b[0m BG cores  \x1b[1;33m[f]\x1b[0m LP-E MHz  \x1b[1;35m[s]\x1b[0m 5m Send"
@@ -1100,13 +1182,19 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                 b'q' | b'Q' | 3 | 27 => break,
                 b'c' | b'C' => events.clear(),
                 b'1' => {
-                    acted = Some(send_tui_cmd("PROFILE power-saver", "Mode -> Power Saver (Eco)"));
+                    acted = Some(send_tui_cmd(
+                        "PROFILE power-saver",
+                        "Mode -> Power Saver (Eco)",
+                    ));
                 }
                 b'2' => {
                     acted = Some(send_tui_cmd("PROFILE balanced", "Mode -> Balanced"));
                 }
                 b'3' => {
-                    acted = Some(send_tui_cmd("PROFILE performance", "Mode -> Performance (Full Send)"));
+                    acted = Some(send_tui_cmd(
+                        "PROFILE performance",
+                        "Mode -> Performance (Full Send)",
+                    ));
                 }
                 b'b' | b'B' => {
                     let next = match bg_pool_str.as_str() {
@@ -1146,26 +1234,42 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                 }
                 b'6' => {
                     let next = step_fan_level(f1_lvl, -1);
-                    acted = Some(send_fan_cmd(&format!("FAN f1 {next}"), &format!("Fan 1 -> {next} (Fan 2: {f2_lvl})")));
+                    acted = Some(send_fan_cmd(
+                        &format!("FAN f1 {next}"),
+                        &format!("Fan 1 -> {next} (Fan 2: {f2_lvl})"),
+                    ));
                 }
                 b'7' => {
                     let next = step_fan_level(f1_lvl, 1);
-                    acted = Some(send_fan_cmd(&format!("FAN f1 {next}"), &format!("Fan 1 -> {next} (Fan 2: {f2_lvl})")));
+                    acted = Some(send_fan_cmd(
+                        &format!("FAN f1 {next}"),
+                        &format!("Fan 1 -> {next} (Fan 2: {f2_lvl})"),
+                    ));
                 }
                 b'8' => {
                     let next = step_fan_level(f2_lvl, -1);
-                    acted = Some(send_fan_cmd(&format!("FAN f2 {next}"), &format!("Fan 2 -> {next} (Fan 1: {f1_lvl})")));
+                    acted = Some(send_fan_cmd(
+                        &format!("FAN f2 {next}"),
+                        &format!("Fan 2 -> {next} (Fan 1: {f1_lvl})"),
+                    ));
                 }
                 b'9' => {
                     let next = step_fan_level(f2_lvl, 1);
-                    acted = Some(send_fan_cmd(&format!("FAN f2 {next}"), &format!("Fan 2 -> {next} (Fan 1: {f1_lvl})")));
+                    acted = Some(send_fan_cmd(
+                        &format!("FAN f2 {next}"),
+                        &format!("Fan 2 -> {next} (Fan 1: {f1_lvl})"),
+                    ));
                 }
                 b'0' => {
                     acted = Some(send_fan_cmd("FAN auto auto", "Fans -> Auto (EC firmware)"));
                 }
                 b't' | b'T' => {
                     let turn_off = no_turbo == Some(false);
-                    let cmd = if turn_off { "TURBO_BOOST off" } else { "TURBO_BOOST on" };
+                    let cmd = if turn_off {
+                        "TURBO_BOOST off"
+                    } else {
+                        "TURBO_BOOST on"
+                    };
                     let lbl = if turn_off {
                         "CPU Turbo Boost -> OFF (stays in current mode)"
                     } else {
@@ -1174,7 +1278,11 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                     acted = Some(send_tui_cmd(cmd, lbl));
                 }
                 b's' | b'S' => {
-                    let cmd = if turbo_secs > 0 { "TURBO 0" } else { "TURBO 300" };
+                    let cmd = if turbo_secs > 0 {
+                        "TURBO 0"
+                    } else {
+                        "TURBO 300"
+                    };
                     let lbl = if turbo_secs > 0 {
                         "5m Full Send OFF"
                     } else {
@@ -1183,7 +1291,10 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                     acted = Some(send_tui_cmd(cmd, lbl));
                 }
                 b'r' | b'R' => {
-                    acted = Some(send_tui_cmd("RESET_TUNING", "Reset BG pool, LP-E cap & fan to defaults"));
+                    acted = Some(send_tui_cmd(
+                        "RESET_TUNING",
+                        "Reset BG pool, LP-E cap & fan to defaults",
+                    ));
                 }
                 _ => {}
             }
@@ -1219,7 +1330,11 @@ fn format_monitor_apps_lines(
     bg_list: &[String],
 ) -> (String, String) {
     let vip_line = if is_full_send {
-        format!("ALL ({}) -> {}", vip_list.len(), truncate_join(vip_list, 48))
+        format!(
+            "ALL ({}) -> {}",
+            vip_list.len(),
+            truncate_join(vip_list, 48)
+        )
     } else if vip_list.is_empty() {
         "(idle compositor only)".to_string()
     } else {
@@ -1381,11 +1496,28 @@ mod tests {
             mk(1, "firefox", "0::/user.slice/user-1000.slice/ff.scope"),
             mk(2, "firefox", "0::/user.slice/user-1000.slice/ff.scope"),
             mk(3, "zsh", "0::/user.slice/user-1000.slice/term.scope"),
-            mk(4, "bwrap", "0::/user.slice/user-1000.slice/app-flatpak-org.telegram.desktop-1.scope"),
-            mk(5, "Telegram", "0::/user.slice/user-1000.slice/app-flatpak-org.telegram.desktop-1.scope"),
-            mk(6, "gsd-keyboard", "0::/user.slice/user-1000.slice/gsd.scope"),
+            mk(
+                4,
+                "bwrap",
+                "0::/user.slice/user-1000.slice/app-flatpak-org.telegram.desktop-1.scope",
+            ),
+            mk(
+                5,
+                "Telegram",
+                "0::/user.slice/user-1000.slice/app-flatpak-org.telegram.desktop-1.scope",
+            ),
+            mk(
+                6,
+                "gsd-keyboard",
+                "0::/user.slice/user-1000.slice/gsd.scope",
+            ),
         ];
-        let entries = build_vip_entries(&procs, &cfg, &["firefox".into()], Some("org.telegram.desktop"));
+        let entries = build_vip_entries(
+            &procs,
+            &cfg,
+            &["firefox".into()],
+            Some("org.telegram.desktop"),
+        );
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].pattern, "firefox");
         assert!(entries[0].always_vip);
@@ -1477,15 +1609,24 @@ mod tests {
     #[test]
     fn status_json_extractors_parse_live_daemon_payload() {
         let json = r#"{"base_profile":"balanced","effective_profile":"balanced","on_ac":true,"pkg_mw":4820,"pkg_now_mw":6150,"bat_status":"AC (Not charging)","fan1_level":"0","fan2_level":"1","bg_pool":"e","bg_cpus":"4-7","lpe_max_mhz":2400,"hist_step_secs":10,"hist_power_dw":[52,61,74],"hist_pkg_c":[46,48,50],"vip_patterns":["dev.kukka.kukka","kukka"]}"#;
-        assert_eq!(extract_str(json, "effective_profile").as_deref(), Some("balanced"));
-        assert_eq!(extract_str(json, "bat_status").as_deref(), Some("AC (Not charging)"));
+        assert_eq!(
+            extract_str(json, "effective_profile").as_deref(),
+            Some("balanced")
+        );
+        assert_eq!(
+            extract_str(json, "bat_status").as_deref(),
+            Some("AC (Not charging)")
+        );
         assert_eq!(extract_str(json, "fan1_level").as_deref(), Some("0"));
         assert_eq!(extract_str(json, "fan2_level").as_deref(), Some("1"));
         assert_eq!(extract_str(json, "bg_cpus").as_deref(), Some("4-7"));
         assert_eq!(extract_u64(json, "pkg_now_mw"), Some(6150));
         assert_eq!(extract_u64(json, "lpe_max_mhz"), Some(2400));
         assert_eq!(extract_u64(json, "hist_step_secs"), Some(10));
-        assert_eq!(extract_u16_arr(json, "hist_power_dw"), Some(vec![52, 61, 74]));
+        assert_eq!(
+            extract_u16_arr(json, "hist_power_dw"),
+            Some(vec![52, 61, 74])
+        );
         assert_eq!(extract_u16_arr(json, "hist_pkg_c"), Some(vec![46, 48, 50]));
         assert_eq!(
             extract_arr(json, "vip_patterns"),

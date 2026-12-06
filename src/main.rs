@@ -20,7 +20,9 @@ use energy::{
     BatteryStatus, EnergyTracker, TelemetryHistory, app_group_name, format_duration, rapl_delta_uj,
 };
 use linux::{EventWatcher, InputIdleMonitor, ProcScanCache, WakeEvent};
-use policy::{FocusTarget, PolicyState, ProcessClass, RuntimeOverlays, ThreadKey, classify_processes};
+use policy::{
+    FocusTarget, PolicyState, ProcessClass, RuntimeOverlays, ThreadKey, classify_processes,
+};
 use topology::{CpuPool, CpuTopology, format_cpu_list};
 
 const DEFAULT_CONFIG_PATH: &str = "/etc/lapmode/config.toml";
@@ -64,7 +66,9 @@ fn main() {
         "vip" => run_vip(&args[2..]),
         "focus" => run_focus_cmd(&args[2..]),
         other => {
-            eprintln!("lapmode: unknown command '{other}' (use `lapmode -- <cmd>` to boost a command)");
+            eprintln!(
+                "lapmode: unknown command '{other}' (use `lapmode -- <cmd>` to boost a command)"
+            );
             print_usage();
             process::exit(2);
         }
@@ -94,16 +98,36 @@ fn print_usage() {
     println!();
     println!("Usage:");
     println!("  lapmode -- <CMD...>                      Run a command at full speed (zero sudo)");
-    println!("  lapmode --full -- <CMD...>               Run a command with all-core Full Send lease");
-    println!("  lapmode turbo <DURATION|off>             Temporary Full Send across all cores (e.g. 5m, off)");
-    println!("  lapmode status [--config PATH]           Show active profile, focus target, battery, CPU MHz & EPP");
-    println!("  lapmode monitor [--config PATH]          Live colorful dashboard of core MHz, power, and transitions");
-    println!("  lapmode energy                           Show battery ETA, RAPL power breakdown, and top app consumers");
-    println!("  lapmode vip                              Interactive arrow-key picker for always-VIP apps");
-    println!("  lapmode check  [--config PATH]           Show per-process classification, CPU affinity, uclamp");
-    println!("  lapmode vip [list|add|remove] [--save]   Manage optional always-VIP background exceptions");
-    println!("  lapmode focus <PID> [TOKENS...]          Report focused window to daemon (for compositor hooks)");
-    println!("  lapmode daemon [--config PATH]           Run steering daemon (typically via lapmode.service)");
+    println!(
+        "  lapmode --full -- <CMD...>               Run a command with all-core Full Send lease"
+    );
+    println!(
+        "  lapmode turbo <DURATION|off>             Temporary Full Send across all cores (e.g. 5m, off)"
+    );
+    println!(
+        "  lapmode status [--config PATH]           Show active profile, focus target, battery, CPU MHz & EPP"
+    );
+    println!(
+        "  lapmode monitor [--config PATH]          Live colorful dashboard of core MHz, power, and transitions"
+    );
+    println!(
+        "  lapmode energy                           Show battery ETA, RAPL power breakdown, and top app consumers"
+    );
+    println!(
+        "  lapmode vip                              Interactive arrow-key picker for always-VIP apps"
+    );
+    println!(
+        "  lapmode check  [--config PATH]           Show per-process classification, CPU affinity, uclamp"
+    );
+    println!(
+        "  lapmode vip [list|add|remove] [--save]   Manage optional always-VIP background exceptions"
+    );
+    println!(
+        "  lapmode focus <PID> [TOKENS...]          Report focused window to daemon (for compositor hooks)"
+    );
+    println!(
+        "  lapmode daemon [--config PATH]           Run steering daemon (typically via lapmode.service)"
+    );
 }
 
 fn override_path_for(config_path: &str) -> PathBuf {
@@ -311,9 +335,7 @@ fn run_vip(args: &[String]) {
     match sub {
         "list" => {
             let live_json = linux::send_control_command("STATUS").ok();
-            if want_json
-                && let Some(json) = live_json
-            {
+            if want_json && let Some(json) = live_json {
                 println!("{json}");
                 return;
             }
@@ -341,7 +363,9 @@ fn run_vip(args: &[String]) {
                     focused.as_deref().unwrap_or("none")
                 );
             } else {
-                println!("Focus mode     : fallback (using fallback_vip until focus bridge connects)");
+                println!(
+                    "Focus mode     : fallback (using fallback_vip until focus bridge connects)"
+                );
             }
             println!();
             if always_vip.is_empty() {
@@ -435,15 +459,11 @@ fn run_energy() {
             let bat = linux::read_battery_sample();
             let rapl = linux::read_rapl_sample();
             let mut tracker = EnergyTracker::default();
-            tracker.record_sample(
-                linux::unix_now_secs(),
-                bat,
-                rapl,
-                &[],
-                &HashMap::new(),
-            );
+            tracker.record_sample(linux::unix_now_secs(), bat, rapl, &[], &HashMap::new());
             print!("{}", tracker.format_report(linux::unix_now_secs()));
-            println!("(lapmode.service offline: per-app RAPL attribution requires the running daemon)");
+            println!(
+                "(lapmode.service offline: per-app RAPL attribution requires the running daemon)"
+            );
         }
     }
 }
@@ -477,7 +497,11 @@ fn run_status(config_path: &str) {
     let vt_performance = live_info
         .as_deref()
         .map(|j| j.contains("\"vt_performance\":true"))
-        .unwrap_or_else(|| active_vt.as_deref().is_some_and(|v| cfg.is_performance_vt(v)));
+        .unwrap_or_else(|| {
+            active_vt
+                .as_deref()
+                .is_some_and(|v| cfg.is_performance_vt(v))
+        });
     let vt_focus_active = live_info
         .as_deref()
         .map(|j| j.contains("\"vt_focus\":true"))
@@ -547,10 +571,7 @@ fn run_status(config_path: &str) {
             reasons.join(", ")
         );
     } else if effective_profile == PowerProfile::Balanced && on_ac {
-        println!(
-            "Active profile : balanced (AC++, tuned: {})",
-            raw_profile
-        );
+        println!("Active profile : balanced (AC++, tuned: {})", raw_profile);
     } else {
         println!(
             "Active profile : {} (tuned: {})",
@@ -578,7 +599,8 @@ fn run_status(config_path: &str) {
                 focused.as_deref().unwrap_or("none")
             )
         } else {
-            "fallback list (enable GNOME focus bridge for automatic focus-follows-power)".to_string()
+            "fallback list (enable GNOME focus bridge for automatic focus-follows-power)"
+                .to_string()
         }
     );
     if !cfg.performance_vts.is_empty() {
@@ -625,7 +647,11 @@ fn run_status(config_path: &str) {
     }
     println!(
         "CPU topology   : {} (P-cores: {}, E/LP-E cores: {})",
-        if topo.is_hybrid { "hybrid" } else { "symmetric" },
+        if topo.is_hybrid {
+            "hybrid"
+        } else {
+            "symmetric"
+        },
         format_cpu_list(&topo.perf_cpus),
         format_cpu_list(&topo.eff_cpus)
     );
@@ -659,7 +685,10 @@ fn run_status(config_path: &str) {
         let cur_mhz = c.cur_freq_khz.map(|k| k / 1000).unwrap_or(0);
         let max_mhz = c.max_freq_khz.map(|k| k / 1000).unwrap_or(0);
         let epp = c.epp.as_deref().unwrap_or("-");
-        println!("  cpu{:<2} [{kind}]  {cur_mhz:>4} / {max_mhz:<4} MHz   epp={epp}", c.id);
+        println!(
+            "  cpu{:<2} [{kind}]  {cur_mhz:>4} / {max_mhz:<4} MHz   epp={epp}",
+            c.id
+        );
     }
 
     let procs = linux::scan_processes();
@@ -693,7 +722,13 @@ fn run_status(config_path: &str) {
     if !vip_groups.is_empty() {
         let list: Vec<String> = vip_groups
             .iter()
-            .map(|(k, v)| if *v > 1 { format!("{k}({v})") } else { k.clone() })
+            .map(|(k, v)| {
+                if *v > 1 {
+                    format!("{k}({v})")
+                } else {
+                    k.clone()
+                }
+            })
             .collect();
         println!("Boosted apps   : {}", list.join(", "));
     }
@@ -703,7 +738,13 @@ fn run_status(config_path: &str) {
         let list: Vec<String> = top
             .into_iter()
             .take(10)
-            .map(|(k, v)| if *v > 1 { format!("{k}({v})") } else { k.clone() })
+            .map(|(k, v)| {
+                if *v > 1 {
+                    format!("{k}({v})")
+                } else {
+                    k.clone()
+                }
+            })
             .collect();
         println!("Top BG apps    : {}", list.join(", "));
     }
@@ -1303,7 +1344,10 @@ fn handle_client(
             );
             let (hist_p, hist_t, hist_s) = ctx.telemetry.snapshot();
             let join_u16 = |v: &[u16]| -> String {
-                v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")
+                v.iter()
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
             };
             let bg_pool = overlays.effective_other_cpus(eff, on_ac, cfg);
             let bg_cpus = format_cpu_list(topo.cpus_for_pool(bg_pool));
@@ -1367,10 +1411,7 @@ fn handle_client(
             // Ignore INPUT IDLE/ACTIVE from a compositor sitting on an inactive background VT
             // (for example GNOME Shell on tty2 timing out while the user is active on tty3/tty10).
             let peer_vt = linux::resolve_peer_vt(peer.pid, peer.uid);
-            if peer_vt.is_some()
-                && overlays.active_vt.is_some()
-                && peer_vt != overlays.active_vt
-            {
+            if peer_vt.is_some() && overlays.active_vt.is_some() && peer_vt != overlays.active_vt {
                 let _ = writeln!(stream, "OK");
                 return;
             }
@@ -1388,7 +1429,10 @@ fn handle_client(
             let _ = stream.write_all(report.as_bytes());
         }
         "FOCUS" => {
-            let raw_pid = parts.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+            let raw_pid = parts
+                .get(1)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
             let pid = if raw_pid > 2 && linux::peer_owns_pid(peer.uid, raw_pid) {
                 Some(raw_pid)
             } else {
@@ -1401,11 +1445,10 @@ fn handle_client(
                 }
             }
             let target = FocusTarget { pid, tokens };
-            let peer_vt = linux::resolve_peer_vt(peer.pid, peer.uid)
-                .or_else(|| overlays.active_vt.clone());
-            let from_background_vt = peer_vt.is_some()
-                && overlays.active_vt.is_some()
-                && peer_vt != overlays.active_vt;
+            let peer_vt =
+                linux::resolve_peer_vt(peer.pid, peer.uid).or_else(|| overlays.active_vt.clone());
+            let from_background_vt =
+                peer_vt.is_some() && overlays.active_vt.is_some() && peer_vt != overlays.active_vt;
             overlays.register_focus_bridge_vt(peer_vt, cfg);
             let prev_idle = overlays.user_input_idle;
             let prev_media = overlays.idle_media_keep;
@@ -1757,7 +1800,7 @@ fn reconcile_once(
     // Thermal safety watchdog: if a manual fan override is active and CPU package hits >=75C,
     // immediately hand fan control back to EC auto to prevent overheating.
     if ctx.manual_fan_override {
-        let therm = linux::read_thermal_snapshot();
+        let therm = linux::read_temps_only();
         if therm.pkg_temp_c.is_some_and(|c| c >= 75.0) {
             eprintln!(
                 "lapmode: thermal safety triggered (pkg={:.1}C >= 75C), restoring fans to auto",
@@ -1873,9 +1916,10 @@ fn reconcile_once(
             ctx.last_rapl_pkg_max_uj = rapl.package_max_uj;
             ctx.last_rapl_ts = Some(now);
         }
-        ctx.energy.record_sample(unix_ts, bat, rapl, &procs, &classes);
-        // Keep 8-minute rolling sparkline history warm in the background
-        let therm_bg = linux::read_thermal_snapshot();
+        ctx.energy
+            .record_sample(unix_ts, bat, rapl, &procs, &classes);
+        // Keep 8-minute rolling sparkline history warm in the background (zero-EC temps only)
+        let therm_bg = linux::read_temps_only();
         let bat_w = bat.power_now_uw as f64 / 1_000_000.0;
         let bg_w = if bat_w > 0.1 {
             Some(bat_w)
@@ -1884,7 +1928,8 @@ fn reconcile_once(
         } else {
             None
         };
-        ctx.telemetry.push(unix_ts, bg_w, therm_bg.pkg_temp_c, therm_bg.skin_temp_c);
+        ctx.telemetry
+            .push(unix_ts, bg_w, therm_bg.pkg_temp_c, therm_bg.skin_temp_c);
         ctx.last_energy_ts = unix_ts;
         if now.duration_since(ctx.last_history_save) >= Duration::from_secs(120) {
             save_energy_history(&ctx.energy);
