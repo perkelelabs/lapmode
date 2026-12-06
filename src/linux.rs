@@ -366,22 +366,59 @@ pub fn write_platform_profile(desired: &str) -> bool {
     write_sysfs_if_changed(path, desired)
 }
 
+fn read_profile_file_with_mtime(path: &str) -> Option<(String, Option<SystemTime>)> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut content = String::new();
+    file.read_to_string(&mut content).ok()?;
+    let mtime = file.metadata().ok().and_then(|m| m.modified().ok());
+    Some((content, mtime))
+}
+
+/// Resolve the active power profile from TuneD's `/etc/tuned/active_profile` and
+/// `tuned-ppd`'s `/etc/tuned/ppd_base_profile`.
+///
+/// TuneD writes `active_profile` on every actual profile switch (including `HoldProfile`
+/// holds, AC/DC switches, and `tuned-adm`), whereas `tuned-ppd` writes `ppd_base_profile`
+/// ~10-20 ms before TuneD's worker thread flushes `active_profile` on explicit user changes.
+/// Prefer `ppd_base_profile` only when it is strictly newer than `active_profile`; otherwise
+/// trust `active_profile` as ground truth so holds and `tuned-ppd` races cannot leave
+/// `lapmode` stuck on a stale `ppd_base_profile`.
+pub fn resolve_active_profile(
+    active: Option<(&str, Option<SystemTime>)>,
+    ppd_base: Option<(&str, Option<SystemTime>)>,
+) -> (PowerProfile, String) {
+    let parsed_active = active.and_then(|(raw, mtime)| {
+        let trimmed = raw.trim();
+        PowerProfile::parse_any(trimmed).map(|p| (p, trimmed.to_string(), mtime))
+    });
+    let parsed_ppd = ppd_base.and_then(|(raw, mtime)| {
+        let trimmed = raw.trim();
+        PowerProfile::parse_any(trimmed).map(|p| (p, trimmed.to_string(), mtime))
+    });
+
+    match (parsed_active, parsed_ppd) {
+        (Some((ap, araw, am)), Some((pp, praw, pm))) => {
+            if let (Some(am), Some(pm)) = (am, pm)
+                && pm > am
+            {
+                (pp, praw)
+            } else {
+                (ap, araw)
+            }
+        }
+        (Some((ap, araw, _)), None) => (ap, araw),
+        (None, Some((pp, praw, _))) => (pp, praw),
+        (None, None) => (PowerProfile::Balanced, "balanced (fallback)".to_string()),
+    }
+}
+
 pub fn read_active_profile() -> (PowerProfile, String) {
-    // tuned-ppd writes /etc/tuned/ppd_base_profile on every GNOME Power Mode change,
-    // whereas /etc/tuned/active_profile may stay stale when tuned-ppd switches profiles.
-    if let Ok(ppd) = fs::read_to_string("/etc/tuned/ppd_base_profile") {
-        let trimmed = ppd.trim().to_string();
-        if let Some(p) = PowerProfile::parse_any(&trimmed) {
-            return (p, trimmed);
-        }
-    }
-    if let Ok(active) = fs::read_to_string("/etc/tuned/active_profile") {
-        let trimmed = active.trim().to_string();
-        if let Some(p) = PowerProfile::parse_any(&trimmed) {
-            return (p, trimmed);
-        }
-    }
-    (PowerProfile::Balanced, "balanced (fallback)".to_string())
+    let active = read_profile_file_with_mtime("/etc/tuned/active_profile");
+    let ppd = read_profile_file_with_mtime("/etc/tuned/ppd_base_profile");
+    resolve_active_profile(
+        active.as_ref().map(|(s, m)| (s.as_str(), *m)),
+        ppd.as_ref().map(|(s, m)| (s.as_str(), *m)),
+    )
 }
 
 pub fn apply_sysfs(desired: &DesiredSysfs) -> usize {
@@ -2228,6 +2265,90 @@ B: KEY=17fffffffffffff ffffffffffffffff ffffffffffffffff fffffffffffffffe
             )
             .as_deref(),
             Some("tty3")
+        );
+    }
+
+    #[test]
+    fn resolves_active_profile_without_getting_stuck_on_stale_ppd_base() {
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t1 = t0 + Duration::from_millis(15);
+        let t2 = t0 + Duration::from_millis(200);
+
+        // Split-brain race (ppd_base_profile stale at power-saver, TuneD applied lapmode-balanced later):
+        // must trust newer active_profile and NOT stay stuck in Eco mode.
+        assert_eq!(
+            resolve_active_profile(
+                Some(("lapmode-balanced\n", Some(t2))),
+                Some(("power-saver\n", Some(t0))),
+            ),
+            (PowerProfile::Balanced, "lapmode-balanced".to_string())
+        );
+
+        // HoldProfile (e.g. power-saver hold): active_profile updated while ppd_base_profile stays balanced.
+        assert_eq!(
+            resolve_active_profile(
+                Some(("lapmode-powersave\n", Some(t2))),
+                Some(("balanced\n", Some(t0))),
+            ),
+            (PowerProfile::PowerSaver, "lapmode-powersave".to_string())
+        );
+
+        // Explicit GNOME / busctl switch: during the ~15ms window after tuned-ppd writes
+        // ppd_base_profile and before TuneD's worker thread flushes active_profile,
+        // ppd_base_profile is strictly newer and wins immediately.
+        assert_eq!(
+            resolve_active_profile(
+                Some(("lapmode-balanced\n", Some(t0))),
+                Some(("performance\n", Some(t1))),
+            ),
+            (PowerProfile::Performance, "performance".to_string())
+        );
+
+        // Once TuneD flushes active_profile, active_profile is newer and reports the TuneD name.
+        assert_eq!(
+            resolve_active_profile(
+                Some(("lapmode-performance\n", Some(t2))),
+                Some(("performance\n", Some(t1))),
+            ),
+            (PowerProfile::Performance, "lapmode-performance".to_string())
+        );
+
+        // Equal mtime or missing mtime: tie-break in favor of active_profile.
+        assert_eq!(
+            resolve_active_profile(
+                Some(("lapmode-balanced-battery\n", Some(t1))),
+                Some(("power-saver\n", Some(t1))),
+            ),
+            (
+                PowerProfile::Balanced,
+                "lapmode-balanced-battery".to_string()
+            )
+        );
+        assert_eq!(
+            resolve_active_profile(
+                Some(("lapmode-balanced\n", None)),
+                Some(("power-saver\n", None)),
+            ),
+            (PowerProfile::Balanced, "lapmode-balanced".to_string())
+        );
+
+        // Transient empty or unrecognized custom active_profile falls back to ppd_base_profile.
+        assert_eq!(
+            resolve_active_profile(Some(("", Some(t2))), Some(("performance\n", Some(t0)))),
+            (PowerProfile::Performance, "performance".to_string())
+        );
+        assert_eq!(
+            resolve_active_profile(
+                Some(("virtual-guest\n", Some(t2))),
+                Some(("balanced\n", Some(t0))),
+            ),
+            (PowerProfile::Balanced, "balanced".to_string())
+        );
+
+        // Both missing -> balanced fallback.
+        assert_eq!(
+            resolve_active_profile(None, None),
+            (PowerProfile::Balanced, "balanced (fallback)".to_string())
         );
     }
 }
