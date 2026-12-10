@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{PowerProfile, normalize_vt_name};
 use crate::energy::{BatterySample, BatteryStatus, RaplSample};
-use crate::policy::{DesiredSysfs, ProcessSnapshot, ThreadKey, ThreadTarget, VtSessionInfo};
+use crate::policy::{DesiredSysfs, PpdHold, ProcessSnapshot, ThreadKey, ThreadTarget, VtSessionInfo};
 use crate::topology::{CpuInfo, CpuTopology};
 
 pub const SOCKET_DIR: &str = "/run/lapmode";
@@ -419,6 +419,12 @@ pub fn read_active_profile() -> (PowerProfile, String) {
         active.as_ref().map(|(s, m)| (s.as_str(), *m)),
         ppd.as_ref().map(|(s, m)| (s.as_str(), *m)),
     )
+}
+
+/// Read `tuned-ppd`'s persisted base profile from `/etc/tuned/ppd_base_profile`.
+pub fn read_ppd_base_profile() -> Option<PowerProfile> {
+    let raw = fs::read_to_string("/etc/tuned/ppd_base_profile").ok()?;
+    PowerProfile::parse_any(raw.trim())
 }
 
 pub fn apply_sysfs(desired: &DesiredSysfs) -> usize {
@@ -917,6 +923,7 @@ pub fn set_single_fan_level(fan_idx: u8, level: &str) -> Result<(), String> {
 pub fn set_ppd_profile(profile: PowerProfile) -> Result<(), String> {
     let status = std::process::Command::new("busctl")
         .args([
+            "--timeout=5",
             "set-property",
             "org.freedesktop.UPower.PowerProfiles",
             "/org/freedesktop/UPower/PowerProfiles",
@@ -932,6 +939,332 @@ pub fn set_ppd_profile(profile: PowerProfile) -> Result<(), String> {
     } else {
         Err(format!("busctl exited with {status}"))
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Number,
+    Str(String),
+    Array(Vec<JsonVal>),
+    Object(Vec<(String, JsonVal)>),
+}
+
+struct JsonCursor<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self {
+            src: raw,
+            bytes: raw.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_root(raw: &str) -> Option<JsonVal> {
+        let mut cur = JsonCursor::new(raw);
+        let val = cur.parse_value(0)?;
+        cur.skip_ws();
+        if cur.pos != cur.bytes.len() {
+            return None;
+        }
+        Some(val)
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<JsonVal> {
+        if depth > 32 {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => self.parse_string().map(JsonVal::Str),
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b't' => self.consume_lit(b"true").then_some(JsonVal::Bool(true)),
+            b'f' => self.consume_lit(b"false").then_some(JsonVal::Bool(false)),
+            b'n' => self.consume_lit(b"null").then_some(JsonVal::Null),
+            b'-' | b'0'..=b'9' => self.parse_number().then_some(JsonVal::Number),
+            _ => None,
+        }
+    }
+
+    fn consume_lit(&mut self, lit: &[u8]) -> bool {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_number(&mut self) -> bool {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return false,
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return false;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return false;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        self.pos > start
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let slice = self.bytes.get(self.pos..self.pos + 4)?;
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let s = std::str::from_utf8(slice).ok()?;
+        let v = u16::from_str_radix(s, 16).ok()?;
+        self.pos += 4;
+        Some(v)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let b = *self.bytes.get(self.pos)?;
+            if b == b'"' {
+                self.pos += 1;
+                return Some(out);
+            }
+            if b < 0x20 {
+                return None;
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self.bytes.get(self.pos)?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return None;
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            let cp = 0x10000
+                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            out.push(char::from_u32(cp)?);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return None;
+                        } else {
+                            out.push(char::from_u32(code as u32)?);
+                        }
+                    }
+                    _ => return None,
+                }
+            } else {
+                let ch = self.src[self.pos..].chars().next()?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<JsonVal> {
+        if self.peek() != Some(b'[') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(JsonVal::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b']' => {
+                    self.pos += 1;
+                    return Some(JsonVal::Array(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<JsonVal> {
+        if self.peek() != Some(b'{') {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        let mut entries = Vec::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(JsonVal::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return None;
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Some(JsonVal::Object(entries));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn json_obj_get<'a>(entries: &'a [(String, JsonVal)], key: &str) -> Option<&'a JsonVal> {
+    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn extract_dbus_string_variant(val: &JsonVal) -> Option<&str> {
+    let JsonVal::Object(entries) = val else {
+        return None;
+    };
+    let JsonVal::Str(ty) = json_obj_get(entries, "type")? else {
+        return None;
+    };
+    if ty != "s" {
+        return None;
+    }
+    let JsonVal::Str(data) = json_obj_get(entries, "data")? else {
+        return None;
+    };
+    Some(data.as_str())
+}
+
+/// Parse `busctl --json=short get-property ... ActiveProfileHolds` JSON output.
+/// Returns `None` on malformed or incomplete hold objects so callers fail closed.
+pub fn parse_ppd_holds_json(raw: &str) -> Option<Vec<PpdHold>> {
+    if raw.len() > 64 * 1024 {
+        return None;
+    }
+    let JsonVal::Object(root) = JsonCursor::parse_root(raw)? else {
+        return None;
+    };
+    let JsonVal::Str(root_type) = json_obj_get(&root, "type")? else {
+        return None;
+    };
+    if root_type != "aa{sv}" {
+        return None;
+    }
+    let JsonVal::Array(items) = json_obj_get(&root, "data")? else {
+        return None;
+    };
+    let mut holds = Vec::with_capacity(items.len());
+    for item in items {
+        let JsonVal::Object(entries) = item else {
+            return None;
+        };
+        let app_id = json_obj_get(entries, "ApplicationId")
+            .and_then(extract_dbus_string_variant)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let profile = json_obj_get(entries, "Profile")
+            .and_then(extract_dbus_string_variant)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let reason = json_obj_get(entries, "Reason")
+            .and_then(extract_dbus_string_variant)
+            .unwrap_or("")
+            .to_string();
+        holds.push(PpdHold {
+            app_id,
+            profile,
+            reason,
+        });
+    }
+    Some(holds)
+}
+
+/// Query active PPD profile holds from `tuned-ppd` / `power-profiles-daemon` via `busctl`.
+pub fn read_ppd_holds() -> Option<Vec<PpdHold>> {
+    let output = std::process::Command::new("busctl")
+        .args([
+            "--timeout=3",
+            "--json=short",
+            "get-property",
+            "org.freedesktop.UPower.PowerProfiles",
+            "/org/freedesktop/UPower/PowerProfiles",
+            "org.freedesktop.UPower.PowerProfiles",
+            "ActiveProfileHolds",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    parse_ppd_holds_json(stdout)
 }
 
 /// Returns true when mains/AC power is connected (or on a desktop with no battery).
@@ -1180,7 +1513,10 @@ pub fn is_audio_playing() -> bool {
 /// Return `/dev/pts/<minor>` numbers that received keyboard input (`atime`) within `max_age_secs`.
 /// Only returns the most recently typed-in PTY (plus any tied within 1 second) so background tabs
 /// that only emit output (`mtime`) are excluded.
-pub fn scan_recently_typed_ptys(max_age_secs: u64) -> HashSet<u32> {
+pub fn scan_recently_typed_ptys(
+    max_age_secs: u64,
+    allowed_minors: Option<&HashSet<u32>>,
+) -> HashSet<u32> {
     let mut out = HashSet::new();
     let Ok(now_dur) = SystemTime::now().duration_since(UNIX_EPOCH) else {
         return out;
@@ -1199,6 +1535,9 @@ pub fn scan_recently_typed_ptys(max_age_secs: u64) -> HashSet<u32> {
         let Ok(minor) = name_str.parse::<u32>() else {
             continue;
         };
+        if allowed_minors.is_some_and(|allowed| !allowed.contains(&minor)) {
+            continue;
+        }
         let Ok(meta) = fs::metadata(entry.path()) else {
             continue;
         };
@@ -1629,14 +1968,129 @@ pub fn parse_human_input_event_devices(raw: &str) -> Vec<String> {
     out
 }
 
+/// Parse `/proc/bus/input/devices` and return `/dev/input/event<N>` paths for laptop lid
+/// switches (`EV_SW` + `SW_LID`), excluding audio jacks, rfkill switches, and other `EV_SW`
+/// devices. Used to wake from quiet idle (`p-sleep`) in <1 ms on lid open (`SW_LID == 0`)
+/// without waking on lid close (`SW_LID == 1`).
+pub fn parse_lid_switch_event_devices(raw: &str) -> Vec<String> {
+    const EV_SW_BIT: u64 = 1u64 << 5;
+    const SW_LID_BIT: u64 = 1u64 << 0;
+
+    let mut out = Vec::new();
+    for stanza in raw.split("\n\n") {
+        let mut event_name: Option<&str> = None;
+        let mut has_ev_sw = false;
+        let mut has_sw_lid = false;
+
+        for line in stanza.lines() {
+            if let Some(rest) = line.strip_prefix("H: Handlers=") {
+                for tok in rest.split_whitespace() {
+                    if tok.starts_with("event")
+                        && tok.len() > 5
+                        && tok[5..].chars().all(|c| c.is_ascii_digit())
+                    {
+                        event_name = Some(tok);
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("B: EV=")
+                && let Some(last_word) = rest.split_whitespace().last()
+                && let Ok(bits) = u64::from_str_radix(last_word, 16)
+                && (bits & EV_SW_BIT) != 0
+            {
+                has_ev_sw = true;
+            } else if let Some(rest) = line.strip_prefix("B: SW=")
+                && let Some(last_word) = rest.split_whitespace().last()
+                && let Ok(bits) = u64::from_str_radix(last_word, 16)
+                && (bits & SW_LID_BIT) != 0
+            {
+                has_sw_lid = true;
+            }
+        }
+
+        if let Some(ev) = event_name
+            && has_ev_sw
+            && has_sw_lid
+        {
+            out.push(format!("/dev/input/{ev}"));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawInputEvent {
+    time: libc::timeval,
+    type_: u16,
+    code: u16,
+    value: i32,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<RawInputEvent>() == 24);
+
+const EV_SW: u16 = 0x05;
+const SW_LID: u16 = 0x00;
+
+/// Returns `true` if a slice of raw Linux `struct input_event` records contains a lid-open
+/// event (`EV_SW`, `SW_LID`, `value == 0`). Lid-close (`value == 1`) and `EV_SYN` return `false`.
+fn events_contain_lid_open(events: &[RawInputEvent]) -> bool {
+    events
+        .iter()
+        .any(|ev| ev.type_ == EV_SW && ev.code == SW_LID && ev.value == 0)
+}
+
+fn sync_evdev_fds(fds: &mut Vec<(String, RawFd)>, desired: Vec<String>) {
+    let desired_set: HashSet<&str> = desired.iter().map(|s| s.as_str()).collect();
+
+    // Close removed devices
+    fds.retain(|(path, fd)| {
+        if desired_set.contains(path.as_str()) {
+            true
+        } else {
+            unsafe {
+                libc::close(*fd);
+            }
+            false
+        }
+    });
+
+    let existing: HashSet<String> = fds.iter().map(|(p, _)| p.clone()).collect();
+    for path in desired {
+        if existing.contains(&path) {
+            continue;
+        }
+        if let Ok(cpath) = CString::new(path.as_str()) {
+            let fd = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if fd >= 0 {
+                // Drain any buffered events on newly opened device
+                let mut buf = [0u8; 576];
+                while unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) }
+                    > 0
+                {}
+                fds.push((path, fd));
+            }
+        }
+    }
+}
+
 /// Event-driven, zero-overhead kernel evdev idle monitor.
 ///
 /// While the user is actively typing or moving the pointer, input FDs are disarmed for a
 /// 3-second cooldown so high-rate devices (240 Hz touchpad / 1000 Hz mouse) cause zero wakeups.
 /// Once quiet, the FDs are armed in `poll()`: after `idle_timeout` without events, the daemon
-/// transitions to `IDLE`; the very next keypress or pointer motion wakes `poll()` in <1 ms.
+/// transitions to `IDLE`; the very next keypress, pointer motion, or lid-open (`SW_LID == 0`)
+/// wakes `poll()` in <1 ms.
 pub struct InputIdleMonitor {
     fds: Vec<(String, RawFd)>,
+    lid_fds: Vec<(String, RawFd)>,
     idle_timeout: Duration,
     last_activity: Instant,
     cooldown_until: Instant,
@@ -1651,6 +2105,7 @@ impl InputIdleMonitor {
         let now = Instant::now();
         let mut mon = Self {
             fds: Vec::new(),
+            lid_fds: Vec::new(),
             idle_timeout,
             last_activity: now,
             cooldown_until: now + Self::COOLDOWN,
@@ -1669,64 +2124,42 @@ impl InputIdleMonitor {
     }
 
     pub fn device_count(&self) -> usize {
-        self.fds.len()
+        self.fds.len() + self.lid_fds.len()
+    }
+
+    fn has_any_fds(&self) -> bool {
+        !self.fds.is_empty() || !self.lid_fds.is_empty()
     }
 
     pub fn refresh_devices(&mut self) {
         let Ok(raw) = fs::read_to_string("/proc/bus/input/devices") else {
             return;
         };
-        let desired = parse_human_input_event_devices(&raw);
-        let desired_set: HashSet<&str> = desired.iter().map(|s| s.as_str()).collect();
+        let desired_human = parse_human_input_event_devices(&raw);
+        let human_set: HashSet<String> = desired_human.iter().cloned().collect();
+        let desired_lid: Vec<String> = parse_lid_switch_event_devices(&raw)
+            .into_iter()
+            .filter(|p| !human_set.contains(p))
+            .collect();
 
-        // Close removed devices
-        self.fds.retain(|(path, fd)| {
-            if desired_set.contains(path.as_str()) {
-                true
-            } else {
-                unsafe {
-                    libc::close(*fd);
-                }
-                false
-            }
-        });
-
-        let existing: HashSet<String> = self.fds.iter().map(|(p, _)| p.clone()).collect();
-        for path in desired {
-            if existing.contains(&path) {
-                continue;
-            }
-            if let Ok(cpath) = CString::new(path.as_str()) {
-                let fd = unsafe {
-                    libc::open(
-                        cpath.as_ptr(),
-                        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-                    )
-                };
-                if fd >= 0 {
-                    // Drain any buffered events on newly opened device
-                    let mut buf = [0u8; 512];
-                    while unsafe {
-                        libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                    } > 0
-                    {}
-                    self.fds.push((path, fd));
-                }
-            }
-        }
+        sync_evdev_fds(&mut self.fds, desired_human);
+        sync_evdev_fds(&mut self.lid_fds, desired_lid);
     }
 
     /// Return FDs to include in `poll()` when armed for wakeups.
     pub fn armed_fds(&self) -> Vec<RawFd> {
-        if !self.armed || self.idle_timeout.is_zero() || self.fds.is_empty() {
+        if !self.armed || self.idle_timeout.is_zero() || !self.has_any_fds() {
             return Vec::new();
         }
-        self.fds.iter().map(|(_, fd)| *fd).collect()
+        let mut out = Vec::with_capacity(self.fds.len() + self.lid_fds.len());
+        out.extend(self.fds.iter().map(|(_, fd)| *fd));
+        out.extend(self.lid_fds.iter().map(|(_, fd)| *fd));
+        out
     }
 
     /// Next timer boundary needed to re-arm after cooldown or declare idle.
     pub fn next_deadline(&self) -> Option<Instant> {
-        if self.idle_timeout.is_zero() || self.fds.is_empty() {
+        if self.idle_timeout.is_zero() || !self.has_any_fds() {
             return None;
         }
         if !self.armed {
@@ -1739,8 +2172,8 @@ impl InputIdleMonitor {
     }
 
     fn drain_fds(&mut self) -> bool {
-        let mut any_bytes = false;
-        let mut buf = [0u8; 512];
+        let mut any_activity = false;
+        let mut buf = [0u8; 576];
         let mut dead = Vec::new();
 
         for (idx, (_, fd)) in self.fds.iter().enumerate() {
@@ -1748,11 +2181,14 @@ impl InputIdleMonitor {
                 let n =
                     unsafe { libc::read(*fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                 if n > 0 {
-                    any_bytes = true;
+                    any_activity = true;
                     continue;
                 }
                 if n < 0 {
                     let err = std::io::Error::last_os_error().raw_os_error();
+                    if err == Some(libc::EINTR) {
+                        continue;
+                    }
                     if err == Some(libc::ENODEV) || err == Some(libc::EBADF) {
                         dead.push(idx);
                     }
@@ -1768,12 +2204,60 @@ impl InputIdleMonitor {
             }
         }
 
-        any_bytes
+        let mut ev_buf = [RawInputEvent {
+            time: libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            type_: 0,
+            code: 0,
+            value: 0,
+        }; 24];
+        let ev_size = std::mem::size_of::<RawInputEvent>();
+        let mut dead_lid = Vec::new();
+
+        for (idx, (_, fd)) in self.lid_fds.iter().enumerate() {
+            loop {
+                let n = unsafe {
+                    libc::read(
+                        *fd,
+                        ev_buf.as_mut_ptr() as *mut libc::c_void,
+                        ev_buf.len() * ev_size,
+                    )
+                };
+                if n > 0 {
+                    let count = (n as usize) / ev_size;
+                    if events_contain_lid_open(&ev_buf[..count]) {
+                        any_activity = true;
+                    }
+                    continue;
+                }
+                if n < 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error();
+                    if err == Some(libc::EINTR) {
+                        continue;
+                    }
+                    if err == Some(libc::ENODEV) || err == Some(libc::EBADF) {
+                        dead_lid.push(idx);
+                    }
+                }
+                break;
+            }
+        }
+
+        for idx in dead_lid.into_iter().rev() {
+            let (_, fd) = self.lid_fds.swap_remove(idx);
+            unsafe {
+                libc::close(fd);
+            }
+        }
+
+        any_activity
     }
 
     /// Advance cooldown / idle state machine. Returns `Some(true)` on Active -> Idle transition.
     pub fn tick(&mut self, now: Instant) -> Option<bool> {
-        if self.idle_timeout.is_zero() || self.fds.is_empty() {
+        if self.idle_timeout.is_zero() || !self.has_any_fds() {
             return None;
         }
         if !self.armed && now >= self.cooldown_until {
@@ -1839,6 +2323,11 @@ impl InputIdleMonitor {
 impl Drop for InputIdleMonitor {
     fn drop(&mut self) {
         for (_, fd) in self.fds.drain(..) {
+            unsafe {
+                libc::close(fd);
+            }
+        }
+        for (_, fd) in self.lid_fds.drain(..) {
             unsafe {
                 libc::close(fd);
             }
@@ -2166,6 +2655,62 @@ B: KEY=17fffffffffffff ffffffffffffffff ffffffffffffffff fffffffffffffffe
     }
 
     #[test]
+    fn parses_lid_switch_event_devices_and_ignores_other_switches() {
+        let sample = "\
+I: Bus=0019 Vendor=0000 Product=0005 Version=0000
+N: Name=\"Lid Switch\"
+H: Handlers=event1 
+B: EV=21
+B: SW=1
+
+I: Bus=0019 Vendor=17aa Product=5054 Version=4101
+N: Name=\"ThinkPad Extra Buttons\"
+H: Handlers=kbd event11 rfkill 
+B: EV=33
+B: SW=8
+
+I: Bus=0000 Vendor=0000 Product=0000 Version=0000
+N: Name=\"sof-soundwire Jack\"
+H: Handlers=event16 
+B: EV=21
+B: SW=d4
+
+I: Bus=0000 Vendor=0000 Product=0000 Version=0000
+N: Name=\"sof-soundwire HDMI/DP,pcm=5\"
+H: Handlers=event17 
+B: EV=21
+B: SW=140
+";
+        assert_eq!(
+            parse_lid_switch_event_devices(sample),
+            vec!["/dev/input/event1"]
+        );
+    }
+
+    #[test]
+    fn lid_open_event_wakes_while_lid_close_and_syn_do_not() {
+        let mk = |type_, code, value| RawInputEvent {
+            time: libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            },
+            type_,
+            code,
+            value,
+        };
+        let syn = mk(0, 0, 0);
+        let lid_close = mk(EV_SW, SW_LID, 1);
+        let lid_open = mk(EV_SW, SW_LID, 0);
+        let other_sw = mk(EV_SW, 2, 0);
+
+        assert!(!events_contain_lid_open(&[]));
+        assert!(!events_contain_lid_open(&[lid_close, syn]));
+        assert!(!events_contain_lid_open(&[other_sw, syn]));
+        assert!(events_contain_lid_open(&[lid_open, syn]));
+        assert!(events_contain_lid_open(&[lid_close, syn, lid_open, syn]));
+    }
+
+    #[test]
     fn validates_fan_levels_and_rejects_unsafe_values() {
         assert_eq!(validate_fan_level("auto").unwrap(), "auto");
         assert_eq!(validate_fan_level(" AUTO ").unwrap(), "auto");
@@ -2350,5 +2895,117 @@ B: KEY=17fffffffffffff ffffffffffffffff ffffffffffffffff fffffffffffffffe
             resolve_active_profile(None, None),
             (PowerProfile::Balanced, "balanced (fallback)".to_string())
         );
+    }
+
+    #[test]
+    fn parses_ppd_holds_json_and_fails_closed() {
+        assert_eq!(
+            parse_ppd_holds_json(r#"{"type":"aa{sv}","data":[]}"#),
+            Some(vec![])
+        );
+
+        let single = r#"{"type":"aa{sv}","data":[{"Profile":{"type":"s","data":"power-saver"},"Reason":{"type":"s","data":"Low battery level"},"ApplicationId":{"type":"s","data":"org.gnome.SettingsDaemon.Power"}}]}"#;
+        assert_eq!(
+            parse_ppd_holds_json(single),
+            Some(vec![PpdHold {
+                app_id: "org.gnome.SettingsDaemon.Power".to_string(),
+                profile: "power-saver".to_string(),
+                reason: "Low battery level".to_string(),
+            }])
+        );
+
+        let multi = r#"{
+            "type": "aa{sv}",
+            "data": [
+                {
+                    "Extra": {"type": "u", "data": 42},
+                    "Reason": {"type": "s", "data": "Battery \"low\" \\ {ok}"},
+                    "ApplicationId": {"type": "s", "data": "org.gnome.SettingsDaemon.Power"},
+                    "Profile": {"type": "s", "data": "power-saver"}
+                },
+                {
+                    "ApplicationId": {"type": "s", "data": "agentleman"},
+                    "Profile": {"type": "s", "data": "power-saver"}
+                }
+            ]
+        }"#;
+        assert_eq!(
+            parse_ppd_holds_json(multi),
+            Some(vec![
+                PpdHold {
+                    app_id: "org.gnome.SettingsDaemon.Power".to_string(),
+                    profile: "power-saver".to_string(),
+                    reason: "Battery \"low\" \\ {ok}".to_string(),
+                },
+                PpdHold {
+                    app_id: "agentleman".to_string(),
+                    profile: "power-saver".to_string(),
+                    reason: String::new(),
+                },
+            ])
+        );
+
+        // Fail closed on malformed, truncated, or schema-invalid payloads.
+        assert_eq!(parse_ppd_holds_json(""), None);
+        assert_eq!(parse_ppd_holds_json(r#"{"type":"aa{sv}","data":["#), None);
+        assert_eq!(parse_ppd_holds_json(r#"{"type":"aa{sv}"}"#), None);
+        assert_eq!(parse_ppd_holds_json(r#"{"type":"aa{sv}","data":{}}"#), None);
+        assert_eq!(
+            parse_ppd_holds_json(
+                r#"{"type":"aa{sv}","data":[{"Profile":{"type":"s","data":"power-saver"}}]}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_ppd_holds_json(
+                r#"{"type":"aa{sv}","data":[{"ApplicationId":{"type":"s","data":""},"Profile":{"type":"s","data":"power-saver"}}]}"#
+            ),
+            None
+        );
+        assert_eq!(
+            parse_ppd_holds_json(r#"{"type":"aa{sv}","data":[]} trailing"#),
+            None
+        );
+
+        // Escapes + UTF-16 surrogate pairs in Reason work, while invalid \u+072 is rejected.
+        let escaped = r#"{"type":"aa{sv}","data":[{"ApplicationId":{"type":"s","data":"org.gnome.SettingsDaemon.Power"},"Profile":{"type":"s","data":"power-saver"},"Reason":{"type":"s","data":"Low \u0041 \ud83d\udd0b"}}]}"#;
+        assert_eq!(
+            parse_ppd_holds_json(escaped),
+            Some(vec![PpdHold {
+                app_id: "org.gnome.SettingsDaemon.Power".to_string(),
+                profile: "power-saver".to_string(),
+                reason: "Low A \u{1F50B}".to_string(),
+            }])
+        );
+        assert_eq!(
+            parse_ppd_holds_json(
+                r#"{"type":"aa{sv}","data":[{"ApplicationId":{"type":"s","data":"Powe\u+072"},"Profile":{"type":"s","data":"power-saver"}}]}"#
+            ),
+            None
+        );
+
+        // Wrong root type, non-object root/items, wrong variant type, depth limit, and >64 KiB cap fail closed.
+        assert_eq!(
+            parse_ppd_holds_json(r#"{"type":"as","data":[]}"#),
+            None
+        );
+        assert_eq!(parse_ppd_holds_json(r#"[]"#), None);
+        assert_eq!(
+            parse_ppd_holds_json(r#"{"type":"aa{sv}","data":["bad"]}"#),
+            None
+        );
+        assert_eq!(
+            parse_ppd_holds_json(
+                r#"{"type":"aa{sv}","data":[{"ApplicationId":{"type":"u","data":1},"Profile":{"type":"s","data":"power-saver"}}]}"#
+            ),
+            None
+        );
+        let deep = format!("{}{}", "[".repeat(40), "]".repeat(40));
+        assert_eq!(parse_ppd_holds_json(&deep), None);
+        let huge = format!(
+            r#"{{"type":"aa{{sv}}","data":[{{"ApplicationId":{{"type":"s","data":"a"}},"Profile":{{"type":"s","data":"power-saver"}},"Reason":{{"type":"s","data":"{}"}}}}]}}"#,
+            "x".repeat(65 * 1024)
+        );
+        assert_eq!(parse_ppd_holds_json(&huge), None);
     }
 }

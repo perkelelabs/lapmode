@@ -657,6 +657,8 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             .as_deref()
             .is_some_and(|j| j.contains("\"has_override\":true"));
 
+        let procs = proc_cache.scan(tick_count % 30 == 0);
+        tick_count = tick_count.wrapping_add(1);
         // Classify live processes to detect boosted app transitions
         let mut ov = RuntimeOverlays {
             persisted: base_ov.persisted.clone(),
@@ -674,11 +676,10 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                 ov.current_focus = Some(FocusTarget { pid: None, tokens });
             }
             if crate::policy::is_focused_terminal(&ov) && ov.is_focus_boost_active() {
-                ov.active_pty_minors = linux::scan_recently_typed_ptys(12);
+                let eligible = crate::policy::eligible_terminal_pty_minors(&procs);
+                ov.active_pty_minors = linux::scan_recently_typed_ptys(12, Some(&eligible));
             }
         }
-        let procs = proc_cache.scan(tick_count % 30 == 0);
-        tick_count = tick_count.wrapping_add(1);
         let classes = classify_processes(&procs, cfg, &ov);
 
         let prof_enum = PowerProfile::parse_any(&eff_prof).unwrap_or(PowerProfile::Balanced);
@@ -727,13 +728,18 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         if let Some(prev_ac) = prev_on_ac
             && prev_ac != on_ac
         {
+            let lpe_str = if lpe_max_mhz == 0 {
+                "max MHz".to_string()
+            } else {
+                format!("{lpe_max_mhz} MHz")
+            };
             let msg = if on_ac {
                 format!(
-                    "\x1b[2m{ts}\x1b[0m  \x1b[1;36m⚡ POWER  \x1b[0m  AC plugged in -> BG {bg_cpus_str} @ {lpe_max_mhz} MHz"
+                    "\x1b[2m{ts}\x1b[0m  \x1b[1;36m⚡ POWER  \x1b[0m  AC plugged in -> BG {bg_cpus_str} @ {lpe_str}"
                 )
             } else {
                 format!(
-                    "\x1b[2m{ts}\x1b[0m  \x1b[1;32m🔋 POWER  \x1b[0m  On battery -> cool-lap BG {bg_cpus_str} @ {lpe_max_mhz} MHz"
+                    "\x1b[2m{ts}\x1b[0m  \x1b[1;32m🔋 POWER  \x1b[0m  On battery -> cool-lap BG {bg_cpus_str} @ {lpe_str}"
                 )
             };
             push_event(&mut events, msg);
@@ -790,7 +796,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         prev_idle = Some((input_idle, idle_media_keep));
 
         if initialized_boosted && !is_full_send {
-            let ps = cfg.profile_settings(prof_enum);
+            let ps = cfg.profile_settings_for(prof_enum, on_ac);
             let vip_cpus_str = crate::topology::format_cpu_list(topo.cpus_for_pool(ps.vip_cpus));
             for added in cur_boosted_set.difference(&prev_boosted) {
                 let n = boosted_apps.get(added).copied().unwrap_or(1);
@@ -853,7 +859,8 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         let (now_w, using_pkg_w, p_label) = resolve_monitor_power(bat_now_w, pkg_now_w);
         local_hist.push(
             now_ts,
-            if now_w > 0.05 { Some(now_w) } else { None },
+            (bat_now_w > 0.1).then_some(bat_now_w),
+            (pkg_now_w > 0.05).then_some(pkg_now_w),
             therm.pkg_temp_c,
             therm.skin_temp_c,
         );
@@ -861,22 +868,36 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             .as_deref()
             .and_then(|j| extract_u64(j, "hist_step_secs"))
             .unwrap_or_else(|| local_hist.bucket_secs());
-        let (local_p, local_t, local_s) = local_hist.snapshot();
+        let local_snap = local_hist.snapshot();
+        let hist_power_key = if using_pkg_w {
+            "hist_pkg_dw"
+        } else {
+            "hist_bat_dw"
+        };
         let hist_p_raw = live_json
             .as_deref()
-            .and_then(|j| extract_u16_arr(j, "hist_power_dw"))
-            .filter(|v| !v.is_empty())
-            .unwrap_or(local_p);
+            .and_then(|j| {
+                extract_u16_arr(j, hist_power_key)
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| extract_u16_arr(j, "hist_power_dw").filter(|v| !v.is_empty()))
+            })
+            .unwrap_or_else(|| {
+                if using_pkg_w {
+                    local_snap.pkg_power_dw
+                } else {
+                    local_snap.bat_power_dw
+                }
+            });
         let hist_t_raw = live_json
             .as_deref()
             .and_then(|j| extract_u16_arr(j, "hist_pkg_c"))
             .filter(|v| !v.is_empty())
-            .unwrap_or(local_t);
+            .unwrap_or(local_snap.pkg_c);
         let hist_s_raw = live_json
             .as_deref()
             .and_then(|j| extract_u16_arr(j, "hist_skin_c"))
             .filter(|v| !v.is_empty())
-            .unwrap_or(local_s);
+            .unwrap_or(local_snap.skin_c);
         let power_hist: Vec<f64> = hist_p_raw.iter().map(|&dw| dw as f64 / 10.0).collect();
         let pkg_temp_hist: Vec<f64> = hist_t_raw.iter().map(|&c| c as f64).collect();
         let skin_temp_hist: Vec<f64> = hist_s_raw.iter().map(|&c| c as f64).collect();
@@ -956,6 +977,8 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                     String::new()
                 };
                 format!("\x1b[1;32m+{:.1}W\x1b[0m{to_full}", bat_now_w)
+            } else if st == BatteryStatus::Charging && using_pkg_w {
+                format!("+0.0W net  |  CPU Pkg \x1b[1m{:.1}W\x1b[0m", pkg_now_w)
             } else if using_pkg_w {
                 format!("CPU Pkg \x1b[1m{:.1}W\x1b[0m", pkg_now_w)
             } else {
@@ -1033,7 +1056,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             out,
             "\x1b[2K\x1b[2m── HISTORY ({span_mins}m, {hist_step_secs}s/bar) ────────────────────────────────────────────────────\x1b[0m"
         )?;
-        let (p_spark, p_range) = spark_with_range(&power_hist, "W");
+        let (p_spark, p_range) = spark_with_range(&power_hist, Some(now_w), "W");
         let p_col = if now_w >= 14.0 {
             "\x1b[31m"
         } else if now_w >= 9.0 {
@@ -1045,7 +1068,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             out,
             "\x1b[2K  {p_label}: {p_col}{p_spark:<48}\x1b[0m \x1b[1m{now_w:4.1}W\x1b[0m \x1b[2m{p_range}\x1b[0m"
         )?;
-        let (t_spark, t_range) = spark_with_range(&pkg_temp_hist, "C");
+        let (t_spark, t_range) = spark_with_range(&pkg_temp_hist, therm.pkg_temp_c, "C");
         let pkg_now = therm.pkg_temp_c.unwrap_or(0.0);
         let skin_now = therm.skin_temp_c.unwrap_or(0.0);
         let t_col = if pkg_now >= 65.0 {
@@ -1055,7 +1078,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         } else {
             "\x1b[36m"
         };
-        let (s_spark, s_range) = spark_with_range(&skin_temp_hist, "C");
+        let (s_spark, s_range) = spark_with_range(&skin_temp_hist, therm.skin_temp_c, "C");
         let s_col = if skin_now >= 46.0 {
             "\x1b[31m"
         } else if skin_now >= 40.0 {
@@ -1476,7 +1499,7 @@ fn fmt_temp(val: Option<f64>, warn: f64, hot: f64) -> String {
     }
 }
 
-fn spark_with_range(values: &[f64], unit: &str) -> (String, String) {
+fn spark_with_range(values: &[f64], live: Option<f64>, unit: &str) -> (String, String) {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     if values.is_empty() {
         return ("·".to_string(), String::new());
@@ -1491,10 +1514,15 @@ fn spark_with_range(values: &[f64], unit: &str) -> (String, String) {
             BARS[idx]
         })
         .collect();
+    let live_threshold = if unit == "W" { 0.05 } else { 0.0 };
+    let (range_min, range_max) = match live {
+        Some(v) if v.is_finite() && v > live_threshold => (min.min(v), max.max(v)),
+        _ => (min, max),
+    };
     let range = if unit == "W" {
-        format!("({min:.1}-{max:.1}W)")
+        format!("({range_min:.1}-{range_max:.1}W)")
     } else {
-        format!("({min:.0}-{max:.0}{unit})")
+        format!("({range_min:.0}-{range_max:.0}{unit})")
     };
     (spark, range)
 }
@@ -1671,18 +1699,39 @@ mod tests {
     #[test]
     fn sparkline_with_range_handles_empty_flat_and_varying_series() {
         let mut q: Vec<f64> = Vec::new();
-        assert_eq!(spark_with_range(&q, "W"), ("·".into(), "".into()));
+        assert_eq!(spark_with_range(&q, None, "W"), ("·".into(), "".into()));
 
         q.push(7.0);
         q.push(7.0);
-        let (s_flat, r_flat) = spark_with_range(&q, "W");
+        let (s_flat, r_flat) = spark_with_range(&q, None, "W");
         assert_eq!(s_flat.chars().count(), 2);
         assert_eq!(r_flat, "(7.0-7.0W)");
 
         q.push(14.0);
-        let (s_var, r_var) = spark_with_range(&q, "W");
+        let (s_var, r_var) = spark_with_range(&q, None, "W");
         assert_eq!(s_var.chars().next(), Some('▁'));
         assert_eq!(s_var.chars().last(), Some('█'));
         assert_eq!(r_var, "(7.0-14.0W)");
+
+        // Live value above/below 10s-bucketed history expands displayed (min-max) bounds
+        let (_, r_live_hi) = spark_with_range(&q, Some(29.5), "W");
+        assert_eq!(r_live_hi, "(7.0-29.5W)");
+        let (_, r_live_lo) = spark_with_range(&[50.0, 88.0], Some(91.0), "C");
+        assert_eq!(r_live_lo, "(50-91C)");
+    }
+
+    #[test]
+    fn balanced_ac_uclamp_matches_ac_settings_rather_than_battery() {
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.profile_settings_for(PowerProfile::Balanced, false)
+                .other_uclamp_max,
+            256
+        );
+        assert_eq!(
+            cfg.profile_settings_for(PowerProfile::Balanced, true)
+                .other_uclamp_max,
+            1024
+        );
     }
 }

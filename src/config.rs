@@ -224,6 +224,7 @@ impl Config {
             .any(|entry| entry == &norm || (entry == "*" && !is_bridge_vt))
     }
 
+    #[cfg(test)]
     pub fn profile_settings(&self, profile: PowerProfile) -> &ProfileSettings {
         self.profile_settings_for(profile, false)
     }
@@ -407,7 +408,7 @@ impl Default for Config {
                 p_core_epp: "balance_power".into(),
                 e_core_epp: "power".into(),
                 e_core_max_freq_mhz: 1000,
-                vip_cpus: CpuPool::All,
+                vip_cpus: CpuPool::Perf,
                 vip_uclamp_min: 512,
                 vip_uclamp_max: 1024,
                 vip_nice: -5,
@@ -421,7 +422,7 @@ impl Default for Config {
                 p_core_epp: "balance_performance".into(),
                 e_core_epp: "power".into(),
                 e_core_max_freq_mhz: 1600,
-                vip_cpus: CpuPool::All,
+                vip_cpus: CpuPool::Perf,
                 vip_uclamp_min: 768,
                 vip_uclamp_max: 1024,
                 vip_nice: -5,
@@ -433,16 +434,16 @@ impl Default for Config {
             balanced_ac: ProfileSettings {
                 turbo: true,
                 p_core_epp: "balance_performance".into(),
-                e_core_epp: "balance_power".into(),
-                e_core_max_freq_mhz: 2400,
-                vip_cpus: CpuPool::All,
+                e_core_epp: "balance_performance".into(),
+                e_core_max_freq_mhz: 0,
+                vip_cpus: CpuPool::Perf,
                 vip_uclamp_min: 768,
                 vip_uclamp_max: 1024,
                 vip_nice: -5,
                 other_cpus: CpuPool::Eff,
                 other_uclamp_min: 0,
-                other_uclamp_max: 512,
-                other_nice: 10,
+                other_uclamp_max: 1024,
+                other_nice: 5,
             },
             performance: ProfileSettings {
                 turbo: true,
@@ -671,8 +672,10 @@ mod tests {
         assert_eq!(cfg.balanced.e_core_max_freq_mhz, 1600);
         assert_eq!(cfg.balanced.vip_uclamp_min, 768);
         assert_eq!(cfg.balanced_ac.other_cpus, CpuPool::Eff);
-        assert_eq!(cfg.balanced_ac.e_core_max_freq_mhz, 2400);
-        assert_eq!(cfg.balanced_ac.other_uclamp_max, 512);
+        assert_eq!(cfg.balanced_ac.e_core_epp, "balance_performance");
+        assert_eq!(cfg.balanced_ac.e_core_max_freq_mhz, 0);
+        assert_eq!(cfg.balanced_ac.other_uclamp_max, 1024);
+        assert_eq!(cfg.balanced_ac.other_nice, 5);
         assert_eq!(cfg.performance.e_core_max_freq_mhz, 0);
         assert_eq!(cfg.performance.other_uclamp_max, 1024);
     }

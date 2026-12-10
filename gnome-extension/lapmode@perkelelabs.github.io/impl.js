@@ -530,21 +530,21 @@ class LapmodePanelIndicator {
 
         // Live graphs (daemon 10s-bucketed history; 36 bars = 6m)
         const pSeries = resolveGraphSeries(st, this._powerHist, 'power', GRAPH_LEN);
-        const pg = makeSpark(pSeries, 'W');
+        const pg = makeSpark(pSeries, 'W', GRAPH_LEN, graphW);
         this._powerGraphLbl.set_text(`${disp.graphLabel} ${pg.bars} ${graphW.toFixed(1).padStart(4)}W ${pg.range}`);
         this._powerGraphLbl.style_class = graphW >= 18.0
             ? 'lapmode-graph-power lapmode-graph-hot'
             : (graphW >= 11.0 ? 'lapmode-graph-power lapmode-graph-warm' : 'lapmode-graph-power');
 
         const cSeries = resolveGraphSeries(st, this._pkgHist, 'pkg', GRAPH_LEN);
-        const cg = makeSpark(cSeries, 'C');
+        const cg = makeSpark(cSeries, 'C', GRAPH_LEN, pkgC);
         this._cpuGraphLbl.set_text(`CPU °C ${cg.bars} ${String(pkgC).padStart(4)}°C ${cg.range}`);
         this._cpuGraphLbl.style_class = pkgC >= 70
             ? 'lapmode-graph-cpu lapmode-graph-hot'
             : (pkgC >= 55 ? 'lapmode-graph-cpu lapmode-graph-warm' : 'lapmode-graph-cpu');
 
         const sSeries = resolveGraphSeries(st, this._skinHist, 'skin', GRAPH_LEN);
-        const sg = makeSpark(sSeries, 'C');
+        const sg = makeSpark(sSeries, 'C', GRAPH_LEN, skinC);
         this._skinGraphLbl.set_text(`Skin°C ${sg.bars} ${String(skinC).padStart(4)}°C ${sg.range}`);
         this._skinGraphLbl.style_class = skinC >= 47
             ? 'lapmode-graph-skin lapmode-graph-hot'

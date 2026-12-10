@@ -70,8 +70,16 @@ impl CpuTopology {
 
         let all_have_cap = infos.iter().all(|c| c.capacity.is_some());
         if all_have_cap {
-            let max_cap = infos.iter().filter_map(|c| c.capacity).max().unwrap_or(1024);
-            let min_cap = infos.iter().filter_map(|c| c.capacity).min().unwrap_or(max_cap);
+            let max_cap = infos
+                .iter()
+                .filter_map(|c| c.capacity)
+                .max()
+                .unwrap_or(1024);
+            let min_cap = infos
+                .iter()
+                .filter_map(|c| c.capacity)
+                .min()
+                .unwrap_or(max_cap);
             if max_cap > min_cap {
                 let threshold = (max_cap as u64 * 90) / 100;
                 let mut perf = Vec::new();
@@ -96,8 +104,16 @@ impl CpuTopology {
 
         let all_have_freq = infos.iter().all(|c| c.max_freq_khz.is_some());
         if all_have_freq {
-            let max_freq = infos.iter().filter_map(|c| c.max_freq_khz).max().unwrap_or(0);
-            let min_freq = infos.iter().filter_map(|c| c.max_freq_khz).min().unwrap_or(max_freq);
+            let max_freq = infos
+                .iter()
+                .filter_map(|c| c.max_freq_khz)
+                .max()
+                .unwrap_or(0);
+            let min_freq = infos
+                .iter()
+                .filter_map(|c| c.max_freq_khz)
+                .min()
+                .unwrap_or(max_freq);
             if max_freq > min_freq && min_freq > 0 {
                 let threshold = (max_freq * 90) / 100;
                 let mut perf = Vec::new();
@@ -187,14 +203,46 @@ mod tests {
     #[test]
     fn detects_intel_core_ultra_hybrid_4p_4lpe() {
         let infos = vec![
-            CpuInfo { id: 0, capacity: Some(1024), max_freq_khz: Some(2100000) },
-            CpuInfo { id: 1, capacity: Some(1024), max_freq_khz: Some(2100000) },
-            CpuInfo { id: 2, capacity: Some(1024), max_freq_khz: Some(2100000) },
-            CpuInfo { id: 3, capacity: Some(1024), max_freq_khz: Some(2100000) },
-            CpuInfo { id: 4, capacity: Some(682), max_freq_khz: Some(1600000) },
-            CpuInfo { id: 5, capacity: Some(682), max_freq_khz: Some(1600000) },
-            CpuInfo { id: 6, capacity: Some(682), max_freq_khz: Some(1600000) },
-            CpuInfo { id: 7, capacity: Some(682), max_freq_khz: Some(1600000) },
+            CpuInfo {
+                id: 0,
+                capacity: Some(1024),
+                max_freq_khz: Some(2100000),
+            },
+            CpuInfo {
+                id: 1,
+                capacity: Some(1024),
+                max_freq_khz: Some(2100000),
+            },
+            CpuInfo {
+                id: 2,
+                capacity: Some(1024),
+                max_freq_khz: Some(2100000),
+            },
+            CpuInfo {
+                id: 3,
+                capacity: Some(1024),
+                max_freq_khz: Some(2100000),
+            },
+            CpuInfo {
+                id: 4,
+                capacity: Some(682),
+                max_freq_khz: Some(1600000),
+            },
+            CpuInfo {
+                id: 5,
+                capacity: Some(682),
+                max_freq_khz: Some(1600000),
+            },
+            CpuInfo {
+                id: 6,
+                capacity: Some(682),
+                max_freq_khz: Some(1600000),
+            },
+            CpuInfo {
+                id: 7,
+                capacity: Some(682),
+                max_freq_khz: Some(1600000),
+            },
         ];
         let topo = CpuTopology::from_infos(infos);
         assert!(topo.is_hybrid);
@@ -224,10 +272,26 @@ mod tests {
     #[test]
     fn fallback_to_max_freq_when_capacity_missing() {
         let infos = vec![
-            CpuInfo { id: 0, capacity: None, max_freq_khz: Some(4500000) },
-            CpuInfo { id: 1, capacity: None, max_freq_khz: Some(4500000) },
-            CpuInfo { id: 2, capacity: None, max_freq_khz: Some(2500000) },
-            CpuInfo { id: 3, capacity: None, max_freq_khz: Some(2500000) },
+            CpuInfo {
+                id: 0,
+                capacity: None,
+                max_freq_khz: Some(4500000),
+            },
+            CpuInfo {
+                id: 1,
+                capacity: None,
+                max_freq_khz: Some(4500000),
+            },
+            CpuInfo {
+                id: 2,
+                capacity: None,
+                max_freq_khz: Some(2500000),
+            },
+            CpuInfo {
+                id: 3,
+                capacity: None,
+                max_freq_khz: Some(2500000),
+            },
         ];
         let topo = CpuTopology::from_infos(infos);
         assert!(topo.is_hybrid);

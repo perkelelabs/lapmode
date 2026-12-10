@@ -15,7 +15,7 @@ export function formatDurationShort(secs) {
     return `${m}m`;
 }
 
-export function makeSpark(arr, unit, len = GRAPH_LEN) {
+export function makeSpark(arr, unit, len = GRAPH_LEN, live = null) {
     if (!arr.length)
         return {bars: '·'.padEnd(len, ' '), range: ''};
     const slice = arr.length > len ? arr.slice(arr.length - len) : arr;
@@ -32,9 +32,16 @@ export function makeSpark(arr, unit, len = GRAPH_LEN) {
         bars += SPARK_BARS[idx];
     }
     bars = bars.padEnd(len, ' ');
+    let rangeMin = min;
+    let rangeMax = max;
+    const liveThreshold = unit === 'W' ? 0.05 : 0;
+    if (live !== null && Number.isFinite(live) && live > liveThreshold) {
+        rangeMin = Math.min(rangeMin, live);
+        rangeMax = Math.max(rangeMax, live);
+    }
     const range = unit === 'W'
-        ? `(${min.toFixed(1)}-${max.toFixed(1)}W)`
-        : `(${Math.round(min)}-${Math.round(max)}°C)`;
+        ? `(${rangeMin.toFixed(1)}-${rangeMax.toFixed(1)}W)`
+        : `(${Math.round(rangeMin)}-${Math.round(rangeMax)}°C)`;
     return {bars, range};
 }
 
@@ -43,10 +50,19 @@ export function makeSpark(arr, unit, len = GRAPH_LEN) {
  * falling back to local samples when talking to an older daemon.
  */
 export function resolveGraphSeries(st, fallbackArr, kind, len = GRAPH_LEN) {
-    const key = kind === 'power'
-        ? 'hist_power_dw'
-        : (kind === 'pkg' ? 'hist_pkg_c' : 'hist_skin_c');
-    const raw = st && Array.isArray(st[key]) ? st[key] : null;
+    let raw = null;
+    if (st && kind === 'power') {
+        const usePkg = Number(st.bat_now_mw || 0) <= 100 && Number(st.pkg_now_mw || st.pkg_mw || 0) > 50;
+        const primaryKey = usePkg ? 'hist_pkg_dw' : 'hist_bat_dw';
+        if (Array.isArray(st[primaryKey]) && st[primaryKey].length > 0)
+            raw = st[primaryKey];
+        else if (Array.isArray(st.hist_power_dw) && st.hist_power_dw.length > 0)
+            raw = st.hist_power_dw;
+    } else if (st) {
+        const key = kind === 'pkg' ? 'hist_pkg_c' : 'hist_skin_c';
+        if (Array.isArray(st[key]) && st[key].length > 0)
+            raw = st[key];
+    }
     if (raw && raw.length > 0) {
         const scaled = kind === 'power'
             ? raw.map(dw => Number(dw) / 10.0)

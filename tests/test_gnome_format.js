@@ -116,18 +116,34 @@ assertEq(makeCpuBar(50, 6), '███░░░', '50% cpu bar');
 const sp = makeSpark([5.0, 10.0], 'W', 4);
 assertEq(sp.bars, '▁█  ', 'spark padded');
 assertEq(sp.range, '(5.0-10.0W)', 'spark range');
+const spLive = makeSpark([5.0, 10.0], 'W', 4, 29.5);
+assertEq(spLive.range, '(5.0-29.5W)', 'spark range includes live value');
 
 // 7. Daemon-backed 10s-bucketed history resolution & slicing
 {
     assertEq(GRAPH_LEN, 36, 'popover graph width is 36 bars (6m @ 10s)');
     const st = {
+        bat_now_mw: 0,
+        pkg_now_mw: 12000,
+        hist_bat_dw: [70, 75],
+        hist_pkg_dw: [25, 120, 180],
         hist_power_dw: [50, 62, 74, 88],
         hist_pkg_c: [45, 48, 52, 55],
         hist_skin_c: [38, 39, 40, 41],
     };
-    const p = resolveGraphSeries(st, [1.0], 'power', 3);
-    assertEq(p.length, 3, 'sliced to requested length');
-    assert(Math.abs(p[0] - 6.2) < 0.01 && Math.abs(p[2] - 8.8) < 0.01, 'power scaled from tenths of watt');
+    const pPkg = resolveGraphSeries(st, [1.0], 'power', 2);
+    assertEq(pPkg.length, 2, 'sliced to requested length');
+    assert(Math.abs(pPkg[0] - 12.0) < 0.01 && Math.abs(pPkg[1] - 18.0) < 0.01, 'AC hold uses hist_pkg_dw without mixing bat');
+
+    const stBat = {
+        bat_now_mw: 8000,
+        pkg_now_mw: 2500,
+        hist_bat_dw: [70, 75],
+        hist_pkg_dw: [25, 120, 180],
+    };
+    const pBat = resolveGraphSeries(stBat, [1.0], 'power', 4);
+    assertEq(pBat.length, 2, 'battery mode selects hist_bat_dw');
+    assert(Math.abs(pBat[0] - 7.0) < 0.01 && Math.abs(pBat[1] - 7.5) < 0.01, 'battery series scaled properly');
 
     const t = resolveGraphSeries(st, [99], 'pkg', 4);
     assertEq(t[0], 45, 'pkg history from daemon');

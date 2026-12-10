@@ -112,7 +112,7 @@ turbo = false
 p_core_epp = "balance_power"
 e_core_epp = "power"
 e_core_max_freq_mhz = 1000
-vip_cpus = "all"
+vip_cpus = "p"
 vip_uclamp_min = 512
 vip_uclamp_max = 1024
 vip_nice = -5
@@ -130,7 +130,7 @@ turbo = true
 p_core_epp = "balance_performance"
 e_core_epp = "power"
 e_core_max_freq_mhz = 1600
-vip_cpus = "all"
+vip_cpus = "p"
 vip_uclamp_min = 768
 vip_uclamp_max = 1024
 vip_nice = -5
@@ -141,20 +141,21 @@ other_nice = 15
 
 [profiles.balanced-ac]
 # Balanced++ when plugged into AC power:
-# Unlocks all E/LP-E cores at <=2.4 GHz (2.5-3x faster background builds & VMs) while keeping
-# P-cores reserved for focused apps so fans stay quiet instead of roaring like full Performance.
+# Unlocks all E/LP-E cores at full hardware speed (no MHz cap, balance_performance EPP,
+# uclamp_max=1024) while keeping P-cores reserved for focused apps and platform_profile=balanced
+# so fans stay calmer than full Performance.
 turbo = true
 p_core_epp = "balance_performance"
-e_core_epp = "balance_power"
-e_core_max_freq_mhz = 2400
-vip_cpus = "all"
+e_core_epp = "balance_performance"
+e_core_max_freq_mhz = 0
+vip_cpus = "p"
 vip_uclamp_min = 768
 vip_uclamp_max = 1024
 vip_nice = -5
 other_cpus = "e"
 other_uclamp_min = 0
-other_uclamp_max = 512
-other_nice = 10
+other_uclamp_max = 1024
+other_nice = 5
 
 [profiles.performance]
 # Full Send (GNOME gauge icon): all processes uncapped on all cores for builds and heavy loads.

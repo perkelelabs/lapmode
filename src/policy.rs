@@ -255,9 +255,28 @@ pub fn has_non_desktop_vip(
     })
 }
 
+/// Returns true while an ephemeral on-demand biometric/unlock authentication daemon
+/// (such as `fprintd`, which auto-exits after ~30 s of inactivity) is running.
+///
+/// Keeping `is_idle_quiet` false during active authentication prevents `gnome-shell`
+/// from staying parked on 1000 MHz LP-E cores when the user unlocks with a fingerprint
+/// without touching the keyboard or touchpad while background tasks (`dnf5`, `podman`)
+/// saturate the LP-E island.
+pub fn has_active_auth_daemon(procs: &[ProcessSnapshot]) -> bool {
+    procs.iter().any(|p| {
+        p.cgroup.contains("/system.slice/")
+            && cgroup_has_unit(&p.cgroup, "fprintd.service")
+            && (p.comm.eq_ignore_ascii_case("fprintd")
+                || p.exe_name
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("fprintd")))
+    })
+}
+
 /// Returns true when the system is in quiet idle ("Balanced Idle" / P-core sleep):
 /// hands off keyboard/mouse, no heavy foreground media, no CLI PID boosts, not in Performance,
-/// and no non-compositor VIP app (such as an `always_vip` workload) running.
+/// no active on-demand unlock/auth daemon (`fprintd`), and no non-compositor VIP app
+/// (such as an `always_vip` workload) running.
 pub fn is_idle_quiet(
     overlays: &RuntimeOverlays,
     effective: PowerProfile,
@@ -270,6 +289,7 @@ pub fn is_idle_quiet(
         && overlays.boosted_pids.is_empty()
         && effective != PowerProfile::Performance
         && !has_non_desktop_vip(procs, classes, cfg)
+        && !has_active_auth_daemon(procs)
 }
 
 impl RuntimeOverlays {
@@ -783,6 +803,69 @@ fn is_terminal_emulator(p: &ProcessSnapshot) -> bool {
         .any(|t| comm == *t || exe.as_deref() == Some(*t))
 }
 
+fn is_terminal_multiplexer(p: &ProcessSnapshot) -> bool {
+    const MUXES: &[&str] = &["tmux", "tmux: server", "screen", "zellij", "dtach", "abduco"];
+    let comm = p.comm.to_ascii_lowercase();
+    let exe = p.exe_name.as_deref().map(|s| s.to_ascii_lowercase());
+    MUXES
+        .iter()
+        .any(|m| comm == *m || exe.as_deref() == Some(*m))
+}
+
+/// Returns true only if `p` is attached directly to a terminal emulator / multiplexer PTY
+/// (not a sub-PTY opened by an agent/CLI inside another PTY, not a container, and not a
+/// `system.slice` VT service such as `kmsconvt@tty4.service`).
+pub fn is_eligible_terminal_pty(
+    p: &ProcessSnapshot,
+    by_pid: &HashMap<i32, &ProcessSnapshot>,
+) -> bool {
+    if tty_pts_minor(p.tty_nr).is_none()
+        || is_container_cgroup(&p.cgroup)
+        || p.cgroup.contains("/system.slice/")
+    {
+        return false;
+    }
+    let mut ppid = p.ppid;
+    let mut depth = 0;
+    while ppid > 1 && depth < 16 {
+        let Some(parent) = by_pid.get(&ppid) else {
+            return true;
+        };
+        if parent.tty_nr != p.tty_nr {
+            if parent.tty_nr > 0 {
+                return false;
+            }
+            return parent.pid <= 1
+                || parent.comm.eq_ignore_ascii_case("systemd")
+                || is_terminal_emulator(parent)
+                || is_terminal_multiplexer(parent);
+        }
+        if parent.ppid == ppid {
+            return false;
+        }
+        ppid = parent.ppid;
+        depth += 1;
+    }
+    true
+}
+
+/// Collect PTY minor numbers belonging to eligible terminal foreground process groups.
+pub fn eligible_terminal_pty_minors(procs: &[ProcessSnapshot]) -> HashSet<u32> {
+    let by_pid: HashMap<i32, &ProcessSnapshot> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mut minors = HashSet::new();
+    for p in procs {
+        if p.is_kernel_thread || p.pgrp <= 0 || p.pgrp != p.tpgid {
+            continue;
+        }
+        if let Some(minor) = tty_pts_minor(p.tty_nr)
+            && is_eligible_terminal_pty(p, &by_pid)
+        {
+            minors.insert(minor);
+        }
+    }
+    minors
+}
+
 fn is_focused_terminal_helper(p: &ProcessSnapshot, patterns: &[String]) -> bool {
     // Match helper daemons like `kukka-host-agent` when `kukka` is focused.
     let exe = p.exe_name.as_deref().map(|s| s.to_ascii_lowercase());
@@ -889,6 +972,7 @@ pub fn classify_processes(
             && p.pgrp > 0
             && p.pgrp == p.tpgid
             && tty_pts_minor(p.tty_nr).is_some_and(|m| overlays.active_pty_minors.contains(&m))
+            && is_eligible_terminal_pty(p, &by_pid)
         {
             no_inherit_vip.insert(p.pid);
             continue;
@@ -1145,6 +1229,140 @@ pub fn resolve_platform_profile_restore(
     Some(saved_profile.to_string())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PpdHold {
+    pub app_id: String,
+    pub profile: String,
+    pub reason: String,
+}
+
+pub const GSD_POWER_APP_ID: &str = "org.gnome.SettingsDaemon.Power";
+pub const ORPHANED_HOLD_AC_GRACE_SECS: u64 = 3;
+pub const ORPHANED_HOLD_CHECK_COOLDOWN_SECS: u64 = 5;
+pub const ORPHANED_HOLD_RESTORE_COOLDOWN_SECS: u64 = 60;
+pub const ORPHANED_HOLD_MAX_BACKOFF_SECS: u64 = 160;
+
+/// Return the non-`power-saver` base profile to restore if AC is connected while
+/// TuneD's active profile is still `power-saver` and `ppd_base_profile` indicates
+/// the user did not manually select `power-saver`.
+pub fn orphaned_hold_restore_candidate(
+    on_ac: bool,
+    active_profile: PowerProfile,
+    ppd_base_profile: Option<PowerProfile>,
+) -> Option<PowerProfile> {
+    if !on_ac || active_profile != PowerProfile::PowerSaver {
+        return None;
+    }
+    ppd_base_profile.filter(|&base| base != PowerProfile::PowerSaver)
+}
+
+/// Decide whether to clear an orphaned `org.gnome.SettingsDaemon.Power` low-battery
+/// `power-saver` hold on AC. Fails closed unless `holds` is non-empty and every
+/// active hold belongs to `org.gnome.SettingsDaemon.Power` for `power-saver`.
+pub fn should_clear_orphaned_low_battery_hold(
+    on_ac: bool,
+    active_profile: PowerProfile,
+    ppd_base_profile: Option<PowerProfile>,
+    holds: &[PpdHold],
+) -> Option<PowerProfile> {
+    let target = orphaned_hold_restore_candidate(on_ac, active_profile, ppd_base_profile)?;
+    if holds.is_empty() {
+        return None;
+    }
+    let all_gsd_power_saver = holds
+        .iter()
+        .all(|h| h.app_id == GSD_POWER_APP_ID && h.profile == PowerProfile::PowerSaver.as_str());
+    all_gsd_power_saver.then_some(target)
+}
+
+/// Debounce and rate-limit D-Bus `ActiveProfileHolds` queries when AC is present
+/// during `power-saver` with a non-`power-saver` PPD base profile.
+#[derive(Debug, Default)]
+pub struct OrphanedHoldTracker {
+    candidate_since: Option<Instant>,
+    last_query_at: Option<Instant>,
+    last_restore_at: Option<Instant>,
+    failures: u32,
+}
+
+impl OrphanedHoldTracker {
+    fn query_cooldown(&self) -> Duration {
+        let shift = self.failures.min(5);
+        let secs = ORPHANED_HOLD_CHECK_COOLDOWN_SECS
+            .saturating_mul(1u64 << shift)
+            .min(ORPHANED_HOLD_MAX_BACKOFF_SECS);
+        Duration::from_secs(secs)
+    }
+
+    /// Return `Some(target)` when the AC grace window has elapsed and the query
+    /// cooldown / post-restore hold-off allows inspecting `ActiveProfileHolds`.
+    pub fn poll_due(
+        &mut self,
+        now: Instant,
+        on_ac: bool,
+        active_profile: PowerProfile,
+        ppd_base_profile: Option<PowerProfile>,
+    ) -> Option<PowerProfile> {
+        let Some(target) =
+            orphaned_hold_restore_candidate(on_ac, active_profile, ppd_base_profile)
+        else {
+            self.reset();
+            return None;
+        };
+
+        let since = *self.candidate_since.get_or_insert(now);
+        if now.duration_since(since) < Duration::from_secs(ORPHANED_HOLD_AC_GRACE_SECS) {
+            return None;
+        }
+        if self.last_restore_at.is_some_and(|prev| {
+            now.duration_since(prev) < Duration::from_secs(ORPHANED_HOLD_RESTORE_COOLDOWN_SECS)
+        }) {
+            return None;
+        }
+        let cooldown = self.query_cooldown();
+        if self
+            .last_query_at
+            .is_some_and(|prev| now.duration_since(prev) < cooldown)
+        {
+            return None;
+        }
+        self.last_query_at = Some(now);
+        Some(target)
+    }
+
+    /// Next instant when `poll_due` should be re-evaluated.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let since = self.candidate_since?;
+        let mut due = since + Duration::from_secs(ORPHANED_HOLD_AC_GRACE_SECS);
+        if let Some(prev) = self.last_restore_at {
+            due = due.max(prev + Duration::from_secs(ORPHANED_HOLD_RESTORE_COOLDOWN_SECS));
+        }
+        if let Some(prev) = self.last_query_at {
+            due = due.max(prev + self.query_cooldown());
+        }
+        Some(due)
+    }
+
+    /// Record a successful restore and enforce a post-restore hold-off window.
+    pub fn note_restore_ok(&mut self, now: Instant) {
+        self.last_restore_at = Some(now);
+        self.reset();
+    }
+
+    /// Record a failed restore attempt so subsequent retries back off exponentially.
+    pub fn note_restore_err(&mut self, now: Instant) {
+        self.last_query_at = Some(now);
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    /// Clear active candidate tracking state after leaving candidate conditions.
+    pub fn reset(&mut self) {
+        self.candidate_since = None;
+        self.last_query_at = None;
+        self.failures = 0;
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct PolicyState {
     original_nice: HashMap<ThreadKey, i32>,
@@ -1173,14 +1391,21 @@ impl PolicyState {
         let eff_lpe_mhz =
             resolve_lpe_max_mhz(profile, on_ac, idle_quiet, lpe_max_mhz_override, cfg);
         let want_turbo = turbo_override.unwrap_or(s.turbo);
+        let ac_balanced_idle = idle_quiet && on_ac && profile == PowerProfile::Balanced;
         let mut per_cpu_epp = Vec::with_capacity(topo.all_cpus.len());
         let mut per_cpu_max_khz = Vec::with_capacity(topo.all_cpus.len());
         for &cpu in &topo.all_cpus {
             let is_eff = topo.is_hybrid && topo.eff_cpus.contains(&cpu);
             let epp = if idle_quiet && profile != PowerProfile::Performance {
-                // Nobody touching keyboard/mouse and no active media/CLI boost: let P-cores
-                // glide down to 400 MHz and deep C-states immediately instead of holding 1200+ MHz.
-                "power".to_string()
+                if is_eff && ac_balanced_idle {
+                    // On AC in Balanced Idle, keep LP-E cores responsive for background builds
+                    // while P-cores drop to "power" EPP and sleep in C10.
+                    s.e_core_epp.clone()
+                } else {
+                    // Nobody touching keyboard/mouse and no active media/CLI boost: let P-cores
+                    // (and battery LP-E) glide down to 400 MHz and deep C-states immediately.
+                    "power".to_string()
+                }
             } else if is_eff {
                 s.e_core_epp.clone()
             } else {
@@ -1195,7 +1420,8 @@ impl PolicyState {
             per_cpu_max_khz.push((cpu, max_khz));
         }
         DesiredSysfs {
-            no_turbo: !want_turbo || (idle_quiet && profile != PowerProfile::Performance),
+            no_turbo: !want_turbo
+                || (idle_quiet && !ac_balanced_idle && profile != PowerProfile::Performance),
             per_cpu_epp,
             per_cpu_max_khz,
         }
@@ -1227,10 +1453,20 @@ impl PolicyState {
             return None;
         }
 
-        // Threads spawned by a boosted VIP app (or surviving a daemon restart) inherit `vip_nice`
-        // (-5). Treat that as normal nice 0 so they are ALWAYS cleanly demoted when backgrounded,
-        // while still leaving genuine high-priority audio/RT-adjacent threads (<= -10) untouched.
-        let recorded_nice = if current_nice == s.vip_nice && s.vip_nice < 0 {
+        // Threads spawned by a boosted VIP app, a demoted BG process, or surviving a daemon
+        // restart inherit `vip_nice` (-5) or `other_nice` (+5/+15/+19). Normalize any
+        // lapmode-managed nice back to 0 so profile transitions (e.g. Balanced -> Performance)
+        // restore default scheduling priority, while leaving custom user nice and RT/audio
+        // threads (<= -10) untouched.
+        let is_lapmode_managed_nice = (current_nice < 0
+            && (current_nice == cfg.power_saver.vip_nice
+                || current_nice == cfg.balanced.vip_nice
+                || current_nice == cfg.balanced_ac.vip_nice))
+            || (current_nice > 0
+                && (current_nice == cfg.power_saver.other_nice
+                    || current_nice == cfg.balanced.other_nice
+                    || current_nice == cfg.balanced_ac.other_nice));
+        let recorded_nice = if is_lapmode_managed_nice {
             0
         } else {
             current_nice
@@ -1821,15 +2057,15 @@ mod tests {
             )
             .unwrap();
         assert_eq!(t_other_ac.cpu_pool, CpuPool::Eff);
-        assert_eq!(t_other_ac.uclamp_max, 512);
-        assert_eq!(t_other_ac.nice, Some(10));
+        assert_eq!(t_other_ac.uclamp_max, 1024);
+        assert_eq!(t_other_ac.nice, Some(5));
 
         // Live BG pool override moves BG thread immediately without changing profile
         let t_other_1 = st
             .plan_thread(
                 other,
                 ProcessClass::Other,
-                10,
+                5,
                 PowerProfile::Balanced,
                 true,
                 false,
@@ -1964,18 +2200,13 @@ mod tests {
             vec![
                 (0, "balance_performance".into()),
                 (1, "balance_performance".into()),
-                (4, "balance_power".into()),
-                (5, "balance_power".into()),
+                (4, "balance_performance".into()),
+                (5, "balance_performance".into()),
             ]
         );
         assert_eq!(
             sys_bal_ac.per_cpu_max_khz,
-            vec![
-                (0, None),
-                (1, None),
-                (4, Some(2_400_000)),
-                (5, Some(2_400_000)),
-            ]
+            vec![(0, None), (1, None), (4, None), (5, None)]
         );
 
         let sys_override = PolicyState::desired_sysfs(
@@ -2027,7 +2258,8 @@ mod tests {
             ]
         );
 
-        // On AC during idle_quiet: turbo off + power EPP, but LP-E keeps AC 2400 MHz cap
+        // On AC during idle_quiet in balanced: P-cores relax to "power" EPP while LP-E stays
+        // uncapped with turbo enabled and balance_performance EPP for background builds.
         let sys_idle_ac = PolicyState::desired_sysfs(
             PowerProfile::Balanced,
             true,
@@ -2037,14 +2269,51 @@ mod tests {
             &cfg,
             &topo,
         );
-        assert!(sys_idle_ac.no_turbo);
+        assert!(!sys_idle_ac.no_turbo);
+        assert_eq!(
+            sys_idle_ac.per_cpu_epp,
+            vec![
+                (0, "power".into()),
+                (1, "power".into()),
+                (4, "balance_performance".into()),
+                (5, "balance_performance".into()),
+            ]
+        );
         assert_eq!(
             sys_idle_ac.per_cpu_max_khz,
+            vec![(0, None), (1, None), (4, None), (5, None)]
+        );
+
+        // Explicit turbo_override=false during AC balanced idle_quiet still disables turbo.
+        let sys_idle_ac_no_turbo = PolicyState::desired_sysfs(
+            PowerProfile::Balanced,
+            true,
+            true,
+            None,
+            Some(false),
+            &cfg,
+            &topo,
+        );
+        assert!(sys_idle_ac_no_turbo.no_turbo);
+
+        // PowerSaver on AC during idle_quiet still disables turbo and sets all cores to "power".
+        let sys_idle_ac_eco = PolicyState::desired_sysfs(
+            PowerProfile::PowerSaver,
+            true,
+            true,
+            None,
+            None,
+            &cfg,
+            &topo,
+        );
+        assert!(sys_idle_ac_eco.no_turbo);
+        assert_eq!(
+            sys_idle_ac_eco.per_cpu_epp,
             vec![
-                (0, None),
-                (1, None),
-                (4, Some(2_400_000)),
-                (5, Some(2_400_000)),
+                (0, "power".into()),
+                (1, "power".into()),
+                (4, "power".into()),
+                (5, "power".into()),
             ]
         );
 
@@ -2071,7 +2340,7 @@ mod tests {
                 &cfg,
             )
             .unwrap();
-        assert_eq!(t_active.cpu_pool, CpuPool::All);
+        assert_eq!(t_active.cpu_pool, CpuPool::Perf);
         assert_eq!(t_active.uclamp_min, 768);
         let bg_active = st
             .plan_thread(
@@ -2161,7 +2430,7 @@ mod tests {
                 &cfg,
             )
             .unwrap();
-        assert_eq!(t_wake.cpu_pool, CpuPool::All);
+        assert_eq!(t_wake.cpu_pool, CpuPool::Perf);
         assert_eq!(t_wake.uclamp_min, 768);
         assert_eq!(t_wake.nice, Some(-5));
         let bg_wake = st
@@ -2892,6 +3161,55 @@ mod tests {
             &cfg
         ));
 
+        // Baseline after removing obs VIP: idle_quiet returns to true
+        ov.remove_session_vip("obs".into());
+        let classes_baseline = classify_processes(&procs, &cfg, &ov);
+        assert!(is_idle_quiet(
+            &ov,
+            PowerProfile::Balanced,
+            &procs,
+            &classes_baseline,
+            &cfg
+        ));
+
+        // User-slice process spoofed as `fprintd` must NOT suppress p-sleep
+        let mut procs_with_fake_fprintd = procs.clone();
+        procs_with_fake_fprintd.push(mk_proc(
+            299,
+            1000,
+            "fprintd",
+            Some("fprintd"),
+            "0::/user.slice/user-1000.slice/app.slice/app-fake.scope",
+        ));
+        let classes_fake_fp = classify_processes(&procs_with_fake_fprintd, &cfg, &ov);
+        assert!(!has_active_auth_daemon(&procs_with_fake_fprintd));
+        assert!(is_idle_quiet(
+            &ov,
+            PowerProfile::Balanced,
+            &procs_with_fake_fprintd,
+            &classes_fake_fp,
+            &cfg
+        ));
+
+        // Real system fprintd.service during fingerprint unlock keeps gnome-shell off LP-E p-sleep
+        let mut procs_with_fprintd = procs.clone();
+        procs_with_fprintd.push(mk_proc(
+            300,
+            1,
+            "fprintd",
+            Some("fprintd"),
+            "0::/system.slice/fprintd.service",
+        ));
+        let classes_fp = classify_processes(&procs_with_fprintd, &cfg, &ov);
+        assert!(has_active_auth_daemon(&procs_with_fprintd));
+        assert!(!is_idle_quiet(
+            &ov,
+            PowerProfile::Balanced,
+            &procs_with_fprintd,
+            &classes_fp,
+            &cfg
+        ));
+
         // If configured e_core_max_freq_mhz is already lower than 1000 (e.g. 800), never raise it
         cfg.balanced.e_core_max_freq_mhz = 800;
         assert_eq!(
@@ -3019,5 +3337,606 @@ mod tests {
             &classes_idle,
             &cfg
         ));
+    }
+
+    #[test]
+    fn focused_vip_pins_to_perf_cores_in_balanced_and_eco_to_evict_from_lpe() {
+        let cfg = Config::default();
+        let mut st = PolicyState::default();
+        let browser = ThreadKey {
+            tid: 9001,
+            starttime: 55,
+        };
+
+        // Backgrounded browser is pinned to LP-E (`e-half`) on battery
+        let bg = st
+            .plan_thread(
+                browser,
+                ProcessClass::Other,
+                0,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(bg.cpu_pool, CpuPool::EffHalf);
+
+        // Focusing browser in Balanced (battery) must target `CpuPool::Perf` (P-cores only),
+        // forcing immediate kernel migration off throttled LP-E cores instead of widening to All.
+        let fg_bat = st
+            .plan_thread(
+                browser,
+                ProcessClass::Vip,
+                15,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(fg_bat.cpu_pool, CpuPool::Perf);
+        assert_eq!(fg_bat.nice, Some(-5));
+
+        // Same on AC (`balanced-ac`) and Power Saver (`power-saver`)
+        assert_eq!(
+            cfg.profile_settings_for(PowerProfile::Balanced, true).vip_cpus,
+            CpuPool::Perf
+        );
+        assert_eq!(
+            cfg.profile_settings_for(PowerProfile::PowerSaver, false).vip_cpus,
+            CpuPool::Perf
+        );
+        // Performance mode still restores all cores uncapped
+        let perf = st
+            .plan_thread(
+                browser,
+                ProcessClass::Vip,
+                -5,
+                PowerProfile::Performance,
+                false,
+                false,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(perf.cpu_pool, CpuPool::All);
+    }
+
+    #[test]
+    fn orphaned_low_battery_hold_policy() {
+        let gsd_hold = PpdHold {
+            app_id: GSD_POWER_APP_ID.to_string(),
+            profile: "power-saver".to_string(),
+            reason: "Low battery level".to_string(),
+        };
+        let agentleman_hold = PpdHold {
+            app_id: "agentleman".to_string(),
+            profile: "power-saver".to_string(),
+            reason: "Lid closed".to_string(),
+        };
+
+        // Clears orphaned gsd-power hold on AC when base profile is balanced or performance.
+        assert_eq!(
+            should_clear_orphaned_low_battery_hold(
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced),
+                std::slice::from_ref(&gsd_hold),
+            ),
+            Some(PowerProfile::Balanced)
+        );
+        assert_eq!(
+            should_clear_orphaned_low_battery_hold(
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Performance),
+                std::slice::from_ref(&gsd_hold),
+            ),
+            Some(PowerProfile::Performance)
+        );
+
+        // Does not clear on battery.
+        assert_eq!(
+            should_clear_orphaned_low_battery_hold(
+                false,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced),
+                std::slice::from_ref(&gsd_hold),
+            ),
+            None
+        );
+
+        // Does not clear when user manually chose power-saver or base profile is unknown.
+        assert_eq!(
+            should_clear_orphaned_low_battery_hold(
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::PowerSaver),
+                std::slice::from_ref(&gsd_hold),
+            ),
+            None
+        );
+        assert_eq!(
+            should_clear_orphaned_low_battery_hold(
+                true,
+                PowerProfile::PowerSaver,
+                None,
+                std::slice::from_ref(&gsd_hold),
+            ),
+            None
+        );
+
+        // Does not clear when holds is empty.
+        assert_eq!(
+            should_clear_orphaned_low_battery_hold(
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced),
+                &[],
+            ),
+            None
+        );
+
+        // Does not clear when another app holds power-saver (alone or alongside gsd-power).
+        assert_eq!(
+            should_clear_orphaned_low_battery_hold(
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced),
+                std::slice::from_ref(&agentleman_hold),
+            ),
+            None
+        );
+        assert_eq!(
+            should_clear_orphaned_low_battery_hold(
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced),
+                &[gsd_hold.clone(), agentleman_hold],
+            ),
+            None
+        );
+
+        // Does not clear non-power-saver hold.
+        let gsd_perf_hold = PpdHold {
+            app_id: GSD_POWER_APP_ID.to_string(),
+            profile: "performance".to_string(),
+            reason: "Other".to_string(),
+        };
+        assert_eq!(
+            should_clear_orphaned_low_battery_hold(
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced),
+                &[gsd_perf_hold],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn orphaned_hold_tracker_respects_grace_cooldown_and_reset() {
+        let mut tracker = OrphanedHoldTracker::default();
+        let t0 = Instant::now();
+
+        assert_eq!(tracker.next_deadline(), None);
+
+        // Enters candidate state on AC + PowerSaver + Balanced base: waits 3s grace.
+        assert_eq!(
+            tracker.poll_due(
+                t0,
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced)
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.next_deadline(),
+            Some(t0 + Duration::from_secs(ORPHANED_HOLD_AC_GRACE_SECS))
+        );
+
+        // Still within 3s grace.
+        assert_eq!(
+            tracker.poll_due(
+                t0 + Duration::from_secs(2),
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced)
+            ),
+            None
+        );
+
+        // At 3s grace: fires first query and sets 5s cooldown.
+        let t3 = t0 + Duration::from_secs(3);
+        assert_eq!(
+            tracker.poll_due(
+                t3,
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced)
+            ),
+            Some(PowerProfile::Balanced)
+        );
+        assert_eq!(
+            tracker.next_deadline(),
+            Some(t3 + Duration::from_secs(ORPHANED_HOLD_CHECK_COOLDOWN_SECS))
+        );
+
+        // Within 5s cooldown: suppressed.
+        assert_eq!(
+            tracker.poll_due(
+                t3 + Duration::from_secs(4),
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced)
+            ),
+            None
+        );
+
+        // After 5s cooldown: fires again.
+        let t8 = t3 + Duration::from_secs(5);
+        assert_eq!(
+            tracker.poll_due(
+                t8,
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced)
+            ),
+            Some(PowerProfile::Balanced)
+        );
+
+        // Unplugging resets tracker immediately; replugging restarts 3s grace.
+        assert_eq!(
+            tracker.poll_due(
+                t8 + Duration::from_secs(1),
+                false,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced)
+            ),
+            None
+        );
+        assert_eq!(tracker.next_deadline(), None);
+
+        let t10 = t8 + Duration::from_secs(2);
+        assert_eq!(
+            tracker.poll_due(
+                t10,
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced)
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.next_deadline(),
+            Some(t10 + Duration::from_secs(ORPHANED_HOLD_AC_GRACE_SECS))
+        );
+
+        // Profile leaving power-saver also resets.
+        assert_eq!(
+            tracker.poll_due(
+                t10 + Duration::from_secs(3),
+                true,
+                PowerProfile::Balanced,
+                Some(PowerProfile::Balanced)
+            ),
+            None
+        );
+        assert_eq!(tracker.next_deadline(), None);
+
+        // note_restore_err backs off (5s -> 10s -> 20s).
+        let t20 = t10 + Duration::from_secs(10);
+        assert_eq!(
+            tracker.poll_due(
+                t20,
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced)
+            ),
+            None
+        );
+        let t23 = t20 + Duration::from_secs(3);
+        assert_eq!(
+            tracker.poll_due(
+                t23,
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced)
+            ),
+            Some(PowerProfile::Balanced)
+        );
+        tracker.note_restore_err(t23);
+        assert_eq!(
+            tracker.next_deadline(),
+            Some(t23 + Duration::from_secs(10))
+        );
+        assert_eq!(
+            tracker.poll_due(
+                t23 + Duration::from_secs(9),
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced)
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.poll_due(
+                t23 + Duration::from_secs(10),
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced)
+            ),
+            Some(PowerProfile::Balanced)
+        );
+
+        // note_restore_ok enforces 60s hold-off even if power-saver returns right away.
+        let t33 = t23 + Duration::from_secs(10);
+        tracker.note_restore_ok(t33);
+        assert_eq!(tracker.next_deadline(), None);
+        assert_eq!(
+            tracker.poll_due(
+                t33 + Duration::from_secs(1),
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced)
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.next_deadline(),
+            Some(t33 + Duration::from_secs(ORPHANED_HOLD_RESTORE_COOLDOWN_SECS))
+        );
+        assert_eq!(
+            tracker.poll_due(
+                t33 + Duration::from_secs(59),
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced)
+            ),
+            None
+        );
+        assert_eq!(
+            tracker.poll_due(
+                t33 + Duration::from_secs(60),
+                true,
+                PowerProfile::PowerSaver,
+                Some(PowerProfile::Balanced)
+            ),
+            Some(PowerProfile::Balanced)
+        );
+    }
+
+    #[test]
+    fn nested_agent_pty_and_kmscon_are_ineligible_while_direct_terminal_tab_is_eligible() {
+        let cfg = Config::default();
+        let mut ov = RuntimeOverlays::default();
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(100),
+                tokens: vec!["dev.kukka.kukka".into(), "kukka".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(3),
+        );
+
+        let pts5 = (136 << 8) | 5;
+        let pts6 = (136 << 8) | 6;
+        let pts17 = (136 << 8) | 17;
+        let pts0 = 136 << 8;
+
+        // Direct terminal host agent -> zsh -> nvim on pts/5 (eligible)
+        let mut host_agent = mk_proc(
+            50,
+            1,
+            "kukka-host-agen",
+            Some("kukka-host-agent"),
+            "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-a.scope",
+        );
+        host_agent.tty_nr = 0;
+
+        let mut direct_zsh = mk_proc(
+            51,
+            50,
+            "zsh",
+            Some("zsh"),
+            "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-5.scope",
+        );
+        direct_zsh.tty_nr = pts5;
+        direct_zsh.pgrp = 51;
+        direct_zsh.tpgid = 52;
+
+        let mut direct_nvim = mk_proc(
+            52,
+            51,
+            "nvim",
+            Some("nvim"),
+            "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-5.scope",
+        );
+        direct_nvim.tty_nr = pts5;
+        direct_nvim.pgrp = 52;
+        direct_nvim.tpgid = 52;
+
+        // Another tab runs agy on pts/6, which spawns bash -> web3 on sub-PTY pts/17 (ineligible!)
+        let mut tab_zsh = mk_proc(
+            60,
+            50,
+            "zsh",
+            Some("zsh"),
+            "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-6.scope",
+        );
+        tab_zsh.tty_nr = pts6;
+        tab_zsh.pgrp = 60;
+        tab_zsh.tpgid = 61;
+
+        let mut agent = mk_proc(
+            61,
+            60,
+            "agy",
+            Some("agy"),
+            "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-6.scope",
+        );
+        agent.tty_nr = pts6;
+        agent.pgrp = 61;
+        agent.tpgid = 61;
+
+        let mut agent_bash = mk_proc(
+            62,
+            61,
+            "bash",
+            Some("bash"),
+            "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-6.scope",
+        );
+        agent_bash.tty_nr = pts17;
+        agent_bash.pgrp = 62;
+        agent_bash.tpgid = 63;
+
+        let mut agent_web3 = mk_proc(
+            63,
+            62,
+            "web3",
+            Some("web3"),
+            "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-6.scope",
+        );
+        agent_web3.tty_nr = pts17;
+        agent_web3.pgrp = 63;
+        agent_web3.tpgid = 63;
+
+        // System-slice VT service login on pts/0 (ineligible)
+        let mut kmscon_login = mk_proc(
+            70,
+            1,
+            "login",
+            Some("login"),
+            "0::/system.slice/system-kmsconvt.slice/kmsconvt@tty4.service",
+        );
+        kmscon_login.tty_nr = pts0;
+        kmscon_login.pgrp = 70;
+        kmscon_login.tpgid = 70;
+
+        let kukka_ui = mk_proc(
+            100,
+            1,
+            "kukka",
+            Some("kukka"),
+            "0::/user.slice/user-1000.slice/app.slice/app-flatpak-dev.kukka.Kukka-1.scope",
+        );
+
+        let procs = vec![
+            kukka_ui,
+            host_agent,
+            direct_zsh,
+            direct_nvim,
+            tab_zsh,
+            agent,
+            agent_bash,
+            agent_web3,
+            kmscon_login,
+        ];
+
+        let eligible = eligible_terminal_pty_minors(&procs);
+        assert!(eligible.contains(&5));
+        assert!(eligible.contains(&6));
+        assert!(!eligible.contains(&17));
+        assert!(!eligible.contains(&0));
+
+        // Even if pts/17 somehow got into active_pty_minors, classify_processes must NOT boost agent_web3
+        ov.active_pty_minors.insert(5);
+        ov.active_pty_minors.insert(17);
+        let map = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(map[&52], ProcessClass::Vip);
+        assert_eq!(map[&63], ProcessClass::Other);
+    }
+
+    #[test]
+    fn inherited_lapmode_other_nice_normalizes_to_zero_on_upgrade() {
+        let cfg = Config::default();
+        let mut st = PolicyState::default();
+
+        for (tid, inherited) in [(1001, 5), (1002, 15), (1003, 19)] {
+            let key = ThreadKey { tid, starttime: 1 };
+            let target = st
+                .plan_thread(
+                    key,
+                    ProcessClass::Other,
+                    inherited,
+                    PowerProfile::Balanced,
+                    true,
+                    false,
+                    None,
+                    &cfg,
+                )
+                .unwrap();
+            assert_eq!(target.nice, Some(5));
+
+            // Switching to Performance restores nice to 0, not the inherited lapmode nice
+            let restored = st
+                .plan_thread(
+                    key,
+                    ProcessClass::Other,
+                    5,
+                    PowerProfile::Performance,
+                    true,
+                    false,
+                    None,
+                    &cfg,
+                )
+                .unwrap();
+            assert_eq!(restored.nice, Some(0));
+        }
+
+        // Non-lapmode custom user nice (e.g. +10) is preserved
+        let custom = ThreadKey {
+            tid: 1004,
+            starttime: 1,
+        };
+        let t_custom = st
+            .plan_thread(
+                custom,
+                ProcessClass::Other,
+                10,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(t_custom.nice, Some(15));
+        let r_custom = st
+            .plan_thread(
+                custom,
+                ProcessClass::Other,
+                15,
+                PowerProfile::Performance,
+                false,
+                false,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(r_custom.nice, Some(10));
+
+        // Genuine RT/audio nice <= -10 stays untouched
+        let rt = ThreadKey {
+            tid: 1005,
+            starttime: 1,
+        };
+        assert!(
+            st.plan_thread(
+                rt,
+                ProcessClass::Other,
+                -11,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg,
+            )
+            .is_none()
+        );
     }
 }

@@ -21,7 +21,8 @@ use energy::{
 };
 use linux::{EventWatcher, InputIdleMonitor, ProcScanCache, WakeEvent};
 use policy::{
-    FocusTarget, PolicyState, ProcessClass, RuntimeOverlays, ThreadKey, classify_processes,
+    FocusTarget, OrphanedHoldTracker, PolicyState, ProcessClass, RuntimeOverlays, ThreadKey,
+    classify_processes,
 };
 use topology::{CpuPool, CpuTopology, format_cpu_list};
 
@@ -534,6 +535,7 @@ fn run_status(config_path: &str) {
     }
     ov.update_active_vt_state(active_vt.clone(), active_vt_session, &cfg);
 
+    let procs = linux::scan_processes();
     if focus_active {
         ov.focus_active = true;
         ov.user_input_idle = input_idle;
@@ -545,7 +547,8 @@ fn run_status(config_path: &str) {
             ov.current_focus = Some(FocusTarget { pid: None, tokens });
         }
         if policy::is_focused_terminal(&ov) && ov.is_focus_boost_active() {
-            ov.active_pty_minors = linux::scan_recently_typed_ptys(12);
+            let eligible = policy::eligible_terminal_pty_minors(&procs);
+            ov.active_pty_minors = linux::scan_recently_typed_ptys(12, Some(&eligible));
         }
     }
 
@@ -729,7 +732,6 @@ fn run_status(config_path: &str) {
         );
     }
 
-    let procs = linux::scan_processes();
     let classes = classify_processes(&procs, &cfg, &ov);
     let mut vip_groups: BTreeMap<String, usize> = BTreeMap::new();
     let mut other_groups: BTreeMap<String, usize> = BTreeMap::new();
@@ -863,6 +865,7 @@ fn run_check(config_path: &str) {
         uptime_ticks: linux::read_uptime_ticks(),
         ..Default::default()
     };
+    let procs = linux::scan_processes();
     if let Ok(live_info) = linux::send_control_command("STATUS") {
         let active_vt = extract_json_string(&live_info, "active_vt").or_else(linux::read_active_vt);
         let vt_focus = live_info.contains("\"vt_focus\":true");
@@ -881,7 +884,8 @@ fn run_check(config_path: &str) {
                 ov.current_focus = Some(FocusTarget { pid: None, tokens });
             }
             if policy::is_focused_terminal(&ov) {
-                ov.active_pty_minors = linux::scan_recently_typed_ptys(12);
+                let eligible = policy::eligible_terminal_pty_minors(&procs);
+                ov.active_pty_minors = linux::scan_recently_typed_ptys(12, Some(&eligible));
             }
         }
     } else {
@@ -890,7 +894,6 @@ fn run_check(config_path: &str) {
         ov.update_active_vt_state(active_vt, sess, &cfg);
     }
     let topo = linux::detect_topology();
-    let procs = linux::scan_processes();
     let classes = classify_processes(&procs, &cfg, &ov);
 
     let mut out = io::BufWriter::new(io::stdout().lock());
@@ -969,6 +972,7 @@ struct DaemonCtx {
     telemetry: TelemetryHistory,
     last_p_apps: Vec<String>,
     last_e_apps: Vec<String>,
+    orphaned_hold: OrphanedHoldTracker,
 }
 
 fn refresh_active_vt(overlays: &mut RuntimeOverlays, cfg: &Config) {
@@ -1051,6 +1055,7 @@ fn run_daemon(config_path: &str) {
         telemetry: TelemetryHistory::default(),
         last_p_apps: Vec::new(),
         last_e_apps: Vec::new(),
+        orphaned_hold: OrphanedHoldTracker::default(),
     };
     let mut settle_deadline: Option<Instant> = None;
 
@@ -1068,6 +1073,7 @@ fn run_daemon(config_path: &str) {
             settle_deadline,
             overlays.next_deadline(),
             input_monitor.next_deadline(),
+            ctx.orphaned_hold.next_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1087,7 +1093,8 @@ fn run_daemon(config_path: &str) {
             } else {
                 deadline
                     .duration_since(now)
-                    .as_millis()
+                    .as_micros()
+                    .div_ceil(1000)
                     .min(base_poll_ms as u128) as i32
             }
         } else {
@@ -1369,20 +1376,26 @@ fn handle_client(
                 .collect();
 
             let on_ac = linux::is_on_ac_power();
-            let graph_w = if now_w > 0.1 {
-                Some(now_w)
-            } else if pkg_now_mw > 50 {
-                Some(pkg_now_mw as f64 / 1000.0)
-            } else {
-                None
-            };
+            let bat_graph_w = (now_w > 0.1).then_some(now_w);
+            let pkg_graph_w = (pkg_now_mw > 50).then_some(pkg_now_mw as f64 / 1000.0);
             ctx.telemetry.push(
                 linux::unix_now_secs(),
-                graph_w,
+                bat_graph_w,
+                pkg_graph_w,
                 therm.pkg_temp_c,
                 therm.skin_temp_c,
             );
-            let (hist_p, hist_t, hist_s) = ctx.telemetry.snapshot();
+            let hist = ctx.telemetry.snapshot();
+            let using_pkg_w = now_w <= 0.1 && pkg_now_mw > 50;
+            let compat_power_hist = if using_pkg_w && !hist.pkg_power_dw.is_empty() {
+                &hist.pkg_power_dw
+            } else if !using_pkg_w && !hist.bat_power_dw.is_empty() {
+                &hist.bat_power_dw
+            } else if !hist.bat_power_dw.is_empty() {
+                &hist.bat_power_dw
+            } else {
+                &hist.pkg_power_dw
+            };
             let join_u16 = |v: &[u16]| -> String {
                 v.iter()
                     .map(|x| x.to_string())
@@ -1401,7 +1414,7 @@ fn handle_client(
                 || overlays.lpe_max_mhz_override.is_some()
                 || overlays.turbo_override.is_some();
             let resp = format!(
-                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"active_vt\":{},\"vt_focus\":{},\"vt_performance\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"idle_quiet\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"pkg_now_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"hist_step_secs\":{},\"hist_power_dw\":[{}],\"hist_pkg_c\":[{}],\"hist_skin_c\":[{}],\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"active_vt\":{},\"vt_focus\":{},\"vt_performance\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"idle_quiet\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"pkg_now_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"hist_step_secs\":{},\"hist_power_dw\":[{}],\"hist_bat_dw\":[{}],\"hist_pkg_dw\":[{}],\"hist_pkg_c\":[{}],\"hist_skin_c\":[{}],\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
                 eff.as_str(),
                 on_ac,
@@ -1440,9 +1453,11 @@ fn handle_client(
                 overlays.full_lease_pids.len(),
                 overlays.boosted_pids.len(),
                 ctx.telemetry.bucket_secs(),
-                join_u16(&hist_p),
-                join_u16(&hist_t),
-                join_u16(&hist_s),
+                join_u16(compat_power_hist),
+                join_u16(&hist.bat_power_dw),
+                join_u16(&hist.pkg_power_dw),
+                join_u16(&hist.pkg_c),
+                join_u16(&hist.skin_c),
                 cpus_json.join(","),
                 p_apps_json.join(","),
                 e_apps_json.join(","),
@@ -1815,13 +1830,60 @@ fn reconcile_once(
 
     // When a terminal window is focused AND active (not demoted on idle), refresh recently-typed PTYs.
     if policy::is_focused_terminal(overlays) && overlays.is_focus_boost_active() {
-        overlays.active_pty_minors = linux::scan_recently_typed_ptys(12);
+        let eligible = policy::eligible_terminal_pty_minors(&procs);
+        overlays.active_pty_minors = linux::scan_recently_typed_ptys(12, Some(&eligible));
     } else if !overlays.active_pty_minors.is_empty() {
         overlays.active_pty_minors.clear();
     }
 
     refresh_active_vt(overlays, cfg);
-    let (base_profile, raw_profile) = linux::read_active_profile();
+    let (mut base_profile, mut raw_profile) = linux::read_active_profile();
+    let mut on_ac = linux::is_on_ac_power();
+    let ppd_base = if on_ac && base_profile == PowerProfile::PowerSaver {
+        linux::read_ppd_base_profile()
+    } else {
+        None
+    };
+    if ctx
+        .orphaned_hold
+        .poll_due(now, on_ac, base_profile, ppd_base)
+        .is_some()
+        && let Some(holds) = linux::read_ppd_holds()
+        && let Some(restore_target) =
+            policy::should_clear_orphaned_low_battery_hold(on_ac, base_profile, ppd_base, &holds)
+    {
+        // Re-check right before writing so a concurrent user switch to power-saver
+        // or AC unplug during the busctl query is not overwritten.
+        let (recheck_active, recheck_raw) = linux::read_active_profile();
+        let recheck_on_ac = linux::is_on_ac_power();
+        let recheck_ppd_base = linux::read_ppd_base_profile();
+        on_ac = recheck_on_ac;
+        if policy::orphaned_hold_restore_candidate(recheck_on_ac, recheck_active, recheck_ppd_base)
+            == Some(restore_target)
+        {
+            eprintln!(
+                "lapmode: clearing orphaned {} power-saver hold on AC -> restoring {}",
+                policy::GSD_POWER_APP_ID,
+                restore_target.as_str()
+            );
+            match linux::set_ppd_profile(restore_target) {
+                Ok(()) => {
+                    ctx.orphaned_hold.note_restore_ok(Instant::now());
+                    let (new_base, new_raw) = linux::read_active_profile();
+                    base_profile = new_base;
+                    raw_profile = new_raw;
+                }
+                Err(e) => {
+                    ctx.orphaned_hold.note_restore_err(Instant::now());
+                    eprintln!("lapmode: failed to clear orphaned power-saver hold: {e}");
+                }
+            }
+        } else {
+            base_profile = recheck_active;
+            raw_profile = recheck_raw;
+            ctx.orphaned_hold.reset();
+        }
+    }
     let effective = overlays.effective_profile(base_profile, now);
     let profile_changed = ctx.last_effective != Some(effective);
     if profile_changed {
@@ -1856,7 +1918,6 @@ fn reconcile_once(
         }
     }
 
-    let on_ac = linux::is_on_ac_power();
     let desired_sysfs = PolicyState::desired_sysfs(
         effective,
         on_ac,
@@ -1964,15 +2025,15 @@ fn reconcile_once(
         // Keep 8-minute rolling sparkline history warm in the background (zero-EC temps only)
         let therm_bg = linux::read_temps_only();
         let bat_w = bat.power_now_uw as f64 / 1_000_000.0;
-        let bg_w = if bat_w > 0.1 {
-            Some(bat_w)
-        } else if ctx.last_pkg_now_mw > 50 {
-            Some(ctx.last_pkg_now_mw as f64 / 1000.0)
-        } else {
-            None
-        };
-        ctx.telemetry
-            .push(unix_ts, bg_w, therm_bg.pkg_temp_c, therm_bg.skin_temp_c);
+        let bat_graph_w = (bat_w > 0.1).then_some(bat_w);
+        let pkg_graph_w = (ctx.last_pkg_now_mw > 50).then_some(ctx.last_pkg_now_mw as f64 / 1000.0);
+        ctx.telemetry.push(
+            unix_ts,
+            bat_graph_w,
+            pkg_graph_w,
+            therm_bg.pkg_temp_c,
+            therm_bg.skin_temp_c,
+        );
         ctx.last_energy_ts = unix_ts;
         if now.duration_since(ctx.last_history_save) >= Duration::from_secs(120) {
             save_energy_history(&ctx.energy);

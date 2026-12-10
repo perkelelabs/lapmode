@@ -488,7 +488,10 @@ impl EnergyTracker {
                     }
                 }
                 _ => {
-                    out.push_str(&format!("Power draw     : {:.1} W (5m avg {:.1} W)\n", now_w, avg5_w));
+                    out.push_str(&format!(
+                        "Power draw     : {:.1} W (5m avg {:.1} W)\n",
+                        now_w, avg5_w
+                    ));
                 }
             }
         }
@@ -519,9 +522,13 @@ impl EnergyTracker {
                 delta_wh,
                 sess_avg_w
             ));
-            if status == BatteryStatus::Discharging && sess.active_secs >= 60.0 && sess_avg_w > 0.2 {
+            if status == BatteryStatus::Discharging && sess.active_secs >= 60.0 && sess_avg_w > 0.2
+            {
                 let sess_eta = ((energy_now_wh / sess_avg_w) * 3600.0) as u64;
-                out.push_str(&format!("  -> ~{} left at session pace", format_duration(sess_eta)));
+                out.push_str(&format!(
+                    "  -> ~{} left at session pace",
+                    format_duration(sess_eta)
+                ));
             }
             out.push('\n');
 
@@ -606,9 +613,20 @@ impl EnergyTracker {
         // Sparkline if we have >= 2 minutes of history
         if self.history.len() >= 2 {
             out.push('\n');
-            let slice: Vec<&HistoryBucket> = self.history.iter().rev().take(48).collect::<Vec<_>>().into_iter().rev().collect();
+            let slice: Vec<&HistoryBucket> = self
+                .history
+                .iter()
+                .rev()
+                .take(48)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
             let watts_spark = sparkline(
-                &slice.iter().map(|b| b.avg_power_mw as f64).collect::<Vec<_>>(),
+                &slice
+                    .iter()
+                    .map(|b| b.avg_power_mw as f64)
+                    .collect::<Vec<_>>(),
             );
             let pct_first = slice.first().map(|b| b.capacity_pct).unwrap_or(0);
             let pct_last = slice.last().map(|b| b.capacity_pct).unwrap_or(0);
@@ -716,20 +734,33 @@ fn sparkline(values: &[f64]) -> String {
         .collect()
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TelemetrySnapshot {
+    pub bat_power_dw: Vec<u16>,
+    pub pkg_power_dw: Vec<u16>,
+    pub pkg_c: Vec<u16>,
+    pub skin_c: Vec<u16>,
+}
+
 /// Rolling time-bucketed telemetry history for TUI and GNOME Shell sparklines.
 ///
 /// Averages incoming live samples into fixed `bucket_secs` (10s) windows so graphs
 /// scroll smoothly over 8 minutes (`48 * 10s`) instead of racing across on every tick.
+/// Keeps battery power (`bat_power_dw`) and RAPL CPU package power (`pkg_power_dw`)
+/// strictly separated so AC hold / charging transitions never mix units.
 #[derive(Debug, Clone)]
 pub struct TelemetryHistory {
     bucket_secs: u64,
     max_buckets: usize,
     power_dw: VecDeque<u16>,
+    pkg_dw: VecDeque<u16>,
     pkg_c: VecDeque<u16>,
     skin_c: VecDeque<u16>,
     cur_bucket: Option<u64>,
     power_sum: u64,
     power_cnt: u32,
+    pkg_w_sum: u64,
+    pkg_w_cnt: u32,
     pkg_sum: u64,
     pkg_cnt: u32,
     skin_sum: u64,
@@ -748,11 +779,14 @@ impl TelemetryHistory {
             bucket_secs: bucket_secs.max(1),
             max_buckets: max_buckets.max(2),
             power_dw: VecDeque::new(),
+            pkg_dw: VecDeque::new(),
             pkg_c: VecDeque::new(),
             skin_c: VecDeque::new(),
             cur_bucket: None,
             power_sum: 0,
             power_cnt: 0,
+            pkg_w_sum: 0,
+            pkg_w_cnt: 0,
             pkg_sum: 0,
             pkg_cnt: 0,
             skin_sum: 0,
@@ -764,7 +798,14 @@ impl TelemetryHistory {
         self.bucket_secs
     }
 
-    pub fn push(&mut self, unix_ts: u64, power_w: Option<f64>, pkg_c: Option<f64>, skin_c: Option<f64>) {
+    pub fn push(
+        &mut self,
+        unix_ts: u64,
+        bat_power_w: Option<f64>,
+        pkg_power_w: Option<f64>,
+        pkg_c: Option<f64>,
+        skin_c: Option<f64>,
+    ) {
         let bucket = unix_ts / self.bucket_secs;
         if let Some(prev) = self.cur_bucket
             && bucket != prev
@@ -773,11 +814,17 @@ impl TelemetryHistory {
         }
         self.cur_bucket = Some(bucket);
 
-        if let Some(w) = power_w
+        if let Some(w) = bat_power_w
             && w > 0.05
         {
             self.power_sum += (w * 10.0).round().clamp(0.0, u16::MAX as f64) as u64;
             self.power_cnt += 1;
+        }
+        if let Some(w) = pkg_power_w
+            && w > 0.05
+        {
+            self.pkg_w_sum += (w * 10.0).round().clamp(0.0, u16::MAX as f64) as u64;
+            self.pkg_w_cnt += 1;
         }
         if let Some(t) = pkg_c
             && t > 0.0
@@ -796,35 +843,51 @@ impl TelemetryHistory {
     fn flush_current(&mut self) {
         let limit = self.max_buckets.saturating_sub(1);
         if self.power_cnt > 0 {
-            self.power_dw.push_back((self.power_sum / self.power_cnt as u64) as u16);
+            self.power_dw
+                .push_back((self.power_sum / self.power_cnt as u64) as u16);
             while self.power_dw.len() > limit {
                 self.power_dw.pop_front();
             }
         }
+        if self.pkg_w_cnt > 0 {
+            self.pkg_dw
+                .push_back((self.pkg_w_sum / self.pkg_w_cnt as u64) as u16);
+            while self.pkg_dw.len() > limit {
+                self.pkg_dw.pop_front();
+            }
+        }
         if self.pkg_cnt > 0 {
-            self.pkg_c.push_back((self.pkg_sum / self.pkg_cnt as u64) as u16);
+            self.pkg_c
+                .push_back((self.pkg_sum / self.pkg_cnt as u64) as u16);
             while self.pkg_c.len() > limit {
                 self.pkg_c.pop_front();
             }
         }
         if self.skin_cnt > 0 {
-            self.skin_c.push_back((self.skin_sum / self.skin_cnt as u64) as u16);
+            self.skin_c
+                .push_back((self.skin_sum / self.skin_cnt as u64) as u16);
             while self.skin_c.len() > limit {
                 self.skin_c.pop_front();
             }
         }
         self.power_sum = 0;
         self.power_cnt = 0;
+        self.pkg_w_sum = 0;
+        self.pkg_w_cnt = 0;
         self.pkg_sum = 0;
         self.pkg_cnt = 0;
         self.skin_sum = 0;
         self.skin_cnt = 0;
     }
 
-    pub fn snapshot(&self) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+    pub fn snapshot(&self) -> TelemetrySnapshot {
         let mut p: Vec<u16> = self.power_dw.iter().copied().collect();
         if self.power_cnt > 0 {
             p.push((self.power_sum / self.power_cnt as u64) as u16);
+        }
+        let mut pw: Vec<u16> = self.pkg_dw.iter().copied().collect();
+        if self.pkg_w_cnt > 0 {
+            pw.push((self.pkg_w_sum / self.pkg_w_cnt as u64) as u16);
         }
         let mut t: Vec<u16> = self.pkg_c.iter().copied().collect();
         if self.pkg_cnt > 0 {
@@ -834,7 +897,12 @@ impl TelemetryHistory {
         if self.skin_cnt > 0 {
             s.push((self.skin_sum / self.skin_cnt as u64) as u16);
         }
-        (p, t, s)
+        TelemetrySnapshot {
+            bat_power_dw: p,
+            pkg_power_dw: pw,
+            pkg_c: t,
+            skin_c: s,
+        }
     }
 }
 
@@ -888,7 +956,12 @@ mod tests {
             dram_max_uj: Some(u64::MAX),
         };
         let p_ff_0 = mk_snap(10, "firefox", "0::/user.slice/ff.scope", 1000);
-        let p_pod_0 = mk_snap(20, "rustc", "0::/user.slice/libpod-abc.scope/container", 2000);
+        let p_pod_0 = mk_snap(
+            20,
+            "rustc",
+            "0::/user.slice/libpod-abc.scope/container",
+            2000,
+        );
         let mut classes = HashMap::new();
         classes.insert(10, ProcessClass::Vip);
         classes.insert(20, ProcessClass::Other);
@@ -908,7 +981,12 @@ mod tests {
             ..rapl0
         };
         let p_ff_1 = mk_snap(10, "firefox", "0::/user.slice/ff.scope", 1100);
-        let p_pod_1 = mk_snap(20, "rustc", "0::/user.slice/libpod-abc.scope/container", 2100);
+        let p_pod_1 = mk_snap(
+            20,
+            "rustc",
+            "0::/user.slice/libpod-abc.scope/container",
+            2100,
+        );
 
         tracker.record_sample(1010, bat1, rapl1, &[p_ff_1, p_pod_1], &classes);
 
@@ -917,11 +995,16 @@ mod tests {
         assert!(report.contains("5h 47m"), "report was:\n{report}");
         assert!(report.contains("7h 15m"), "report was:\n{report}");
         assert!(report.contains("firefox"), "report was:\n{report}");
-        assert!(report.contains("podman (containers)"), "report was:\n{report}");
+        assert!(
+            report.contains("podman (containers)"),
+            "report was:\n{report}"
+        );
 
         // Firefox (P-core weight 2.2) should be attributed more energy than podman (LP-E weight 1.0)
         let sess = tracker.session.as_ref().unwrap();
-        assert!(sess.apps["firefox"].energy_uwh > sess.apps["podman (containers)"].energy_uwh * 2.0);
+        assert!(
+            sess.apps["firefox"].energy_uwh > sess.apps["podman (containers)"].energy_uwh * 2.0
+        );
     }
 
     #[test]
@@ -951,25 +1034,41 @@ mod tests {
         let mut h = TelemetryHistory::new(10, 4);
 
         // Multiple samples within bucket 100 (t=1000..1009) average into a single bar
-        h.push(1001, Some(6.0), Some(48.0), Some(38.0));
-        h.push(1005, Some(8.0), Some(52.0), Some(40.0));
-        let (p, t, s) = h.snapshot();
-        assert_eq!(p, vec![70]); // 7.0W average in tenths
-        assert_eq!(t, vec![50]);
-        assert_eq!(s, vec![39]);
+        h.push(1001, Some(6.0), Some(4.0), Some(48.0), Some(38.0));
+        h.push(1005, Some(8.0), Some(6.0), Some(52.0), Some(40.0));
+        let snap = h.snapshot();
+        assert_eq!(snap.bat_power_dw, vec![70]); // 7.0W average in tenths
+        assert_eq!(snap.pkg_power_dw, vec![50]); // 5.0W average in tenths
+        assert_eq!(snap.pkg_c, vec![50]);
+        assert_eq!(snap.skin_c, vec![39]);
 
         // Crossing into buckets 101..105 finalizes previous bars and caps total at 4
         for step in 1..=5u64 {
             h.push(
                 1000 + step * 10,
                 Some(10.0 + step as f64),
+                Some(8.0 + step as f64),
                 Some(50.0 + step as f64),
                 Some(40.0 + step as f64),
             );
         }
-        let (p2, t2, s2) = h.snapshot();
-        assert_eq!(p2, vec![120, 130, 140, 150]);
-        assert_eq!(t2, vec![52, 53, 54, 55]);
-        assert_eq!(s2, vec![42, 43, 44, 45]);
+        let snap2 = h.snapshot();
+        assert_eq!(snap2.bat_power_dw, vec![120, 130, 140, 150]);
+        assert_eq!(snap2.pkg_power_dw, vec![100, 110, 120, 130]);
+        assert_eq!(snap2.pkg_c, vec![52, 53, 54, 55]);
+        assert_eq!(snap2.skin_c, vec![42, 43, 44, 45]);
+    }
+
+    #[test]
+    fn telemetry_history_keeps_battery_and_rapl_pkg_watts_isolated() {
+        let mut h = TelemetryHistory::new(10, 8);
+        // On battery: both bat_power_w and pkg_power_w are tracked in separate series
+        h.push(1000, Some(8.0), Some(2.5), Some(50.0), Some(38.0));
+        // Plugged into AC hold: bat_power_w is None, pkg_power_w spikes to 29.5W
+        h.push(1010, None, Some(29.5), Some(91.0), Some(58.0));
+
+        let snap = h.snapshot();
+        assert_eq!(snap.bat_power_dw, vec![80]);
+        assert_eq!(snap.pkg_power_dw, vec![25, 295]);
     }
 }
