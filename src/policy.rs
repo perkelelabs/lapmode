@@ -1052,10 +1052,11 @@ pub fn classify_processes(
             continue;
         }
 
-        // Boost focused terminal host-helper daemons (e.g. `kukka-host-agent`) without
-        // propagating VIP to spawned child shells.
+        // Boost focused terminal host-helper daemons (e.g. `kukka-host-agent --ptyd` and
+        // `--scope-exec` in `*-spawn-*.scope`) without propagating VIP to existing background
+        // child shells, while still excluding containers.
         if terminal_focused
-            && !is_isolated_bg_cgroup(&p.cgroup)
+            && !is_container_cgroup(&p.cgroup)
             && is_focused_terminal_helper(p, &vip_patterns)
         {
             no_inherit_vip.insert(p.pid);
@@ -1950,6 +1951,77 @@ mod tests {
         assert_eq!(map[&1294291], ProcessClass::Other); // podman -> LP-E
         assert_eq!(map[&1300271], ProcessClass::Other); // container rustc -> LP-E
         assert_eq!(map[&1267999], ProcessClass::Other); // idle child zsh -> LP-E
+    }
+
+    #[test]
+    fn focused_terminal_helper_in_spawn_scope_is_vip_without_inheriting_to_children() {
+        let cfg = Config::default();
+        let mut ov = RuntimeOverlays::default();
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(4836),
+                tokens: vec!["dev.kukka.kukka".into(), "kukka".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(0),
+        );
+
+        let procs = vec![
+            mk_proc(
+                4836,
+                1,
+                "kukka",
+                Some("kukka"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-dev.kukka.Kukka-1143919154.scope",
+            ),
+            mk_proc(
+                5341,
+                1442,
+                "exe",
+                Some("kukka-host-agent"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-dbf3c409.scope",
+            ),
+            mk_proc(
+                5446,
+                5341,
+                "zsh",
+                Some("zsh"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-11111111.scope",
+            ),
+            mk_proc(
+                5500,
+                5341,
+                "podman",
+                Some("podman"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-22222222.scope",
+            ),
+            mk_proc(
+                6000,
+                5999,
+                "kukka-host-agen",
+                Some("kukka-host-agent"),
+                "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abc.scope/container",
+            ),
+        ];
+
+        let map = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(map[&4836], ProcessClass::Vip);
+        assert_eq!(map[&5341], ProcessClass::Vip);
+        assert_eq!(map[&5446], ProcessClass::Other);
+        assert_eq!(map[&5500], ProcessClass::Other);
+        assert_eq!(map[&6000], ProcessClass::Other);
+
+        // Moving focus away without grace drops kukka-host-agent --ptyd back to Other.
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(9000),
+                tokens: vec!["firefox".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(0),
+        );
+        let unfocused_map = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(unfocused_map[&5341], ProcessClass::Other);
     }
 
     #[test]
