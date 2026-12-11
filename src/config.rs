@@ -38,6 +38,35 @@ impl PowerProfile {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlatformProfileHotkeyMode {
+    Off,
+    #[default]
+    Toggle,
+    Sync,
+}
+
+impl PlatformProfileHotkeyMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" | "disabled" => Ok(Self::Off),
+            "toggle" | "balanced-performance" => Ok(Self::Toggle),
+            "sync" | "cycle" | "all" => Ok(Self::Sync),
+            _ => Err(format!(
+                "invalid platform_profile_hotkey '{raw}' (expected toggle, sync, or off)"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Toggle => "toggle",
+            Self::Sync => "sync",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileSettings {
     pub turbo: bool,
@@ -63,6 +92,8 @@ pub struct Config {
     /// Cold-start P-core boost (seconds) for newly launched desktop apps (`app-*.scope` and
     /// `dbus-*.service`), excluding containers, background services, and children of already-running apps.
     pub startup_boost_secs: u64,
+    /// Action when ACPI `/sys/firmware/acpi/platform_profile` changes via hardware hotkey (e.g. ThinkPad Fn+F8 Mode).
+    pub platform_profile_hotkey: PlatformProfileHotkeyMode,
     pub always_vip: Vec<String>,
     pub fallback_vip: Vec<String>,
     pub vip_desktop: Vec<String>,
@@ -338,6 +369,7 @@ impl Default for Config {
             focus_grace_ms: 3000,
             input_idle_secs: 10,
             startup_boost_secs: 10,
+            platform_profile_hotkey: PlatformProfileHotkeyMode::Toggle,
             always_vip: Vec::new(),
             fallback_vip: vec![
                 "firefox".into(),
@@ -600,6 +632,11 @@ fn apply_scalar(cfg: &mut Config, section: &str, key: &str, val: &str) -> Result
                     .map_err(|_| format!("invalid integer '{val}'"))?;
                 return Ok(());
             }
+            "platform_profile_hotkey" => {
+                let s = parse_string(val)?;
+                cfg.platform_profile_hotkey = PlatformProfileHotkeyMode::parse(&s)?;
+                return Ok(());
+            }
             _ => return Err(format!("unknown key [{section}].{key}")),
         }
     }
@@ -661,6 +698,10 @@ mod tests {
         assert_eq!(cfg.focus_grace_ms, 3000);
         assert_eq!(cfg.input_idle_secs, 10);
         assert_eq!(cfg.startup_boost_secs, 10);
+        assert_eq!(
+            cfg.platform_profile_hotkey,
+            PlatformProfileHotkeyMode::Toggle
+        );
         assert!(cfg.always_vip.is_empty());
         assert!(cfg.fallback_vip.iter().any(|x| x == "firefox"));
         assert!(cfg.fallback_vip.iter().any(|x| x == "com.slack.Slack"));
@@ -766,5 +807,48 @@ performance_vts = ["*"]
         assert!(cfg_wild.matches_performance_vt("tty10", false));
         assert!(cfg_wild.matches_performance_vt("tty3", false));
         assert!(!cfg_wild.matches_performance_vt("tty2", true));
+    }
+
+    #[test]
+    fn parses_platform_profile_hotkey_modes() {
+        assert_eq!(
+            Config::default().platform_profile_hotkey,
+            PlatformProfileHotkeyMode::Toggle
+        );
+        assert_eq!(
+            PlatformProfileHotkeyMode::parse("toggle").unwrap(),
+            PlatformProfileHotkeyMode::Toggle
+        );
+        assert_eq!(
+            PlatformProfileHotkeyMode::parse("balanced-performance").unwrap(),
+            PlatformProfileHotkeyMode::Toggle
+        );
+        assert_eq!(
+            PlatformProfileHotkeyMode::parse("sync").unwrap(),
+            PlatformProfileHotkeyMode::Sync
+        );
+        assert_eq!(
+            PlatformProfileHotkeyMode::parse("OFF").unwrap(),
+            PlatformProfileHotkeyMode::Off
+        );
+        assert!(PlatformProfileHotkeyMode::parse("bogus").is_err());
+
+        let cfg_sync = Config::parse_toml("[general]\nplatform_profile_hotkey = \"sync\"\n")
+            .expect("valid platform_profile_hotkey must parse");
+        assert_eq!(
+            cfg_sync.platform_profile_hotkey,
+            PlatformProfileHotkeyMode::Sync
+        );
+
+        let cfg_off = Config::parse_toml("[general]\nplatform_profile_hotkey = \"off\"\n")
+            .expect("valid platform_profile_hotkey off must parse");
+        assert_eq!(
+            cfg_off.platform_profile_hotkey,
+            PlatformProfileHotkeyMode::Off
+        );
+
+        assert!(
+            Config::parse_toml("[general]\nplatform_profile_hotkey = \"invalid\"\n").is_err()
+        );
     }
 }

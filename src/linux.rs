@@ -2353,12 +2353,14 @@ pub struct EventWatcher {
     signal_fd: RawFd,
     socket_fd: RawFd,
     vt_active_fd: RawFd,
+    platform_profile_fd: RawFd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeEvent {
     Timeout,
     ProfileFileChanged,
+    PlatformProfileChanged,
     AppLaunch,
     InputDevicesChanged,
     InputActivity,
@@ -2415,6 +2417,17 @@ fn open_vt_active_fd() -> RawFd {
     fd
 }
 
+fn open_platform_profile_fd() -> RawFd {
+    let Ok(cpath) = CString::new(PLATFORM_PROFILE_PATH) else {
+        return -1;
+    };
+    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd >= 0 {
+        drain_sysfs_poll_fd(fd);
+    }
+    fd
+}
+
 fn drain_sysfs_poll_fd(fd: RawFd) {
     let mut buf = [0u8; 64];
     unsafe {
@@ -2461,6 +2474,7 @@ impl EventWatcher {
         };
 
         let vt_active_fd = open_vt_active_fd();
+        let platform_profile_fd = open_platform_profile_fd();
 
         let mut watcher = Self {
             inotify_fd,
@@ -2470,9 +2484,16 @@ impl EventWatcher {
             signal_fd,
             socket_fd,
             vt_active_fd,
+            platform_profile_fd,
         };
         watcher.refresh_app_slice_watches();
         Ok(watcher)
+    }
+
+    pub fn drain_platform_profile(&self) {
+        if self.platform_profile_fd >= 0 {
+            drain_sysfs_poll_fd(self.platform_profile_fd);
+        }
     }
 
     pub fn app_slice_watch_count(&self) -> usize {
@@ -2539,6 +2560,17 @@ impl EventWatcher {
         } else {
             None
         };
+        let pp_idx = if self.platform_profile_fd >= 0 {
+            let idx = fds.len();
+            fds.push(libc::pollfd {
+                fd: self.platform_profile_fd,
+                events: libc::POLLPRI,
+                revents: 0,
+            });
+            Some(idx)
+        } else {
+            None
+        };
         let input_start = fds.len();
         for &ifd in input_fds {
             fds.push(libc::pollfd {
@@ -2589,6 +2621,7 @@ impl EventWatcher {
             return WakeEvent::InputActivity;
         }
 
+        let mut saw_ignored_inotify = false;
         if (fds[2].revents & libc::POLLIN) != 0 {
             let mut tuned_changed = false;
             let mut app_launch = false;
@@ -2645,6 +2678,19 @@ impl EventWatcher {
             if input_changed {
                 return WakeEvent::InputDevicesChanged;
             }
+            saw_ignored_inotify = true;
+        }
+
+        // Checked after inotify_fd so a simultaneous /etc/tuned/ ProfileFileChanged update
+        // records note_ppd_switch() before any ACPI platform_profile POLLPRI is evaluated.
+        if let Some(idx) = pp_idx
+            && (fds[idx].revents & (libc::POLLPRI | libc::POLLERR)) != 0
+        {
+            drain_sysfs_poll_fd(self.platform_profile_fd);
+            return WakeEvent::PlatformProfileChanged;
+        }
+
+        if saw_ignored_inotify {
             return WakeEvent::Ignored;
         }
 
@@ -2659,6 +2705,9 @@ impl Drop for EventWatcher {
             libc::close(self.signal_fd);
             if self.vt_active_fd >= 0 {
                 libc::close(self.vt_active_fd);
+            }
+            if self.platform_profile_fd >= 0 {
+                libc::close(self.platform_profile_fd);
             }
         }
     }

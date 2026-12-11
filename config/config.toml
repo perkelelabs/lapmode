@@ -15,6 +15,11 @@ input_idle_secs = 10
 # Give newly launched desktop apps (`app-*.scope` and `dbus-*.service`) this many seconds of P-core
 # cold-start turbo before their window even maps (excludes containers, background services, and old-app workers; 0 disables)
 startup_boost_secs = 10
+# React to ThinkPad F8 / ACPI platform_profile hardware Mode hotkey (`thinkpad_acpi` 0x131f/0x1401):
+#   "toggle" = toggle balanced <-> performance (default)
+#   "sync"   = 3-way mirror of ACPI platform_profile (low-power/balanced/performance)
+#   "off"    = ignore hardware platform_profile hotkey transitions
+platform_profile_hotkey = "toggle"
 
 [rules]
 # Focus-Follows-Power:

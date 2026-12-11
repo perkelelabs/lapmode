@@ -1,7 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, PowerProfile, VipOverrides, normalize_vt_name};
+use crate::config::{
+    Config, PlatformProfileHotkeyMode, PowerProfile, VipOverrides, normalize_vt_name,
+};
 use crate::topology::{CpuPool, CpuTopology};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1304,6 +1306,207 @@ pub fn resolve_platform_profile_restore(
         }
     }
     Some(saved_profile.to_string())
+}
+
+pub const PLATFORM_PROFILE_EXPECTED_WINDOW_MS: u64 = 2500;
+pub const PLATFORM_PROFILE_INTERNAL_GRACE_MS: u64 = 500;
+pub const PLATFORM_PROFILE_AC_GRACE_MS: u64 = 3000;
+pub const PLATFORM_PROFILE_HOTKEY_DEBOUNCE_MS: u64 = 400;
+
+/// Expected ACPI `platform_profile` value written by TuneD for `base` on the given AC state.
+pub fn expected_platform_profile_for(
+    base: PowerProfile,
+    on_ac: bool,
+    available_choices: &[String],
+) -> Option<String> {
+    let candidates: &[&str] = match base {
+        PowerProfile::Performance => &["performance"],
+        PowerProfile::Balanced if on_ac => &["balanced", "balanced-performance"],
+        PowerProfile::Balanced => &["low-power", "quiet", "balanced"],
+        PowerProfile::PowerSaver => &["low-power", "quiet", "cool", "balanced"],
+    };
+    for &cand in candidates {
+        if available_choices.iter().any(|c| c == cand) {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+/// Map a kernel ACPI `platform_profile` string to the corresponding `PowerProfile`.
+pub fn power_profile_from_platform_profile(pp: &str) -> Option<PowerProfile> {
+    match pp.trim().to_ascii_lowercase().as_str() {
+        "low-power" | "quiet" | "cool" => Some(PowerProfile::PowerSaver),
+        "balanced" | "balanced-performance" => Some(PowerProfile::Balanced),
+        "performance" => Some(PowerProfile::Performance),
+        _ => None,
+    }
+}
+
+/// Resolve target `PowerProfile` for a hardware platform_profile hotkey (or `lapmode toggle`).
+pub fn resolve_hotkey_target_profile(
+    mode: PlatformProfileHotkeyMode,
+    current_base: PowerProfile,
+    turbo_active: bool,
+    new_platform_profile: &str,
+) -> Option<PowerProfile> {
+    match mode {
+        PlatformProfileHotkeyMode::Off => None,
+        PlatformProfileHotkeyMode::Toggle => {
+            if current_base == PowerProfile::Performance
+                || turbo_active
+                || current_base == PowerProfile::PowerSaver
+            {
+                Some(PowerProfile::Balanced)
+            } else {
+                Some(PowerProfile::Performance)
+            }
+        }
+        PlatformProfileHotkeyMode::Sync => {
+            let target = power_profile_from_platform_profile(new_platform_profile)?;
+            if target != current_base || turbo_active {
+                Some(target)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Hardware-free state machine that distinguishes genuine user presses of ThinkPad F8 / ACPI
+/// `platform_profile` Mode hotkeys from AC/USB-C PD plug transitions, `lapmode` overrides, and
+/// TuneD's own rollback + apply sysfs writes.
+#[derive(Debug, Clone)]
+pub struct PlatformProfileHotkeyTracker {
+    last_profile: Option<String>,
+    last_on_ac: bool,
+    ac_grace_until: Option<Instant>,
+    internal_grace_until: Option<Instant>,
+    ppd_switch_until: Option<Instant>,
+    expected_profile: Option<String>,
+}
+
+impl PlatformProfileHotkeyTracker {
+    pub fn new(initial_profile: Option<String>, initial_on_ac: bool) -> Self {
+        Self {
+            last_profile: initial_profile,
+            last_on_ac: initial_on_ac,
+            ac_grace_until: None,
+            internal_grace_until: None,
+            ppd_switch_until: None,
+            expected_profile: None,
+        }
+    }
+
+    pub fn last_on_ac(&self) -> bool {
+        self.last_on_ac
+    }
+
+    pub fn note_ac_change(&mut self, on_ac: bool, now: Instant) {
+        self.last_on_ac = on_ac;
+        self.ac_grace_until =
+            Some(now + Duration::from_millis(PLATFORM_PROFILE_AC_GRACE_MS));
+    }
+
+    pub fn note_internal_write(&mut self, written_profile: &str, now: Instant) {
+        self.last_profile = Some(written_profile.to_string());
+        let grace = now + Duration::from_millis(PLATFORM_PROFILE_INTERNAL_GRACE_MS);
+        self.internal_grace_until = Some(
+            self.internal_grace_until
+                .map_or(grace, |prev| prev.max(grace)),
+        );
+    }
+
+    pub fn note_ppd_switch(
+        &mut self,
+        target: PowerProfile,
+        on_ac: bool,
+        available_choices: &[String],
+        now: Instant,
+    ) {
+        self.expected_profile = expected_platform_profile_for(target, on_ac, available_choices);
+        let until = now + Duration::from_millis(PLATFORM_PROFILE_EXPECTED_WINDOW_MS);
+        self.ppd_switch_until = Some(self.ppd_switch_until.map_or(until, |prev| prev.max(until)));
+    }
+
+    pub fn note_ignored_observation(
+        &mut self,
+        new_profile: Option<&str>,
+        on_ac: bool,
+        now: Instant,
+    ) {
+        if on_ac != self.last_on_ac {
+            self.note_ac_change(on_ac, now);
+        }
+        if let Some(pp) = new_profile.map(str::trim).filter(|s| !s.is_empty()) {
+            self.last_profile = Some(pp.to_string());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_platform_profile_event(
+        &mut self,
+        mode: PlatformProfileHotkeyMode,
+        new_profile: Option<&str>,
+        on_ac: bool,
+        current_base: PowerProfile,
+        last_known_base: PowerProfile,
+        turbo_active: bool,
+        now: Instant,
+    ) -> Option<PowerProfile> {
+        let trimmed = new_profile.map(str::trim).filter(|s| !s.is_empty());
+        if on_ac != self.last_on_ac {
+            self.note_ac_change(on_ac, now);
+            if let Some(pp) = trimmed {
+                self.last_profile = Some(pp.to_string());
+            }
+            return None;
+        }
+        let new_pp = trimmed?;
+
+        if self.ac_grace_until.is_some_and(|until| now < until) {
+            self.last_profile = Some(new_pp.to_string());
+            return None;
+        }
+
+        if self.ppd_switch_until.is_some_and(|until| now < until) {
+            self.last_profile = Some(new_pp.to_string());
+            if self.expected_profile.as_deref() == Some(new_pp) {
+                self.ppd_switch_until = None;
+                self.expected_profile = None;
+                let post_match = now + Duration::from_millis(350);
+                self.internal_grace_until = Some(
+                    self.internal_grace_until
+                        .map_or(post_match, |prev| prev.max(post_match)),
+                );
+            }
+            return None;
+        }
+        self.ppd_switch_until = None;
+        self.expected_profile = None;
+
+        if self.internal_grace_until.is_some_and(|until| now < until) {
+            self.last_profile = Some(new_pp.to_string());
+            return None;
+        }
+
+        if self.last_profile.as_deref() == Some(new_pp) {
+            return None;
+        }
+        self.last_profile = Some(new_pp.to_string());
+
+        if current_base != last_known_base {
+            return None;
+        }
+
+        let target = resolve_hotkey_target_profile(mode, current_base, turbo_active, new_pp)?;
+        let debounce = now + Duration::from_millis(PLATFORM_PROFILE_HOTKEY_DEBOUNCE_MS);
+        self.internal_grace_until = Some(
+            self.internal_grace_until
+                .map_or(debounce, |prev| prev.max(debounce)),
+        );
+        Some(target)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4372,6 +4575,266 @@ mod tests {
                 &cfg,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn platform_profile_hotkey_toggle_sync_off_and_suppressions() {
+        let choices = vec![
+            "low-power".to_string(),
+            "balanced".to_string(),
+            "performance".to_string(),
+        ];
+        let t0 = Instant::now();
+
+        // 1. Toggle transitions: Balanced -> Performance -> Balanced, PowerSaver -> Balanced, active turbo -> Balanced
+        let mut tr = PlatformProfileHotkeyTracker::new(Some("low-power".into()), false);
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(
+            tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Toggle,
+                Some("balanced"),
+                false,
+                PowerProfile::Balanced,
+                PowerProfile::Balanced,
+                false,
+                t1,
+            ),
+            Some(PowerProfile::Performance)
+        );
+        // Simulate PPD switch to Performance (TuneD rollback + target write)
+        tr.note_ppd_switch(PowerProfile::Performance, false, &choices, t1);
+        assert_eq!(
+            tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Toggle,
+                Some("low-power"),
+                false,
+                PowerProfile::Performance,
+                PowerProfile::Performance,
+                false,
+                t1 + Duration::from_millis(100),
+            ),
+            None
+        );
+        assert_eq!(
+            tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Toggle,
+                Some("performance"),
+                false,
+                PowerProfile::Performance,
+                PowerProfile::Performance,
+                false,
+                t1 + Duration::from_millis(200),
+            ),
+            None
+        );
+        // After post-match grace (350ms), pressing F8 again toggles Performance -> Balanced
+        let t2 = t1 + Duration::from_millis(600);
+        assert_eq!(
+            tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Toggle,
+                Some("balanced"),
+                false,
+                PowerProfile::Performance,
+                PowerProfile::Performance,
+                false,
+                t2,
+            ),
+            Some(PowerProfile::Balanced)
+        );
+        // PowerSaver -> Balanced
+        let t3 = t2 + Duration::from_secs(1);
+        assert_eq!(
+            tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Toggle,
+                Some("low-power"),
+                false,
+                PowerProfile::PowerSaver,
+                PowerProfile::PowerSaver,
+                false,
+                t3,
+            ),
+            Some(PowerProfile::Balanced)
+        );
+        // Active turbo -> Balanced
+        let t4 = t3 + Duration::from_secs(1);
+        assert_eq!(
+            tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Toggle,
+                Some("balanced"),
+                false,
+                PowerProfile::Balanced,
+                PowerProfile::Balanced,
+                true,
+                t4,
+            ),
+            Some(PowerProfile::Balanced)
+        );
+
+        // 2. Sync mode mirrors low-power / balanced / performance
+        let mut sync_tr = PlatformProfileHotkeyTracker::new(Some("balanced".into()), true);
+        assert_eq!(
+            sync_tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Sync,
+                Some("performance"),
+                true,
+                PowerProfile::Balanced,
+                PowerProfile::Balanced,
+                false,
+                t0 + Duration::from_secs(1),
+            ),
+            Some(PowerProfile::Performance)
+        );
+        assert_eq!(
+            sync_tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Sync,
+                Some("low-power"),
+                true,
+                PowerProfile::Performance,
+                PowerProfile::Performance,
+                false,
+                t0 + Duration::from_secs(2),
+            ),
+            Some(PowerProfile::PowerSaver)
+        );
+        assert_eq!(
+            sync_tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Sync,
+                Some("balanced"),
+                true,
+                PowerProfile::PowerSaver,
+                PowerProfile::PowerSaver,
+                false,
+                t0 + Duration::from_secs(3),
+            ),
+            Some(PowerProfile::Balanced)
+        );
+
+        // 3. Off mode returns None
+        let mut off_tr = PlatformProfileHotkeyTracker::new(Some("low-power".into()), false);
+        assert_eq!(
+            off_tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Off,
+                Some("balanced"),
+                false,
+                PowerProfile::Balanced,
+                PowerProfile::Balanced,
+                false,
+                t0 + Duration::from_secs(1),
+            ),
+            None
+        );
+
+        // 4. AC plug/unplug transition + 3s grace suppresses hotkey
+        let mut ac_tr = PlatformProfileHotkeyTracker::new(Some("low-power".into()), false);
+        assert_eq!(
+            ac_tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Toggle,
+                Some("balanced"),
+                true,
+                PowerProfile::Balanced,
+                PowerProfile::Balanced,
+                false,
+                t0 + Duration::from_secs(1),
+            ),
+            None
+        );
+        assert_eq!(
+            ac_tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Toggle,
+                Some("performance"),
+                true,
+                PowerProfile::Balanced,
+                PowerProfile::Balanced,
+                false,
+                t0 + Duration::from_secs(2),
+            ),
+            None
+        );
+        assert_eq!(
+            ac_tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Toggle,
+                Some("balanced"),
+                true,
+                PowerProfile::Balanced,
+                PowerProfile::Balanced,
+                false,
+                t0 + Duration::from_secs(5),
+            ),
+            Some(PowerProfile::Performance)
+        );
+
+        // 5. Internal write grace suppresses lapmode's own write
+        let mut int_tr = PlatformProfileHotkeyTracker::new(Some("low-power".into()), false);
+        int_tr.note_internal_write("performance", t0 + Duration::from_secs(1));
+        assert_eq!(
+            int_tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Toggle,
+                Some("low-power"),
+                false,
+                PowerProfile::Balanced,
+                PowerProfile::Balanced,
+                false,
+                t0 + Duration::from_millis(1200),
+            ),
+            None
+        );
+
+        // 6. Unchanged value (spurious DYTC notify) is ignored
+        let mut dup_tr = PlatformProfileHotkeyTracker::new(Some("balanced".into()), true);
+        assert_eq!(
+            dup_tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Toggle,
+                Some("balanced"),
+                true,
+                PowerProfile::Balanced,
+                PowerProfile::Balanced,
+                false,
+                t0 + Duration::from_secs(1),
+            ),
+            None
+        );
+
+        // 7. External base profile change (current_base != last_known_base) is ignored
+        let mut ext_tr = PlatformProfileHotkeyTracker::new(Some("balanced".into()), true);
+        assert_eq!(
+            ext_tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Toggle,
+                Some("performance"),
+                true,
+                PowerProfile::Performance,
+                PowerProfile::Balanced,
+                false,
+                t0 + Duration::from_secs(1),
+            ),
+            None
+        );
+
+        // 8. Double-fire within 400ms debounce triggers only once
+        let mut deb_tr = PlatformProfileHotkeyTracker::new(Some("low-power".into()), false);
+        assert_eq!(
+            deb_tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Toggle,
+                Some("balanced"),
+                false,
+                PowerProfile::Balanced,
+                PowerProfile::Balanced,
+                false,
+                t0 + Duration::from_secs(1),
+            ),
+            Some(PowerProfile::Performance)
+        );
+        assert_eq!(
+            deb_tr.on_platform_profile_event(
+                PlatformProfileHotkeyMode::Toggle,
+                Some("performance"),
+                false,
+                PowerProfile::Balanced,
+                PowerProfile::Balanced,
+                false,
+                t0 + Duration::from_millis(1200),
+            ),
+            None
         );
     }
 }

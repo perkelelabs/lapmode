@@ -119,6 +119,9 @@ class LapmodePanelIndicator {
     constructor(cancellable) {
         this._cancellable = cancellable;
         this._timerId = 0;
+        this._ppdSignalId = 0;
+        this._ppdRefreshId = 0;
+        this._lastDbusProfile = null;
         this._isOpen = false;
         this._lastStatus = null;
         this._powerHist = [];
@@ -157,8 +160,72 @@ class LapmodePanelIndicator {
                 this.refresh();
         });
 
+        try {
+            this._ppdSignalId = Gio.DBus.system.signal_subscribe(
+                'org.freedesktop.UPower.PowerProfiles',
+                'org.freedesktop.DBus.Properties',
+                'PropertiesChanged',
+                '/org/freedesktop/UPower/PowerProfiles',
+                'org.freedesktop.UPower.PowerProfiles',
+                Gio.DBusSignalFlags.NONE,
+                (_conn, _sender, _path, _iface, _signal, params) => {
+                    this._onPpdPropertiesChanged(params);
+                }
+            );
+        } catch (_err) {
+            this._ppdSignalId = 0;
+        }
+
         this.refresh();
         this._rescheduleTimer();
+    }
+
+    _onPpdPropertiesChanged(params) {
+        try {
+            const [_iface, changedProps] = params.deepUnpack();
+            const rawProp = changedProps?.ActiveProfile;
+            const rawStr = rawProp && typeof rawProp.deepUnpack === 'function'
+                ? rawProp.deepUnpack()
+                : rawProp;
+            const nextProf = typeof rawStr === 'string' ? rawStr.trim() : '';
+            if (!nextProf)
+                return;
+            const prevProf = this._lastDbusProfile ?? this._lastStatus?.base_profile ?? null;
+            this._lastDbusProfile = nextProf;
+            if (prevProf !== null && nextProf !== prevProf)
+                this._showProfileOsd(nextProf);
+            if (this._ppdRefreshId) {
+                GLib.source_remove(this._ppdRefreshId);
+                this._ppdRefreshId = 0;
+            }
+            this._ppdRefreshId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+                this._ppdRefreshId = 0;
+                this.refresh();
+                return GLib.SOURCE_REMOVE;
+            });
+        } catch (_err) {
+            // Ignore malformed D-Bus signals
+        }
+    }
+
+    _showProfileOsd(profile) {
+        try {
+            const iconName = profile === 'power-saver'
+                ? 'power-profile-power-saver-symbolic'
+                : (profile === 'performance'
+                    ? 'power-profile-performance-symbolic'
+                    : 'power-profile-balanced-symbolic');
+            const label = profile === 'power-saver'
+                ? 'Power Saver'
+                : (profile === 'performance' ? 'Performance' : 'Balanced');
+            const gicon = Gio.ThemedIcon.new(iconName);
+            if (typeof Main.osdWindowManager?.showAll === 'function')
+                Main.osdWindowManager.showAll(gicon, label);
+            else if (typeof Main.osdWindowManager?.show === 'function')
+                Main.osdWindowManager.show(-1, gicon, label);
+        } catch (_err) {
+            // OSD is purely visual; ignore if shell OSD manager changes
+        }
     }
 
     _addContainerRow(child) {
@@ -467,6 +534,7 @@ class LapmodePanelIndicator {
         this._lastStatus = st;
         const prof = st.effective_profile || 'balanced';
         const baseProf = st.base_profile || prof;
+        this._lastDbusProfile = baseProf;
         const onAc = Boolean(st.on_ac);
         const noTurbo = Boolean(st.no_turbo);
         const turboSecs = Number(st.turbo_remaining_secs || 0);
@@ -625,6 +693,18 @@ class LapmodePanelIndicator {
     }
 
     destroy() {
+        if (this._ppdSignalId) {
+            try {
+                Gio.DBus.system.signal_unsubscribe(this._ppdSignalId);
+            } catch (_err) {
+                // Ignore unsubscribe error on teardown
+            }
+            this._ppdSignalId = 0;
+        }
+        if (this._ppdRefreshId) {
+            GLib.source_remove(this._ppdRefreshId);
+            this._ppdRefreshId = 0;
+        }
         if (this._timerId) {
             GLib.source_remove(this._timerId);
             this._timerId = 0;

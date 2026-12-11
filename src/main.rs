@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::{Duration, Instant};
 
-use config::{Config, PowerProfile, VipOverrides, normalize_vip_pattern, parse_duration_secs};
+use config::{
+    Config, PlatformProfileHotkeyMode, PowerProfile, VipOverrides, normalize_vip_pattern,
+    parse_duration_secs,
+};
 use energy::{
     BatteryStatus, EnergyTracker, TelemetryHistory, app_group_name, format_duration, rapl_delta_uj,
 };
@@ -64,6 +67,8 @@ fn main() {
             run_daemon(&cfg_path);
         }
         "turbo" => run_turbo(&args[2..]),
+        "toggle" => run_toggle(),
+        "profile" => run_profile(&args[2..]),
         "vip" => run_vip(&args[2..]),
         "focus" => run_focus_cmd(&args[2..]),
         other => {
@@ -104,6 +109,12 @@ fn print_usage() {
     );
     println!(
         "  lapmode turbo <DURATION|off>             Temporary Full Send across all cores (e.g. 5m, off)"
+    );
+    println!(
+        "  lapmode toggle                           Toggle active power profile (balanced <-> performance)"
+    );
+    println!(
+        "  lapmode profile [MODE]                   Show or switch profile (balanced|performance|power-saver|toggle)"
     );
     println!(
         "  lapmode status [--config PATH]           Show active profile, focus target, battery, CPU MHz & EPP"
@@ -275,6 +286,51 @@ fn run_turbo(args: &[String]) {
             process::exit(1);
         }
     }
+}
+
+fn send_profile_command(target: &str) {
+    match linux::send_control_command(&format!("PROFILE {target}")) {
+        Ok(resp) if resp.starts_with("OK") => {
+            let prof = resp.strip_prefix("OK").unwrap_or("").trim();
+            if prof.is_empty() {
+                println!("lapmode: profile updated");
+            } else {
+                println!("lapmode: active profile -> {prof}");
+            }
+        }
+        Ok(resp) => {
+            eprintln!("lapmode: error: {resp}");
+            process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("lapmode: {e}");
+            process::exit(1);
+        }
+    }
+}
+
+fn run_toggle() {
+    send_profile_command("toggle");
+}
+
+fn run_profile(args: &[String]) {
+    let Some(target) = args.first() else {
+        if let Ok(live) = linux::send_control_command("STATUS")
+            && let Some(base) = extract_json_string(&live, "base_profile")
+        {
+            let eff = extract_json_string(&live, "effective_profile").unwrap_or_else(|| base.clone());
+            if eff != base {
+                println!("lapmode: base={base}, effective={eff}");
+            } else {
+                println!("lapmode: {base}");
+            }
+            return;
+        }
+        let (base, _) = linux::read_active_profile();
+        println!("lapmode: {}", base.as_str());
+        return;
+    };
+    send_profile_command(target);
 }
 
 fn run_focus_cmd(args: &[String]) {
@@ -973,6 +1029,9 @@ struct DaemonCtx {
     last_p_apps: Vec<String>,
     last_e_apps: Vec<String>,
     orphaned_hold: OrphanedHoldTracker,
+    pp_hotkey: policy::PlatformProfileHotkeyTracker,
+    last_base_profile: PowerProfile,
+    drain_platform_profile: bool,
 }
 
 fn refresh_active_vt(overlays: &mut RuntimeOverlays, cfg: &Config) {
@@ -1014,7 +1073,7 @@ fn run_daemon(config_path: &str) {
     };
 
     eprintln!(
-        "lapmode: starting (hybrid={}, P={}, E={}, input_devs={}, app_slices={}, idle={}s, perf_vts={}, config={}, sock={})",
+        "lapmode: starting (hybrid={}, P={}, E={}, input_devs={}, app_slices={}, idle={}s, perf_vts={}, pp_hotkey={}, config={}, sock={})",
         topo.is_hybrid,
         format_cpu_list(&topo.perf_cpus),
         format_cpu_list(&topo.eff_cpus),
@@ -1022,6 +1081,7 @@ fn run_daemon(config_path: &str) {
         watcher.app_slice_watch_count(),
         cfg.input_idle_secs,
         perf_vts_label,
+        cfg.platform_profile_hotkey.as_str(),
         config_path,
         linux::SOCKET_PATH
     );
@@ -1030,6 +1090,10 @@ fn run_daemon(config_path: &str) {
     if let Ok(raw_hist) = fs::read_to_string(ENERGY_HISTORY_PATH) {
         energy.load_history(&raw_hist);
     }
+
+    let (init_base, _) = linux::read_active_profile();
+    let init_pp = linux::read_platform_profile();
+    let init_on_ac = linux::is_on_ac_power();
 
     let mut ctx = DaemonCtx {
         proc_cache: ProcScanCache::default(),
@@ -1057,6 +1121,9 @@ fn run_daemon(config_path: &str) {
         last_p_apps: Vec::new(),
         last_e_apps: Vec::new(),
         orphaned_hold: OrphanedHoldTracker::default(),
+        pp_hotkey: policy::PlatformProfileHotkeyTracker::new(init_pp, init_on_ac),
+        last_base_profile: init_base,
+        drain_platform_profile: false,
     };
     let mut settle_deadline: Option<Instant> = None;
     let mut launch_settle = policy::LaunchSettleSchedule::default();
@@ -1104,6 +1171,9 @@ fn run_daemon(config_path: &str) {
             base_poll_ms.min(i32::MAX as u64) as i32
         };
 
+        if std::mem::take(&mut ctx.drain_platform_profile) {
+            watcher.drain_platform_profile();
+        }
         let armed_fds = input_monitor.armed_fds();
         match watcher.wait(timeout_ms, &armed_fds) {
             WakeEvent::TerminateSignal => {
@@ -1188,8 +1258,58 @@ fn run_daemon(config_path: &str) {
                 }
             }
             WakeEvent::ProfileFileChanged => {
+                let (new_base, _) = linux::read_active_profile();
+                let on_ac = linux::is_on_ac_power();
+                let choices = linux::read_platform_profile_choices();
+                ctx.pp_hotkey
+                    .note_ppd_switch(new_base, on_ac, &choices, Instant::now());
                 reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, false);
                 settle_deadline = Some(Instant::now() + Duration::from_millis(450));
+            }
+            WakeEvent::PlatformProfileChanged => {
+                let now = Instant::now();
+                let cur_pp = linux::read_platform_profile();
+                let on_ac = linux::is_on_ac_power();
+                if overlays.vt_performance_active {
+                    ctx.pp_hotkey
+                        .note_ignored_observation(cur_pp.as_deref(), on_ac, now);
+                } else {
+                    let (cur_base, _) = linux::read_active_profile();
+                    if let Some(target) = ctx.pp_hotkey.on_platform_profile_event(
+                        cfg.platform_profile_hotkey,
+                        cur_pp.as_deref(),
+                        on_ac,
+                        cur_base,
+                        ctx.last_base_profile,
+                        overlays.turbo_remaining_secs(now) > 0,
+                        now,
+                    ) {
+                        eprintln!(
+                            "lapmode: hardware mode hotkey (platform_profile={}) -> {}",
+                            cur_pp.as_deref().unwrap_or("?"),
+                            target.as_str()
+                        );
+                        if target != PowerProfile::Performance {
+                            overlays.set_turbo_seconds(now, 0);
+                        }
+                        overlays.clear_tuning_overrides();
+                        let choices = linux::read_platform_profile_choices();
+                        ctx.pp_hotkey.note_ppd_switch(target, on_ac, &choices, now);
+                        match linux::set_ppd_profile(target) {
+                            Ok(()) => {
+                                ctx.last_base_profile = target;
+                                reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, false);
+                                settle_deadline =
+                                    Some(Instant::now() + Duration::from_millis(450));
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "lapmode: hardware mode hotkey failed to switch profile: {e}"
+                                );
+                            }
+                        }
+                    }
+                }
             }
             WakeEvent::Ignored => {}
             WakeEvent::Timeout => {
@@ -1679,16 +1799,32 @@ fn handle_client(
                 let _ = writeln!(stream, "ERR missing_profile");
                 return;
             };
-            let Some(target) = PowerProfile::parse_any(raw) else {
-                let _ = writeln!(stream, "ERR bad_profile");
-                return;
+            let target = if raw.eq_ignore_ascii_case("toggle") {
+                let (cur_base, _) = linux::read_active_profile();
+                policy::resolve_hotkey_target_profile(
+                    PlatformProfileHotkeyMode::Toggle,
+                    cur_base,
+                    overlays.turbo_remaining_secs(now) > 0,
+                    "",
+                )
+                .unwrap_or(PowerProfile::Balanced)
+            } else {
+                let Some(p) = PowerProfile::parse_any(raw) else {
+                    let _ = writeln!(stream, "ERR bad_profile");
+                    return;
+                };
+                p
             };
             if target != PowerProfile::Performance {
                 overlays.set_turbo_seconds(now, 0);
             }
             overlays.clear_tuning_overrides();
+            let on_ac = linux::is_on_ac_power();
+            let choices = linux::read_platform_profile_choices();
+            ctx.pp_hotkey.note_ppd_switch(target, on_ac, &choices, now);
             match linux::set_ppd_profile(target) {
                 Ok(()) => {
+                    ctx.last_base_profile = target;
                     reconcile_once(cfg, overlays, topo, ctx, false);
                     let _ = writeln!(stream, "OK {}", target.as_str());
                 }
@@ -1869,6 +2005,9 @@ fn reconcile_once(
     refresh_active_vt(overlays, cfg);
     let (mut base_profile, mut raw_profile) = linux::read_active_profile();
     let mut on_ac = linux::is_on_ac_power();
+    if on_ac != ctx.pp_hotkey.last_on_ac() {
+        ctx.pp_hotkey.note_ac_change(on_ac, now);
+    }
     let ppd_base = if on_ac && base_profile == PowerProfile::PowerSaver {
         linux::read_ppd_base_profile()
     } else {
@@ -1888,6 +2027,9 @@ fn reconcile_once(
         let recheck_on_ac = linux::is_on_ac_power();
         let recheck_ppd_base = linux::read_ppd_base_profile();
         on_ac = recheck_on_ac;
+        if on_ac != ctx.pp_hotkey.last_on_ac() {
+            ctx.pp_hotkey.note_ac_change(on_ac, Instant::now());
+        }
         if policy::orphaned_hold_restore_candidate(recheck_on_ac, recheck_active, recheck_ppd_base)
             == Some(restore_target)
         {
@@ -1896,6 +2038,9 @@ fn reconcile_once(
                 policy::GSD_POWER_APP_ID,
                 restore_target.as_str()
             );
+            let choices = linux::read_platform_profile_choices();
+            ctx.pp_hotkey
+                .note_ppd_switch(restore_target, on_ac, &choices, Instant::now());
             match linux::set_ppd_profile(restore_target) {
                 Ok(()) => {
                     ctx.orphaned_hold.note_restore_ok(Instant::now());
@@ -1914,6 +2059,7 @@ fn reconcile_once(
             ctx.orphaned_hold.reset();
         }
     }
+    ctx.last_base_profile = base_profile;
     let effective = overlays.effective_profile(base_profile, now);
     let profile_changed = ctx.last_effective != Some(effective);
     if profile_changed {
@@ -1965,6 +2111,8 @@ fn reconcile_once(
             ctx.platform_profile_restore = Some((cur_pp, base_profile, on_ac));
         }
         if linux::write_platform_profile(target_pp) {
+            ctx.pp_hotkey.note_internal_write(target_pp, now);
+            ctx.drain_platform_profile = true;
             sysfs_writes += 1;
         }
     } else if let Some((saved_pp, saved_base, saved_on_ac)) = ctx.platform_profile_restore.take() {
@@ -1978,6 +2126,8 @@ fn reconcile_once(
             &choices,
         ) && linux::write_platform_profile(&restore_pp)
         {
+            ctx.pp_hotkey.note_internal_write(&restore_pp, now);
+            ctx.drain_platform_profile = true;
             sysfs_writes += 1;
         }
     }
