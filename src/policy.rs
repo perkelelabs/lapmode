@@ -730,16 +730,30 @@ fn leaf_cgroup_unit(cgroup: &str) -> &str {
     cgroup.rsplit('/').next().unwrap_or(cgroup)
 }
 
-fn is_desktop_app_scope(cgroup: &str) -> bool {
+pub fn is_app_launch_cgroup_dir(dir_name: &str) -> bool {
+    let low = dir_name.to_ascii_lowercase();
+    if is_isolated_bg_cgroup(&low) {
+        return false;
+    }
+    (low.starts_with("app-") && low.ends_with(".scope"))
+        || (low.starts_with("dbus-") && low.ends_with(".service"))
+}
+
+fn desktop_app_unit(cgroup: &str) -> Option<&str> {
     if is_isolated_bg_cgroup(cgroup) {
-        return false;
+        return None;
     }
-    let low = cgroup.to_ascii_lowercase();
-    if !low.contains("/app.slice/") {
-        return false;
+    let mut in_app_slice = false;
+    for seg in cgroup.split('/') {
+        if in_app_slice {
+            if is_app_launch_cgroup_dir(seg) {
+                return Some(seg);
+            }
+        } else if seg.eq_ignore_ascii_case("app.slice") {
+            in_app_slice = true;
+        }
     }
-    low.split('/')
-        .any(|seg| seg.starts_with("app-") && seg.ends_with(".scope"))
+    None
 }
 
 fn is_fresh_desktop_app_launch(
@@ -748,21 +762,24 @@ fn is_fresh_desktop_app_launch(
     uptime_ticks: u64,
     startup_boost_secs: u64,
 ) -> bool {
-    if startup_boost_secs == 0 || !is_desktop_app_scope(&p.cgroup) {
+    if startup_boost_secs == 0 {
         return false;
     }
+    let Some(my_unit) = desktop_app_unit(&p.cgroup) else {
+        return false;
+    };
     let threshold_ticks = startup_boost_secs.saturating_mul(100);
     if uptime_ticks.saturating_sub(p.starttime) >= threshold_ticks {
         return false;
     }
-    // Reject workers/tabs spawned by an already-running background app in an app scope.
+    // Reject workers/tabs spawned by an already-running background app in the same unit.
     let mut ppid = p.ppid;
     let mut depth = 0;
     while ppid > 1 && depth < 16 {
         let Some(parent) = by_pid.get(&ppid) else {
             break;
         };
-        if is_desktop_app_scope(&parent.cgroup)
+        if desktop_app_unit(&parent.cgroup).is_some_and(|pu| pu.eq_ignore_ascii_case(my_unit))
             && uptime_ticks.saturating_sub(parent.starttime) >= threshold_ticks
         {
             return false;
@@ -774,6 +791,63 @@ fn is_fresh_desktop_app_launch(
         depth += 1;
     }
     true
+}
+
+fn is_flatpak_launcher(p: &ProcessSnapshot) -> bool {
+    p.comm.eq_ignore_ascii_case("flatpak")
+        || p.exe_name
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case("flatpak"))
+}
+
+/// Pure two-stage follow-up reconcile schedule after an `app.slice` directory creation,
+/// so newly spawned `bwrap`/child processes moved into the unit shortly after `mkdir`
+/// get boosted without waiting for `poll_interval_ms`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchSettleSchedule {
+    fast_due: Option<Instant>,
+    slow_due: Option<Instant>,
+}
+
+impl LaunchSettleSchedule {
+    pub const FAST_MS: u64 = 120;
+    pub const SLOW_MS: u64 = 500;
+
+    pub fn trigger(&mut self, now: Instant) {
+        let fast = now + Duration::from_millis(Self::FAST_MS);
+        self.fast_due = Some(match self.fast_due {
+            Some(existing) => existing.min(fast),
+            None => fast,
+        });
+        self.slow_due = Some(now + Duration::from_millis(Self::SLOW_MS));
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        match (self.fast_due, self.slow_due) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    pub fn consume_due(&mut self, now: Instant) -> bool {
+        let mut fired = false;
+        if self.fast_due.is_some_and(|d| now >= d) {
+            self.fast_due = None;
+            fired = true;
+        }
+        if self.slow_due.is_some_and(|d| now >= d) {
+            self.slow_due = None;
+            fired = true;
+        }
+        fired
+    }
+
+    pub fn clear(&mut self) {
+        self.fast_due = None;
+        self.slow_due = None;
+    }
 }
 
 fn is_terminal_emulator(p: &ProcessSnapshot) -> bool {
@@ -1018,11 +1092,13 @@ pub fn classify_processes(
         }
 
         // Cold-start P-core grace (`startup_boost_secs`) for freshly launched desktop apps
-        // (`app-*.scope`), so opening an app from a launcher gets 4.5 GHz immediately even
-        // before its window maps, without leaking to containers, background services, or old-app workers.
+        // (`app-*.scope` and `dbus-*.service`), so opening an app from a launcher gets 4.5 GHz
+        // immediately even before its window maps, without leaking to containers, background
+        // services, or old-app workers. `flatpak` is allowed here so `flatpak run` inside a fresh
+        // launch unit is not throttled before spawning `bwrap` and the app binary.
         if overlays.is_focus_boost_active()
             && let Some(uptime_ticks) = overlays.uptime_ticks
-            && !matches_name(p, &sys_bg_patterns)
+            && (is_flatpak_launcher(p) || !matches_name(p, &sys_bg_patterns))
             && is_fresh_desktop_app_launch(p, &by_pid, uptime_ticks, cfg.startup_boost_secs)
         {
             no_inherit_vip.insert(p.pid);
@@ -2730,6 +2806,293 @@ mod tests {
         let classes_after = classify_processes(&procs, &cfg, &ov);
         assert_eq!(classes_after.get(&100), Some(&ProcessClass::Other));
         assert_eq!(classes_after.get(&101), Some(&ProcessClass::Other));
+    }
+
+    #[test]
+    fn cold_start_boosts_dbus_activated_flatpak_and_new_app_from_old_launcher() {
+        let cfg = Config::default();
+        let mut ov = RuntimeOverlays::default();
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(10),
+                tokens: vec!["dev.kukka.kukka".into(), "kukka".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(3),
+        );
+        ov.uptime_ticks = Some(100_000);
+
+        let procs = vec![
+            // Old petlauncher (age = 500s) launching a fresh LibreOffice app scope (age = 1s)
+            ProcessSnapshot {
+                pid: 50,
+                ppid: 1,
+                pgrp: 50,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 50_000,
+                num_threads: 4,
+                cpu_ticks: 0,
+                comm: "petlauncher".into(),
+                exe_name: Some("petlauncher".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-pet.repo.Petlauncher-50.scope".into(),
+                is_kernel_thread: false,
+            },
+            ProcessSnapshot {
+                pid: 51,
+                ppid: 50,
+                pgrp: 51,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_900,
+                num_threads: 2,
+                cpu_ticks: 0,
+                comm: "libreoffice".into(),
+                exe_name: Some("soffice.bin".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-libreoffice-51.scope".into(),
+                is_kernel_thread: false,
+            },
+            // Fresh D-Bus-activated `flatpak run org.telegram.desktop` (age = 1s)
+            ProcessSnapshot {
+                pid: 100,
+                ppid: 1,
+                pgrp: 100,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_900,
+                num_threads: 2,
+                cpu_ticks: 0,
+                comm: "flatpak".into(),
+                exe_name: Some("flatpak".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/dbus-:1.2-org.telegram.desktop@4.service".into(),
+                is_kernel_thread: false,
+            },
+            // Fresh bwrap + Telegram spawned into app-flatpak-*.scope (age = 0.5s)
+            ProcessSnapshot {
+                pid: 101,
+                ppid: 100,
+                pgrp: 101,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_950,
+                num_threads: 1,
+                cpu_ticks: 0,
+                comm: "bwrap".into(),
+                exe_name: Some("bwrap".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.telegram.desktop-2627.scope".into(),
+                is_kernel_thread: false,
+            },
+            ProcessSnapshot {
+                pid: 102,
+                ppid: 101,
+                pgrp: 101,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_960,
+                num_threads: 16,
+                cpu_ticks: 0,
+                comm: "Telegram".into(),
+                exe_name: Some("Telegram".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.telegram.desktop-2627.scope".into(),
+                is_kernel_thread: false,
+            },
+            // Fresh flatpak launcher inside app-gnome-*.scope (e.g. non-DBusActivatable Flatpak)
+            ProcessSnapshot {
+                pid: 110,
+                ppid: 1,
+                pgrp: 110,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_920,
+                num_threads: 2,
+                cpu_ticks: 0,
+                comm: "flatpak".into(),
+                exe_name: Some("flatpak".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-com.slack.Slack-110.scope".into(),
+                is_kernel_thread: false,
+            },
+            // Old dbus-*.service spawning a fresh worker in the SAME dbus-*.service -> must stay Other!
+            ProcessSnapshot {
+                pid: 200,
+                ppid: 1,
+                pgrp: 200,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 50_000,
+                num_threads: 4,
+                cpu_ticks: 0,
+                comm: "nautilus".into(),
+                exe_name: Some("nautilus".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/dbus-:1.2-org.gnome.Nautilus@0.service".into(),
+                is_kernel_thread: false,
+            },
+            ProcessSnapshot {
+                pid: 201,
+                ppid: 200,
+                pgrp: 200,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_900,
+                num_threads: 2,
+                cpu_ticks: 0,
+                comm: "glycin-loader".into(),
+                exe_name: Some("glycin-loader".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/dbus-:1.2-org.gnome.Nautilus@0.service".into(),
+                is_kernel_thread: false,
+            },
+            // Background flatpak in system.slice, gnome-software.service, and terminal scope -> Other!
+            ProcessSnapshot {
+                pid: 300,
+                ppid: 1,
+                pgrp: 300,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_900,
+                num_threads: 2,
+                cpu_ticks: 0,
+                comm: "flatpak".into(),
+                exe_name: Some("flatpak".into()),
+                cgroup: "0::/system.slice/flatpak-update.service".into(),
+                is_kernel_thread: false,
+            },
+            ProcessSnapshot {
+                pid: 301,
+                ppid: 1,
+                pgrp: 301,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_900,
+                num_threads: 2,
+                cpu_ticks: 0,
+                comm: "flatpak".into(),
+                exe_name: Some("flatpak".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/gnome-software.service".into(),
+                is_kernel_thread: false,
+            },
+            ProcessSnapshot {
+                pid: 302,
+                ppid: 1,
+                pgrp: 302,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_900,
+                num_threads: 2,
+                cpu_ticks: 0,
+                comm: "flatpak".into(),
+                exe_name: Some("flatpak".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-302.scope".into(),
+                is_kernel_thread: false,
+            },
+            // Fresh localsearch/tracker-miner inside dbus-*.service -> must stay Other!
+            ProcessSnapshot {
+                pid: 310,
+                ppid: 1,
+                pgrp: 310,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 99_900,
+                num_threads: 2,
+                cpu_ticks: 0,
+                comm: "localsearch-3".into(),
+                exe_name: Some("localsearch".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/dbus-:1.2-org.freedesktop.LocalSearch3@0.service".into(),
+                is_kernel_thread: false,
+            },
+            // flatpak-session-helper (15-char kernel comm) -> Exempt!
+            ProcessSnapshot {
+                pid: 400,
+                ppid: 1,
+                pgrp: 400,
+                tty_nr: 0,
+                tpgid: -1,
+                starttime: 50_000,
+                num_threads: 4,
+                cpu_ticks: 0,
+                comm: "flatpak-session".into(),
+                exe_name: Some("flatpak-session-helper".into()),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/flatpak-session-helper.service".into(),
+                is_kernel_thread: false,
+            },
+        ];
+
+        let classes = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(classes.get(&50), Some(&ProcessClass::Other));
+        assert_eq!(classes.get(&51), Some(&ProcessClass::Vip));
+        assert_eq!(classes.get(&100), Some(&ProcessClass::Vip));
+        assert_eq!(classes.get(&101), Some(&ProcessClass::Vip));
+        assert_eq!(classes.get(&102), Some(&ProcessClass::Vip));
+        assert_eq!(classes.get(&110), Some(&ProcessClass::Vip));
+        assert_eq!(classes.get(&200), Some(&ProcessClass::Other));
+        assert_eq!(classes.get(&201), Some(&ProcessClass::Other));
+        assert_eq!(classes.get(&300), Some(&ProcessClass::Other));
+        assert_eq!(classes.get(&301), Some(&ProcessClass::Other));
+        assert_eq!(classes.get(&302), Some(&ProcessClass::Other));
+        assert_eq!(classes.get(&310), Some(&ProcessClass::Other));
+        assert_eq!(classes.get(&400), Some(&ProcessClass::Exempt));
+
+        // 11 seconds later -> cold-start boost expires
+        ov.uptime_ticks = Some(101_100);
+        let classes_after = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(classes_after.get(&51), Some(&ProcessClass::Other));
+        assert_eq!(classes_after.get(&100), Some(&ProcessClass::Other));
+        assert_eq!(classes_after.get(&101), Some(&ProcessClass::Other));
+        assert_eq!(classes_after.get(&102), Some(&ProcessClass::Other));
+        assert_eq!(classes_after.get(&110), Some(&ProcessClass::Other));
+    }
+
+    #[test]
+    fn is_app_launch_cgroup_dir_filters_scopes_and_dbus_services() {
+        assert!(is_app_launch_cgroup_dir(
+            "app-flatpak-org.telegram.desktop-123.scope"
+        ));
+        assert!(is_app_launch_cgroup_dir("app-gnome-firefox-456.scope"));
+        assert!(is_app_launch_cgroup_dir(
+            "dbus-:1.2-org.telegram.desktop@4.service"
+        ));
+
+        assert!(!is_app_launch_cgroup_dir("libpod-abc.scope"));
+        assert!(!is_app_launch_cgroup_dir("kukka-spawn-123.scope"));
+        assert!(!is_app_launch_cgroup_dir("gnome-software.service"));
+        assert!(!is_app_launch_cgroup_dir("flatpak-session-helper.service"));
+        assert!(!is_app_launch_cgroup_dir("app-dev.kukka.Kukka.slice"));
+        assert!(!is_app_launch_cgroup_dir("dbus.socket"));
+    }
+
+    #[test]
+    fn launch_settle_schedule_arms_without_starving_and_consumes_due() {
+        let t0 = Instant::now();
+        let mut sched = LaunchSettleSchedule::default();
+        assert_eq!(sched.next_deadline(), None);
+        assert!(!sched.consume_due(t0));
+
+        sched.trigger(t0);
+        assert_eq!(
+            sched.next_deadline(),
+            Some(t0 + Duration::from_millis(LaunchSettleSchedule::FAST_MS))
+        );
+
+        // Rapid second trigger 60ms later must keep the earlier 120ms fast deadline
+        // while extending the 500ms slow settle deadline.
+        let t1 = t0 + Duration::from_millis(60);
+        sched.trigger(t1);
+        assert_eq!(
+            sched.next_deadline(),
+            Some(t0 + Duration::from_millis(LaunchSettleSchedule::FAST_MS))
+        );
+
+        assert!(!sched.consume_due(t1 + Duration::from_millis(10)));
+        assert!(sched.consume_due(t0 + Duration::from_millis(LaunchSettleSchedule::FAST_MS)));
+        assert_eq!(
+            sched.next_deadline(),
+            Some(t1 + Duration::from_millis(LaunchSettleSchedule::SLOW_MS))
+        );
+
+        assert!(sched.consume_due(t1 + Duration::from_millis(LaunchSettleSchedule::SLOW_MS)));
+        assert_eq!(sched.next_deadline(), None);
+
+        sched.trigger(t0);
+        sched.clear();
+        assert_eq!(sched.next_deadline(), None);
     }
 
     #[test]

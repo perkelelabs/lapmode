@@ -1005,25 +1005,26 @@ fn run_daemon(config_path: &str) {
         cfg.performance_vts.join(",")
     };
 
-    eprintln!(
-        "lapmode: starting (hybrid={}, P={}, E={}, input_devs={}, idle={}s, perf_vts={}, config={}, sock={})",
-        topo.is_hybrid,
-        format_cpu_list(&topo.perf_cpus),
-        format_cpu_list(&topo.eff_cpus),
-        input_monitor.device_count(),
-        cfg.input_idle_secs,
-        perf_vts_label,
-        config_path,
-        linux::SOCKET_PATH
-    );
-
-    let watcher = match EventWatcher::new("/etc/tuned", "/dev/input", listener.as_raw_fd()) {
+    let mut watcher = match EventWatcher::new("/etc/tuned", "/dev/input", listener.as_raw_fd()) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("lapmode: fatal watcher init error: {e}");
             process::exit(1);
         }
     };
+
+    eprintln!(
+        "lapmode: starting (hybrid={}, P={}, E={}, input_devs={}, app_slices={}, idle={}s, perf_vts={}, config={}, sock={})",
+        topo.is_hybrid,
+        format_cpu_list(&topo.perf_cpus),
+        format_cpu_list(&topo.eff_cpus),
+        input_monitor.device_count(),
+        watcher.app_slice_watch_count(),
+        cfg.input_idle_secs,
+        perf_vts_label,
+        config_path,
+        linux::SOCKET_PATH
+    );
 
     let mut energy = EnergyTracker::default();
     if let Ok(raw_hist) = fs::read_to_string(ENERGY_HISTORY_PATH) {
@@ -1058,6 +1059,7 @@ fn run_daemon(config_path: &str) {
         orphaned_hold: OrphanedHoldTracker::default(),
     };
     let mut settle_deadline: Option<Instant> = None;
+    let mut launch_settle = policy::LaunchSettleSchedule::default();
 
     reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, true);
 
@@ -1071,6 +1073,7 @@ fn run_daemon(config_path: &str) {
         let now = Instant::now();
         let next_due = [
             settle_deadline,
+            launch_settle.next_deadline(),
             overlays.next_deadline(),
             input_monitor.next_deadline(),
             ctx.orphaned_hold.next_deadline(),
@@ -1138,12 +1141,17 @@ fn run_daemon(config_path: &str) {
                 cfg = load_config(config_path);
                 overlays.persisted = load_overrides(config_path);
                 refresh_active_vt(&mut overlays, &cfg);
+                watcher.refresh_app_slice_watches();
+                if cfg.startup_boost_secs == 0 {
+                    launch_settle.clear();
+                }
                 input_monitor.set_idle_timeout(Duration::from_secs(cfg.input_idle_secs));
                 ctx.applied_pids.clear();
                 reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, true);
             }
             WakeEvent::VtChanged => {
                 refresh_active_vt(&mut overlays, &cfg);
+                watcher.refresh_app_slice_watches();
                 input_monitor.note_external_activity(Instant::now());
                 overlays.set_input_idle(false);
                 reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, false);
@@ -1160,6 +1168,9 @@ fn run_daemon(config_path: &str) {
                         &mut input_monitor,
                     );
                 }
+                if watcher.app_slice_watch_count() == 0 {
+                    watcher.refresh_app_slice_watches();
+                }
             }
             WakeEvent::InputActivity => {
                 if input_monitor.on_input_ready(Instant::now()) {
@@ -1170,10 +1181,17 @@ fn run_daemon(config_path: &str) {
             WakeEvent::InputDevicesChanged => {
                 input_monitor.refresh_devices();
             }
+            WakeEvent::AppLaunch => {
+                if cfg.startup_boost_secs > 0 && overlays.is_focus_boost_active() {
+                    reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, false);
+                    launch_settle.trigger(Instant::now());
+                }
+            }
             WakeEvent::ProfileFileChanged => {
                 reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, false);
                 settle_deadline = Some(Instant::now() + Duration::from_millis(450));
             }
+            WakeEvent::Ignored => {}
             WakeEvent::Timeout => {
                 let now = Instant::now();
                 if let Some(deadline) = settle_deadline
@@ -1181,11 +1199,15 @@ fn run_daemon(config_path: &str) {
                 {
                     settle_deadline = None;
                 }
+                let _ = launch_settle.consume_due(now);
                 if let Some(became_idle) = input_monitor.tick(now) {
                     overlays.set_input_idle(became_idle);
                 }
                 let periodic_full =
                     now.duration_since(ctx.last_full_sweep) >= Duration::from_secs(60);
+                if periodic_full || watcher.app_slice_watch_count() == 0 {
+                    watcher.refresh_app_slice_watches();
+                }
                 reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, periodic_full);
             }
         }
@@ -1778,7 +1800,16 @@ fn reconcile_once(
     full_sweep: bool,
 ) {
     let now = Instant::now();
-    let procs = ctx.proc_cache.scan(full_sweep);
+    // Refresh uptime_ticks before scanning so recent_floor and cold-start checks agree.
+    overlays.uptime_ticks = linux::read_uptime_ticks();
+    let recent_floor = (cfg.startup_boost_secs > 0)
+        .then(|| {
+            overlays
+                .uptime_ticks
+                .map(|u| u.saturating_sub(cfg.startup_boost_secs.saturating_mul(100)))
+        })
+        .flatten();
+    let procs = ctx.proc_cache.scan_with_recent_floor(full_sweep, recent_floor);
     let live_pids: HashSet<i32> = procs.iter().map(|p| p.pid).collect();
     overlays.prune(now, &live_pids);
 
@@ -1825,8 +1856,7 @@ fn reconcile_once(
         overlays.idle_media_keep = false;
     }
 
-    // Refresh uptime_ticks for cold-start desktop app boost (`startup_boost_secs`)
-    overlays.uptime_ticks = linux::read_uptime_ticks();
+    // uptime_ticks was already refreshed at the top of reconcile_once.
 
     // When a terminal window is focused AND active (not demoted on idle), refresh recently-typed PTYs.
     if policy::is_focused_terminal(overlays) && overlays.is_focus_boost_active() {

@@ -60,8 +60,8 @@ pub struct Config {
     pub poll_interval_ms: u64,
     pub focus_grace_ms: u64,
     pub input_idle_secs: u64,
-    /// Cold-start P-core boost (seconds) for newly launched desktop apps (`app-*.scope`),
-    /// excluding containers, background services, and children of already-running apps.
+    /// Cold-start P-core boost (seconds) for newly launched desktop apps (`app-*.scope` and
+    /// `dbus-*.service`), excluding containers, background services, and children of already-running apps.
     pub startup_boost_secs: u64,
     pub always_vip: Vec<String>,
     pub fallback_vip: Vec<String>,
@@ -391,6 +391,7 @@ impl Default for Config {
                 "xdg-desktop-portal-wlr".into(),
                 "xdg-document-portal".into(),
                 "flatpak-portal".into(),
+                "flatpak-session-helper".into(),
             ],
             managed_system_bg: vec![
                 "dnf".into(),

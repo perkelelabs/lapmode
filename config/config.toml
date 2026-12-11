@@ -12,8 +12,8 @@ focus_grace_ms = 3000
 # and on battery drops background work to e-1 @ 1000 MHz (restoring immediately on input).
 # (Apps actively rendering heavy media/GPU stay on P-cores; set to 0 to disable.)
 input_idle_secs = 10
-# Give newly launched desktop apps (`app-*.scope`) this many seconds of P-core cold-start turbo
-# before their window even maps (excludes containers, background services, and old-app workers; 0 disables)
+# Give newly launched desktop apps (`app-*.scope` and `dbus-*.service`) this many seconds of P-core
+# cold-start turbo before their window even maps (excludes containers, background services, and old-app workers; 0 disables)
 startup_boost_secs = 10
 
 [rules]
@@ -82,6 +82,7 @@ exempt = [
     "xdg-desktop-portal-wlr",
     "xdg-document-portal",
     "flatpak-portal",
+    "flatpak-session-helper",
 ]
 
 # Extra non-user.slice background tasks treated as "other" (throttled in balanced/power-saver).

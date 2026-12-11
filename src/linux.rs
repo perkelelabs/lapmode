@@ -1565,6 +1565,14 @@ pub struct ProcScanCache {
 
 impl ProcScanCache {
     pub fn scan(&mut self, full_refresh: bool) -> Vec<ProcessSnapshot> {
+        self.scan_with_recent_floor(full_refresh, None)
+    }
+
+    pub fn scan_with_recent_floor(
+        &mut self,
+        full_refresh: bool,
+        recent_starttime_floor: Option<u64>,
+    ) -> Vec<ProcessSnapshot> {
         let mut out = Vec::with_capacity(self.entries.len().max(512));
         let Ok(entries) = fs::read_dir("/proc") else {
             return out;
@@ -1588,8 +1596,10 @@ impl ProcScanCache {
                 continue;
             };
             let is_kthread = (parsed.flags & PF_KTHREAD) != 0;
+            let force_fresh_meta = full_refresh
+                || recent_starttime_floor.is_some_and(|floor| parsed.starttime >= floor);
 
-            let snap = if !full_refresh
+            let snap = if !force_fresh_meta
                 && let Some(prev) = self.entries.get(&pid)
                 && prev.starttime == parsed.starttime
                 && prev.comm == parsed.comm
@@ -2339,6 +2349,7 @@ pub struct EventWatcher {
     inotify_fd: RawFd,
     tuned_wd: i32,
     input_wd: i32,
+    app_slice_watches: HashMap<i32, PathBuf>,
     signal_fd: RawFd,
     socket_fd: RawFd,
     vt_active_fd: RawFd,
@@ -2348,12 +2359,49 @@ pub struct EventWatcher {
 pub enum WakeEvent {
     Timeout,
     ProfileFileChanged,
+    AppLaunch,
     InputDevicesChanged,
     InputActivity,
     VtChanged,
     SocketReady,
     ReloadSignal,
     TerminateSignal,
+    Ignored,
+}
+
+fn discover_user_app_slice_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/fs/cgroup/user.slice") else {
+        return dirs;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix("user-") else {
+            continue;
+        };
+        let Some(uid) = rest.strip_suffix(".slice") else {
+            continue;
+        };
+        if uid.is_empty() || !uid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let app_slice = entry.path().join(format!("user@{uid}.service/app.slice"));
+        if app_slice.is_dir() {
+            dirs.push(app_slice);
+        }
+    }
+    dirs
+}
+
+fn parse_inotify_name(raw: &[u8]) -> Option<&str> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(&raw[..end]).ok()
 }
 
 fn open_vt_active_fd() -> RawFd {
@@ -2414,17 +2462,56 @@ impl EventWatcher {
 
         let vt_active_fd = open_vt_active_fd();
 
-        Ok(Self {
+        let mut watcher = Self {
             inotify_fd,
             tuned_wd,
             input_wd,
+            app_slice_watches: HashMap::new(),
             signal_fd,
             socket_fd,
             vt_active_fd,
-        })
+        };
+        watcher.refresh_app_slice_watches();
+        Ok(watcher)
     }
 
-    pub fn wait(&self, timeout_ms: i32, input_fds: &[RawFd]) -> WakeEvent {
+    pub fn app_slice_watch_count(&self) -> usize {
+        self.app_slice_watches.len()
+    }
+
+    pub fn refresh_app_slice_watches(&mut self) -> usize {
+        let stale: Vec<i32> = self
+            .app_slice_watches
+            .iter()
+            .filter_map(|(&wd, path)| (!path.is_dir()).then_some(wd))
+            .collect();
+        for wd in stale {
+            self.app_slice_watches.remove(&wd);
+            unsafe {
+                libc::inotify_rm_watch(self.inotify_fd, wd);
+            }
+        }
+
+        let mask = libc::IN_CREATE | libc::IN_ONLYDIR;
+        for dir in discover_user_app_slice_dirs() {
+            if self.app_slice_watches.values().any(|p| p == &dir) {
+                continue;
+            }
+            let Some(path_str) = dir.to_str() else {
+                continue;
+            };
+            let Ok(cstr) = CString::new(path_str) else {
+                continue;
+            };
+            let wd = unsafe { libc::inotify_add_watch(self.inotify_fd, cstr.as_ptr(), mask) };
+            if wd >= 0 {
+                self.app_slice_watches.insert(wd, dir);
+            }
+        }
+        self.app_slice_watches.len()
+    }
+
+    pub fn wait(&mut self, timeout_ms: i32, input_fds: &[RawFd]) -> WakeEvent {
         let mut fds = Vec::with_capacity(4 + input_fds.len());
         fds.push(libc::pollfd {
             fd: self.signal_fd,
@@ -2504,6 +2591,7 @@ impl EventWatcher {
 
         if (fds[2].revents & libc::POLLIN) != 0 {
             let mut tuned_changed = false;
+            let mut app_launch = false;
             let mut input_changed = false;
             let mut buf = [0u8; 4096];
             let hdr_size = mem::size_of::<libc::inotify_event>();
@@ -2530,6 +2618,18 @@ impl EventWatcher {
                         tuned_changed = true;
                     } else if ev.wd == self.input_wd && self.input_wd >= 0 {
                         input_changed = true;
+                    } else if self.app_slice_watches.contains_key(&ev.wd) {
+                        if (ev.mask & libc::IN_IGNORED as u32) != 0 {
+                            self.app_slice_watches.remove(&ev.wd);
+                        } else if (ev.mask & libc::IN_ISDIR as u32) != 0 && ev.len > 0 {
+                            let name_start = offset + hdr_size;
+                            let name_end = name_start.saturating_add(ev.len as usize).min(total);
+                            if let Some(name) = parse_inotify_name(&buf[name_start..name_end])
+                                && crate::policy::is_app_launch_cgroup_dir(name)
+                            {
+                                app_launch = true;
+                            }
+                        }
                     }
                     offset = offset
                         .saturating_add(hdr_size)
@@ -2539,10 +2639,13 @@ impl EventWatcher {
             if tuned_changed {
                 return WakeEvent::ProfileFileChanged;
             }
+            if app_launch {
+                return WakeEvent::AppLaunch;
+            }
             if input_changed {
                 return WakeEvent::InputDevicesChanged;
             }
-            return WakeEvent::ProfileFileChanged;
+            return WakeEvent::Ignored;
         }
 
         WakeEvent::Timeout
@@ -3007,5 +3110,20 @@ B: SW=140
             "x".repeat(65 * 1024)
         );
         assert_eq!(parse_ppd_holds_json(&huge), None);
+    }
+
+    #[test]
+    fn parse_inotify_name_trims_nul_padding() {
+        assert_eq!(
+            parse_inotify_name(b"dbus-:1.2-org.telegram.desktop@4.service\0\0\0\0"),
+            Some("dbus-:1.2-org.telegram.desktop@4.service")
+        );
+        assert_eq!(
+            parse_inotify_name(b"app-flatpak-org.telegram.desktop-1.scope"),
+            Some("app-flatpak-org.telegram.desktop-1.scope")
+        );
+        assert_eq!(parse_inotify_name(b"\0\0\0"), None);
+        assert_eq!(parse_inotify_name(b""), None);
+        assert_eq!(parse_inotify_name(b"\xff\xfe\0"), None);
     }
 }
