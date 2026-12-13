@@ -294,6 +294,12 @@ pub fn is_idle_quiet(
         && !has_active_auth_daemon(procs)
 }
 
+/// Resolve whether an external compositor `INPUT IDLE` / `INPUT ACTIVE` signal
+/// should mark the session idle, respecting `input_idle_secs == 0` (disabled).
+pub fn resolve_external_input_idle(requested_idle: bool, input_idle_secs: u64) -> bool {
+    requested_idle && input_idle_secs > 0
+}
+
 impl RuntimeOverlays {
     pub fn is_focus_boost_active(&self) -> bool {
         !self.user_input_idle || self.idle_media_keep
@@ -4836,5 +4842,60 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn resolve_external_input_idle_respects_disabled_timeout() {
+        assert!(!resolve_external_input_idle(true, 0));
+        assert!(!resolve_external_input_idle(false, 0));
+        assert!(resolve_external_input_idle(true, 10));
+        assert!(!resolve_external_input_idle(false, 10));
+    }
+
+    #[test]
+    fn desktop_portal_and_flatpak_ipc_helpers_are_exempt() {
+        let cfg = Config::default();
+        let ov = RuntimeOverlays::default();
+        let mk_helper = |pid: i32, comm: &str, exe: Option<&str>| ProcessSnapshot {
+            pid,
+            ppid: 1,
+            pgrp: pid,
+            tty_nr: 0,
+            tpgid: -1,
+            starttime: 50_000,
+            num_threads: 1,
+            cpu_ticks: 0,
+            comm: comm.into(),
+            exe_name: exe.map(str::to_string),
+            cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/helper.service"
+                .into(),
+            is_kernel_thread: false,
+        };
+
+        let procs = vec![
+            mk_helper(101, "xdg-permission-", Some("xdg-permission-store")),
+            mk_helper(102, "at-spi-bus-laun", Some("at-spi-bus-launcher")),
+            mk_helper(103, "at-spi2-registr", Some("at-spi2-registryd")),
+            mk_helper(104, "p11-kit-server", Some("p11-kit-server")),
+            mk_helper(105, "p11-kit-remote", Some("p11-kit-remote")),
+            mk_helper(106, "dconf-service", Some("dconf-service")),
+            mk_helper(107, "gvfsd", Some("gvfsd")),
+            mk_helper(108, "gvfsd-fuse", Some("gvfsd-fuse")),
+            mk_helper(109, "oo7-daemon", Some("oo7-daemon")),
+            mk_helper(110, "oo7-portal", Some("oo7-portal")),
+            mk_helper(111, "ibus-portal", Some("ibus-portal")),
+            mk_helper(112, "fusermount3", None),
+        ];
+
+        let classes = classify_processes(&procs, &cfg, &ov);
+        for p in &procs {
+            assert_eq!(
+                classes.get(&p.pid),
+                Some(&ProcessClass::Exempt),
+                "expected {} ({:?}) to be Exempt",
+                p.comm,
+                p.exe_name
+            );
+        }
     }
 }

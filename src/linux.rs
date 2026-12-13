@@ -2129,6 +2129,7 @@ impl InputIdleMonitor {
     pub fn set_idle_timeout(&mut self, idle_timeout: Duration) {
         self.idle_timeout = idle_timeout;
         if idle_timeout.is_zero() {
+            self.armed = false;
             self.is_idle = false;
         }
     }
@@ -2324,6 +2325,11 @@ impl InputIdleMonitor {
 
     /// Called when an external compositor signal explicitly reports `INPUT IDLE`.
     pub fn note_external_idle(&mut self) {
+        if self.idle_timeout.is_zero() {
+            self.armed = false;
+            self.is_idle = false;
+            return;
+        }
         let _ = self.drain_fds();
         self.armed = true;
         self.is_idle = true;

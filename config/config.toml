@@ -88,6 +88,18 @@ exempt = [
     "xdg-document-portal",
     "flatpak-portal",
     "flatpak-session-helper",
+    "xdg-permission-store",
+    "p11-kit-server",
+    "p11-kit-remote",
+    "dconf-service",
+    "gvfsd",
+    "gvfsd-fuse",
+    "fusermount3",
+    "oo7-daemon",
+    "oo7-portal",
+    "ibus-portal",
+    "at-spi-bus-launcher",
+    "at-spi2-registryd",
 ]
 
 # Extra non-user.slice background tasks treated as "other" (throttled in balanced/power-saver).

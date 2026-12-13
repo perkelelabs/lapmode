@@ -1216,6 +1216,9 @@ fn run_daemon(config_path: &str) {
                     launch_settle.clear();
                 }
                 input_monitor.set_idle_timeout(Duration::from_secs(cfg.input_idle_secs));
+                if cfg.input_idle_secs == 0 {
+                    overlays.set_input_idle(false);
+                }
                 ctx.applied_pids.clear();
                 reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, true);
             }
@@ -1618,12 +1621,22 @@ fn handle_client(
                 let _ = writeln!(stream, "OK");
                 return;
             }
-            if idle {
+            if cfg.input_idle_secs == 0 {
+                if overlays.user_input_idle {
+                    input_monitor.note_external_activity(now);
+                    overlays.set_input_idle(false);
+                    reconcile_once(cfg, overlays, topo, ctx, false);
+                }
+                let _ = writeln!(stream, "OK");
+                return;
+            }
+            let effective_idle = policy::resolve_external_input_idle(idle, cfg.input_idle_secs);
+            if effective_idle {
                 input_monitor.note_external_idle();
             } else {
                 input_monitor.note_external_activity(now);
             }
-            overlays.set_input_idle(idle);
+            overlays.set_input_idle(effective_idle);
             reconcile_once(cfg, overlays, topo, ctx, false);
             let _ = writeln!(stream, "OK");
         }
