@@ -5,6 +5,8 @@ import {
     makeCpuBar,
     makeSpark,
     pickEcoDisplayMode,
+    pickManualDisplayMode,
+    planDisplayRefreshTransition,
     planEcoDisplayTransition,
     resolveGraphSeries,
     resolveTargetRefreshHz,
@@ -237,4 +239,62 @@ assertEq(spLive.range, '(5.0-29.5W)', 'spark range includes live value');
     assertEq(Object.keys(exitManual.nextSaved).length, 0, 'clears saved map even after manual override');
 }
 
-print('ALL GNOME FORMAT TESTS PASSED (8 suites, exhaustive status matrix OK)');
+// 9. Manual 60Hz / 120Hz display override inside Eco and Auto restoration
+{
+    const edpModes = [
+        {id: '2880x1800@120.000', width: 2880, height: 1800, refreshRate: 120.0, isCurrent: false, refreshRateMode: null},
+        {id: '2880x1800@120.000+vrr', width: 2880, height: 1800, refreshRate: 120.0, isCurrent: false, refreshRateMode: 'variable'},
+        {id: '2880x1800@60.000', width: 2880, height: 1800, refreshRate: 60.0, isCurrent: true, refreshRateMode: null},
+        {id: '2880x1800@60.000+vrr', width: 2880, height: 1800, refreshRate: 60.0, isCurrent: false, refreshRateMode: 'variable'},
+    ];
+    const stateAt60 = {
+        serial: 11,
+        layoutMode: 1,
+        supportsChangingLayoutMode: true,
+        monitors: [
+            {connector: 'eDP-1', isBuiltin: true, props: {colorMode: 0, rgbRange: 1}, modes: edpModes},
+            {
+                connector: 'HDMI-1',
+                isBuiltin: false,
+                props: {colorMode: 0, rgbRange: 1},
+                modes: [{id: '3840x2160@59.997', width: 3840, height: 2160, refreshRate: 59.997, isCurrent: true}],
+            },
+        ],
+        logicalMonitors: [
+            {x: 0, y: 519, scale: 1.6666666, transform: 0, isPrimary: false, monitors: [{connector: 'eDP-1'}]},
+            {x: 1728, y: 0, scale: 1.25, transform: 0, isPrimary: true, monitors: [{connector: 'HDMI-1'}]},
+        ],
+    };
+
+    const savedFromEco = {'eDP-1': {prevModeId: '2880x1800@120.000+vrr', ecoModeId: '2880x1800@60.000'}};
+
+    // Manual 120Hz inside Eco picks fixed 120.000, preserves original prevModeId (120+vrr) and HDMI-1
+    const ov120 = planDisplayRefreshTransition(stateAt60, 60, 120, savedFromEco);
+    assert(ov120.apply, 'manual 120Hz applies');
+    assertEq(ov120.logicalConfigs[0].monitors[0].modeId, '2880x1800@120.000', 'manual 120Hz prefers fixed non-VRR mode');
+    assertEq(ov120.logicalConfigs[1].monitors[0].modeId, '3840x2160@59.997', 'HDMI-1 preserved');
+    assertEq(ov120.nextSaved['eDP-1'].prevModeId, '2880x1800@120.000+vrr', 'preserves original prevModeId');
+    assertEq(ov120.nextSaved['eDP-1'].ecoModeId, '2880x1800@120.000', 'tracks manual 120Hz mode');
+    assertEq(ov120.currentHz, 120, 'reports currentHz=120');
+
+    // Manual 60Hz from 60Hz+vrr picks fixed 60.000
+    const picked60 = pickManualDisplayMode(edpModes, '2880x1800@60.000+vrr', 60);
+    assertEq(picked60.nextModeId, '2880x1800@60.000', 'manual 60Hz prefers fixed 60.000 over +vrr');
+
+    // Simulate now at fixed 120Hz, then switch back to Auto in Eco -> returns to 60.000
+    const stateAtFixed120 = JSON.parse(JSON.stringify(stateAt60));
+    stateAtFixed120.monitors[0].modes[0].isCurrent = true;
+    stateAtFixed120.monitors[0].modes[2].isCurrent = false;
+    const backAutoEco = planDisplayRefreshTransition(stateAtFixed120, 60, null, ov120.nextSaved);
+    assert(backAutoEco.apply, 'Auto in Eco drops 120Hz back down to 60Hz');
+    assertEq(backAutoEco.logicalConfigs[0].monitors[0].modeId, '2880x1800@60.000', 'Auto in Eco picks 60.000');
+    assertEq(backAutoEco.currentHz, 60, 'Auto in Eco reports currentHz=60');
+
+    // Switch back to Auto in Balanced (autoTargetHz=0) -> restores pre-Eco 120+vrr
+    const backAutoBal = planDisplayRefreshTransition(stateAtFixed120, 0, null, ov120.nextSaved);
+    assert(backAutoBal.apply, 'Auto in Balanced restores original mode');
+    assertEq(backAutoBal.logicalConfigs[0].monitors[0].modeId, '2880x1800@120.000+vrr', 'restores 120+vrr');
+    assertEq(Object.keys(backAutoBal.nextSaved).length, 0, 'clears saved map in Balanced');
+}
+
+print('ALL GNOME FORMAT TESTS PASSED (9 suites, exhaustive status matrix OK)');

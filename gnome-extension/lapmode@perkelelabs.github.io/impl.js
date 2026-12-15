@@ -16,7 +16,7 @@ const {
     computePanelDisplay,
     makeCpuBar,
     makeSpark,
-    planEcoDisplayTransition,
+    planDisplayRefreshTransition,
     resolveGraphSeries,
     resolveTargetRefreshHz,
 } = await import(`./format.js${_formatQuery}`);
@@ -128,48 +128,97 @@ class EcoDisplayController {
         this._cancellable = cancellable;
         this._onStateChange = onStateChange;
         this._statePath = `${GLib.get_user_runtime_dir()}/${ECO_DISPLAY_STATE_FILE}`;
-        this._savedModes = this._loadSavedModes();
+        const loaded = this._loadState();
+        this._savedModes = loaded.savedModes;
+        this._manualOverrideHz = loaded.manualOverrideHz;
+        this._lastBaseProfile = null;
+        this._lastAutoTargetHz = 0;
         this._busy = false;
-        this._pendingTargetHz = null;
+        this._pendingSync = false;
         this._activeEcoHz = 0;
+        this._currentHz = 0;
     }
 
     get activeEcoHz() {
         return this._activeEcoHz;
     }
 
-    syncTarget(targetHz) {
-        const norm = targetHz > 0 ? Math.round(targetHz) : 0;
-        if (norm === 0 && Object.keys(this._savedModes).length === 0) {
+    get manualOverrideHz() {
+        return this._manualOverrideHz;
+    }
+
+    get currentHz() {
+        return this._currentHz;
+    }
+
+    syncProfile(baseProfile, autoTargetHz) {
+        const norm = autoTargetHz > 0 ? Math.round(autoTargetHz) : 0;
+        if (this._lastBaseProfile !== null && baseProfile && baseProfile !== this._lastBaseProfile) {
+            if (this._manualOverrideHz !== null) {
+                this._manualOverrideHz = null;
+                this._saveState(this._savedModes, null);
+            }
+        }
+        if (baseProfile)
+            this._lastBaseProfile = baseProfile;
+        this._lastAutoTargetHz = norm;
+
+        if (norm === 0 && !this._manualOverrideHz && Object.keys(this._savedModes).length === 0) {
             this._activeEcoHz = 0;
             return;
         }
-        this._pendingTargetHz = norm;
+        this._pendingSync = true;
         if (!this._busy)
             this._drainNext();
     }
 
-    _loadSavedModes() {
+    setManualOverride(hz) {
+        const norm = hz && hz > 0 ? Math.round(hz) : null;
+        this._manualOverrideHz = norm;
+        this._saveState(this._savedModes, norm);
+        this._pendingSync = true;
+        if (!this._busy)
+            this._drainNext();
+    }
+
+    _loadState() {
         try {
             const [ok, bytes] = GLib.file_get_contents(this._statePath);
             if (!ok || !bytes)
-                return {};
+                return {savedModes: {}, manualOverrideHz: null};
             const parsed = JSON.parse(new TextDecoder().decode(bytes));
-            return parsed && typeof parsed === 'object' ? parsed : {};
+            if (!parsed || typeof parsed !== 'object')
+                return {savedModes: {}, manualOverrideHz: null};
+            if ('savedModes' in parsed || 'manualOverrideHz' in parsed) {
+                const savedModes = parsed.savedModes && typeof parsed.savedModes === 'object'
+                    ? parsed.savedModes
+                    : {};
+                const manualOverrideHz = typeof parsed.manualOverrideHz === 'number' && parsed.manualOverrideHz > 0
+                    ? Math.round(parsed.manualOverrideHz)
+                    : null;
+                return {savedModes, manualOverrideHz};
+            }
+            return {savedModes: parsed, manualOverrideHz: null};
         } catch (_err) {
-            return {};
+            return {savedModes: {}, manualOverrideHz: null};
         }
     }
 
-    _saveSavedModes(nextSaved) {
+    _saveState(nextSaved, manualOverrideHz) {
         this._savedModes = nextSaved || {};
+        this._manualOverrideHz = manualOverrideHz && manualOverrideHz > 0
+            ? Math.round(manualOverrideHz)
+            : null;
         try {
-            if (Object.keys(this._savedModes).length === 0) {
+            if (Object.keys(this._savedModes).length === 0 && this._manualOverrideHz === null) {
                 const f = Gio.File.new_for_path(this._statePath);
                 if (f.query_exists(null))
                     f.delete(null);
             } else {
-                GLib.file_set_contents(this._statePath, JSON.stringify(this._savedModes));
+                GLib.file_set_contents(this._statePath, JSON.stringify({
+                    savedModes: this._savedModes,
+                    manualOverrideHz: this._manualOverrideHz,
+                }));
             }
         } catch (_err) {
             // Runtime state persistence is best-effort
@@ -177,13 +226,14 @@ class EcoDisplayController {
     }
 
     _drainNext() {
-        if (this._busy || this._pendingTargetHz === null)
+        if (this._busy || !this._pendingSync)
             return;
         if (this._cancellable?.is_cancelled())
             return;
 
-        const targetHz = this._pendingTargetHz;
-        this._pendingTargetHz = null;
+        this._pendingSync = false;
+        const autoTargetHz = this._lastAutoTargetHz;
+        const manualOverrideHz = this._manualOverrideHz;
         this._busy = true;
 
         Gio.DBus.session.call(
@@ -209,9 +259,15 @@ class EcoDisplayController {
 
                 try {
                     const state = this._unpackCurrentState(result);
-                    const plan = planEcoDisplayTransition(state, targetHz, this._savedModes);
+                    const plan = planDisplayRefreshTransition(
+                        state,
+                        autoTargetHz,
+                        manualOverrideHz,
+                        this._savedModes
+                    );
                     this._activeEcoHz = plan.activeEcoHz;
-                    this._saveSavedModes(plan.nextSaved);
+                    this._currentHz = plan.currentHz;
+                    this._saveState(plan.nextSaved, this._manualOverrideHz);
                     if (!plan.apply) {
                         this._onStateChange?.();
                         this._finishStep();
@@ -328,7 +384,7 @@ class EcoDisplayController {
 
     _finishStep() {
         this._busy = false;
-        if (this._pendingTargetHz !== null && !this._cancellable?.is_cancelled())
+        if (this._pendingSync && !this._cancellable?.is_cancelled())
             this._drainNext();
     }
 }
@@ -556,6 +612,17 @@ class LapmodePanelIndicator {
         modeRow.add_child(this._buttons.perf);
         this._addContainerRow(modeRow);
 
+        // Controls row 1b: Built-in display refresh rate override
+        const dispRow = new St.BoxLayout({style_class: 'lapmode-ctrl-row'});
+        dispRow.add_child(new St.Label({text: 'Display', y_align: Clutter.ActorAlign.CENTER, style_class: 'lapmode-ctrl-label'}));
+        this._buttons.dispAuto = this._makePill('Auto', () => this._setDisplayHz(null, 'Display -> Auto'));
+        this._buttons.disp60 = this._makePill('60Hz', () => this._setDisplayHz(60, 'Display -> 60Hz'));
+        this._buttons.disp120 = this._makePill('120Hz', () => this._setDisplayHz(120, 'Display -> 120Hz'));
+        dispRow.add_child(this._buttons.dispAuto);
+        dispRow.add_child(this._buttons.disp60);
+        dispRow.add_child(this._buttons.disp120);
+        this._addContainerRow(dispRow);
+
         // Controls row 2: CPU Turbo & 5m Full Send
         const boostRow = new St.BoxLayout({style_class: 'lapmode-ctrl-row'});
         boostRow.add_child(new St.Label({text: 'Boost', y_align: Clutter.ActorAlign.CENTER, style_class: 'lapmode-ctrl-label'}));
@@ -647,7 +714,10 @@ class LapmodePanelIndicator {
 
         // Footer: Reset + toast
         const footRow = new St.BoxLayout({style_class: 'lapmode-ctrl-row', x_expand: true});
-        this._buttons.reset = this._makePill('Reset Defaults', () => this._runAction('RESET_TUNING', 'Reset overrides & fan'));
+        this._buttons.reset = this._makePill('Reset Defaults', () => {
+            this._displayCtrl?.setManualOverride(null);
+            this._runAction('RESET_TUNING', 'Reset overrides & fan');
+        });
         this._toastLbl = new St.Label({
             text: '',
             y_align: Clutter.ActorAlign.CENTER,
@@ -670,6 +740,19 @@ class LapmodePanelIndicator {
             this.refresh();
             return GLib.SOURCE_CONTINUE;
         });
+    }
+
+    _setDisplayHz(hz, toastText) {
+        this._displayCtrl?.setManualOverride(hz);
+        this._toastLbl.set_text(toastText);
+        this._updateDisplayPills();
+    }
+
+    _updateDisplayPills() {
+        const manualHz = this._displayCtrl?.manualOverrideHz ?? null;
+        this._setPillActive(this._buttons.dispAuto, manualHz === null ? 'lapmode-pill-active' : '');
+        this._setPillActive(this._buttons.disp60, manualHz === 60 ? 'lapmode-pill-active-eco' : '');
+        this._setPillActive(this._buttons.disp120, manualHz === 120 ? 'lapmode-pill-active-warn' : '');
     }
 
     _runAction(cmd, toastText) {
@@ -757,24 +840,28 @@ class LapmodePanelIndicator {
         const onAc = Boolean(st.on_ac);
         const turboSecs = Number(st.turbo_remaining_secs || 0);
         const idleQuiet = Boolean(st.idle_quiet);
+        const manualHz = this._displayCtrl?.manualOverrideHz ?? null;
         const ecoHz = this._displayCtrl?.activeEcoHz || 0;
-        const hzTag = ecoHz > 0 ? ` · ${ecoHz}Hz` : '';
+        const hzTag = manualHz
+            ? ` · ${manualHz}Hz*`
+            : (ecoHz > 0 ? ` · ${ecoHz}Hz` : '');
 
         if (prof === 'power-saver') {
             this._modeBadge.set_text(`${idleQuiet ? 'ECO IDLE' : 'ECO'}${hzTag}`);
             this._modeBadge.style_class = 'lapmode-badge lapmode-badge-eco';
         } else if (prof === 'performance') {
-            this._modeBadge.set_text(turboSecs > 0 ? `FULL SEND ${turboSecs}s` : 'PERFORMANCE');
+            this._modeBadge.set_text(`${turboSecs > 0 ? `FULL SEND ${turboSecs}s` : 'PERFORMANCE'}${manualHz ? hzTag : ''}`);
             this._modeBadge.style_class = 'lapmode-badge lapmode-badge-perf';
         } else if (idleQuiet) {
-            this._modeBadge.set_text(onAc ? 'BALANCED AC IDLE' : 'BALANCED IDLE');
+            this._modeBadge.set_text(`${onAc ? 'BALANCED AC IDLE' : 'BALANCED IDLE'}${manualHz ? hzTag : ''}`);
             this._modeBadge.style_class = onAc
                 ? 'lapmode-badge'
                 : 'lapmode-badge lapmode-badge-eco';
         } else {
-            this._modeBadge.set_text(onAc ? 'BALANCED AC++' : 'BALANCED');
+            this._modeBadge.set_text(`${onAc ? 'BALANCED AC++' : 'BALANCED'}${manualHz ? hzTag : ''}`);
             this._modeBadge.style_class = 'lapmode-badge';
         }
+        this._updateDisplayPills();
     }
 
     _applyStatus(st) {
@@ -782,7 +869,7 @@ class LapmodePanelIndicator {
         const prof = st.effective_profile || 'balanced';
         const baseProf = st.base_profile || prof;
         this._lastDbusProfile = baseProf;
-        this._displayCtrl?.syncTarget(resolveTargetRefreshHz(st));
+        this._displayCtrl?.syncProfile(baseProf, resolveTargetRefreshHz(st));
         const onAc = Boolean(st.on_ac);
         const noTurbo = Boolean(st.no_turbo);
         const turboSecs = Number(st.turbo_remaining_secs || 0);

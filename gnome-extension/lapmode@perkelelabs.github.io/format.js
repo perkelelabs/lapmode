@@ -212,8 +212,50 @@ export function pickEcoDisplayMode(modes, currentModeId, targetHz) {
     return {nextModeId: picked.id, prevModeId: current.id};
 }
 
+/**
+ * Pick a specific manual refresh rate (e.g. 60 or 120 Hz) for a monitor without changing resolution.
+ * Breaks <=0.5 Hz ties toward fixed (non-VRR) modes so 120 Hz desktop scrolling stays smooth
+ * and 60 Hz saves maximum panel power.
+ */
+export function pickManualDisplayMode(modes, currentModeId, targetHz) {
+    if (!Array.isArray(modes) || !modes.length || !(targetHz > 0))
+        return null;
+    const current = modes.find(m => m.id === currentModeId) || modes.find(m => m.isCurrent);
+    if (!current)
+        return null;
+
+    const candidates = modes.filter(m =>
+        m.width === current.width &&
+        m.height === current.height &&
+        Math.abs(m.refreshRate - targetHz) <= 2.5
+    );
+    if (!candidates.length)
+        return null;
+
+    candidates.sort((a, b) => {
+        const da = Math.abs(a.refreshRate - targetHz);
+        const db = Math.abs(b.refreshRate - targetHz);
+        if (Math.abs(da - db) > 0.5)
+            return da - db;
+        const aVrr = isVrrMode(a) ? 1 : 0;
+        const bVrr = isVrrMode(b) ? 1 : 0;
+        if (aVrr !== bVrr)
+            return aVrr - bVrr;
+        return da - db;
+    });
+
+    const picked = candidates[0];
+    if (!picked || picked.id === current.id)
+        return null;
+    return {nextModeId: picked.id, prevModeId: current.id, nextHz: Math.round(picked.refreshRate)};
+}
+
 function findCurrentMode(monitor) {
     return monitor.modes.find(m => m.isCurrent) || null;
+}
+
+function isBuiltinMonitor(monitor) {
+    return Boolean(monitor?.isBuiltin) || /^eDP-/i.test(String(monitor?.connector || ''));
 }
 
 function buildMonitorOptions(props) {
@@ -229,6 +271,44 @@ function buildMonitorOptions(props) {
     return out;
 }
 
+function cloneSavedModes(savedModes) {
+    const out = {};
+    for (const [k, v] of Object.entries(savedModes || {})) {
+        if (v && typeof v.prevModeId === 'string' && typeof v.ecoModeId === 'string')
+            out[k] = {prevModeId: v.prevModeId, ecoModeId: v.ecoModeId};
+    }
+    return out;
+}
+
+function buildLogicalConfigs(state, byConnector, replacements) {
+    const logicalMonitors = Array.isArray(state?.logicalMonitors) ? state.logicalMonitors : [];
+    const logicalConfigs = [];
+    for (const lm of logicalMonitors) {
+        const monConfigs = [];
+        for (const assigned of (lm.monitors || [])) {
+            const m = byConnector.get(assigned.connector);
+            const cur = m ? findCurrentMode(m) : null;
+            if (!m || !cur)
+                return [];
+            const modeId = replacements.get(m.connector) || cur.id;
+            monConfigs.push({
+                connector: m.connector,
+                modeId,
+                options: buildMonitorOptions(m.props),
+            });
+        }
+        logicalConfigs.push({
+            x: lm.x,
+            y: lm.y,
+            scale: lm.scale,
+            transform: lm.transform,
+            isPrimary: Boolean(lm.isPrimary),
+            monitors: monConfigs,
+        });
+    }
+    return logicalConfigs;
+}
+
 /**
  * Plan a temporary (`ApplyMonitorsConfig` method=1) display mode transition for built-in panels.
  * Preserves external monitors, logical geometry, scaling, primary monitor, and color options,
@@ -236,12 +316,7 @@ function buildMonitorOptions(props) {
  */
 export function planEcoDisplayTransition(state, targetHz, savedModes = {}) {
     const monitors = Array.isArray(state?.monitors) ? state.monitors : [];
-    const logicalMonitors = Array.isArray(state?.logicalMonitors) ? state.logicalMonitors : [];
-    const nextSaved = {};
-    for (const [k, v] of Object.entries(savedModes || {})) {
-        if (v && typeof v.prevModeId === 'string' && typeof v.ecoModeId === 'string')
-            nextSaved[k] = {prevModeId: v.prevModeId, ecoModeId: v.ecoModeId};
-    }
+    const nextSaved = cloneSavedModes(savedModes);
 
     const byConnector = new Map();
     for (const m of monitors)
@@ -251,23 +326,20 @@ export function planEcoDisplayTransition(state, targetHz, savedModes = {}) {
 
     if (targetHz > 0) {
         for (const m of monitors) {
-            const isBuiltin = Boolean(m.isBuiltin) || /^eDP-/i.test(String(m.connector || ''));
-            if (!isBuiltin)
+            if (!isBuiltinMonitor(m))
                 continue;
             const cur = findCurrentMode(m);
             if (!cur)
                 continue;
             if (nextSaved[m.connector]) {
-                // Already downclocked earlier: keep tracking if still on ecoModeId or lower.
-                if (cur.id === nextSaved[m.connector].ecoModeId)
-                    continue;
-                // User changed mode manually; re-evaluate only if they bumped above targetHz.
+                // Already downclocked at or below targetHz: no-op.
                 if (cur.refreshRate <= targetHz + 1.0)
                     continue;
             }
             const picked = pickEcoDisplayMode(m.modes, cur.id, targetHz);
             if (picked) {
-                nextSaved[m.connector] = {prevModeId: picked.prevModeId, ecoModeId: picked.nextModeId};
+                const prevModeId = nextSaved[m.connector]?.prevModeId || picked.prevModeId;
+                nextSaved[m.connector] = {prevModeId, ecoModeId: picked.nextModeId};
                 replacements.set(m.connector, picked.nextModeId);
             }
         }
@@ -293,49 +365,9 @@ export function planEcoDisplayTransition(state, targetHz, savedModes = {}) {
     if (activeEcoHz === 0 && replacements.size > 0 && targetHz > 0)
         activeEcoHz = targetHz;
 
-    if (replacements.size === 0) {
-        return {
-            apply: false,
-            logicalConfigs: [],
-            layoutMode: state?.layoutMode ?? null,
-            supportsChangingLayoutMode: Boolean(state?.supportsChangingLayoutMode),
-            nextSaved,
-            activeEcoHz,
-        };
-    }
-
-    const logicalConfigs = [];
-    for (const lm of logicalMonitors) {
-        const monConfigs = [];
-        for (const assigned of (lm.monitors || [])) {
-            const m = byConnector.get(assigned.connector);
-            const cur = m ? findCurrentMode(m) : null;
-            if (!m || !cur) {
-                return {
-                    apply: false,
-                    logicalConfigs: [],
-                    layoutMode: state?.layoutMode ?? null,
-                    supportsChangingLayoutMode: Boolean(state?.supportsChangingLayoutMode),
-                    nextSaved,
-                    activeEcoHz,
-                };
-            }
-            const modeId = replacements.get(m.connector) || cur.id;
-            monConfigs.push({
-                connector: m.connector,
-                modeId,
-                options: buildMonitorOptions(m.props),
-            });
-        }
-        logicalConfigs.push({
-            x: lm.x,
-            y: lm.y,
-            scale: lm.scale,
-            transform: lm.transform,
-            isPrimary: Boolean(lm.isPrimary),
-            monitors: monConfigs,
-        });
-    }
+    const logicalConfigs = replacements.size > 0
+        ? buildLogicalConfigs(state, byConnector, replacements)
+        : [];
 
     return {
         apply: logicalConfigs.length > 0,
@@ -344,5 +376,68 @@ export function planEcoDisplayTransition(state, targetHz, savedModes = {}) {
         supportsChangingLayoutMode: Boolean(state?.supportsChangingLayoutMode),
         nextSaved,
         activeEcoHz,
+    };
+}
+
+/**
+ * Plan built-in panel refresh transitions combining automatic profile cap (`autoTargetHz`)
+ * with an optional explicit manual override (`manualOverrideHz`, e.g. 60 or 120).
+ */
+export function planDisplayRefreshTransition(state, autoTargetHz, manualOverrideHz, savedModes = {}) {
+    const monitors = Array.isArray(state?.monitors) ? state.monitors : [];
+    const builtin = monitors.find(isBuiltinMonitor) || null;
+    const builtinCur = builtin ? findCurrentMode(builtin) : null;
+    let currentHz = builtinCur ? Math.round(builtinCur.refreshRate) : 0;
+
+    if (!(manualOverrideHz > 0)) {
+        const ecoPlan = planEcoDisplayTransition(state, autoTargetHz, savedModes);
+        if (ecoPlan.apply && builtin) {
+            const repId = ecoPlan.logicalConfigs
+                .flatMap(lm => lm.monitors)
+                .find(m => m.connector === builtin.connector)?.modeId;
+            const repMode = repId ? builtin.modes.find(m => m.id === repId) : null;
+            if (repMode)
+                currentHz = Math.round(repMode.refreshRate);
+        }
+        return {...ecoPlan, currentHz};
+    }
+
+    const nextSaved = cloneSavedModes(savedModes);
+    const byConnector = new Map();
+    for (const m of monitors)
+        byConnector.set(m.connector, m);
+
+    const replacements = new Map();
+    for (const m of monitors) {
+        if (!isBuiltinMonitor(m))
+            continue;
+        const cur = findCurrentMode(m);
+        if (!cur)
+            continue;
+        const picked = pickManualDisplayMode(m.modes, cur.id, manualOverrideHz);
+        if (picked) {
+            const prevModeId = nextSaved[m.connector]?.prevModeId || picked.prevModeId;
+            nextSaved[m.connector] = {prevModeId, ecoModeId: picked.nextModeId};
+            replacements.set(m.connector, picked.nextModeId);
+            if (m === builtin)
+                currentHz = picked.nextHz;
+        } else {
+            const prevModeId = nextSaved[m.connector]?.prevModeId || cur.id;
+            nextSaved[m.connector] = {prevModeId, ecoModeId: cur.id};
+        }
+    }
+
+    const logicalConfigs = replacements.size > 0
+        ? buildLogicalConfigs(state, byConnector, replacements)
+        : [];
+
+    return {
+        apply: logicalConfigs.length > 0,
+        logicalConfigs,
+        layoutMode: state?.layoutMode ?? null,
+        supportsChangingLayoutMode: Boolean(state?.supportsChangingLayoutMode),
+        nextSaved,
+        activeEcoHz: Math.round(manualOverrideHz),
+        currentHz,
     };
 }
