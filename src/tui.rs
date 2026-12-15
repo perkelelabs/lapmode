@@ -699,7 +699,7 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
                 ProcessClass::Vip => {
                     *boosted_apps.entry(name).or_default() += 1;
                 }
-                ProcessClass::Other => {
+                ProcessClass::BackgroundDrm | ProcessClass::Other => {
                     if is_full_send {
                         *boosted_apps.entry(name).or_default() += 1;
                     } else {

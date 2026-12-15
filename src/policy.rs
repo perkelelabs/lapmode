@@ -9,6 +9,10 @@ use crate::topology::{CpuPool, CpuTopology};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessClass {
     Vip,
+    /// Unfocused desktop process holding open `/dev/dri/*` DRM file descriptors.
+    /// Kept off the `e-1` batch lane and at normal nice (`0`) on LP-E cores to prevent
+    /// compositor priority inversion across shared `dma_resv` / `drm_exec` locks.
+    BackgroundDrm,
     Other,
     Exempt,
 }
@@ -136,6 +140,8 @@ pub struct RuntimeOverlays {
     pub focus_bridge_vts: HashSet<String>,
     /// True while `active_vt` matches `Config::performance_vts`.
     pub vt_performance_active: bool,
+    /// Non-container PIDs currently holding open `/dev/dri/*` DRM file descriptors.
+    pub drm_client_pids: HashSet<i32>,
 }
 
 /// LP-E frequency ceiling (MHz) applied automatically on battery during quiet idle
@@ -584,6 +590,7 @@ impl RuntimeOverlays {
         }
         self.boosted_pids.retain(|pid| live_pids.contains(pid));
         self.full_lease_pids.retain(|pid| live_pids.contains(pid));
+        self.drm_client_pids.retain(|pid| live_pids.contains(pid));
     }
 }
 
@@ -886,7 +893,14 @@ fn is_terminal_emulator(p: &ProcessSnapshot) -> bool {
 }
 
 fn is_terminal_multiplexer(p: &ProcessSnapshot) -> bool {
-    const MUXES: &[&str] = &["tmux", "tmux: server", "screen", "zellij", "dtach", "abduco"];
+    const MUXES: &[&str] = &[
+        "tmux",
+        "tmux: server",
+        "screen",
+        "zellij",
+        "dtach",
+        "abduco",
+    ];
     let comm = p.comm.to_ascii_lowercase();
     let exe = p.exe_name.as_deref().map(|s| s.to_ascii_lowercase());
     MUXES
@@ -961,7 +975,7 @@ fn is_focused_terminal_helper(p: &ProcessSnapshot, patterns: &[String]) -> bool 
     })
 }
 
-fn is_container_cgroup(cgroup: &str) -> bool {
+pub(crate) fn is_container_cgroup(cgroup: &str) -> bool {
     let cg = cgroup.to_ascii_lowercase();
     cg.contains("libpod-")
         || cg.contains("docker-")
@@ -1152,7 +1166,11 @@ pub fn classify_processes(
             continue;
         }
         if is_managed_other(p, &sys_bg_patterns) {
-            result.insert(p.pid, ProcessClass::Other);
+            if !is_container_cgroup(&p.cgroup) && overlays.drm_client_pids.contains(&p.pid) {
+                result.insert(p.pid, ProcessClass::BackgroundDrm);
+            } else {
+                result.insert(p.pid, ProcessClass::Other);
+            }
         } else {
             result.insert(p.pid, ProcessClass::Exempt);
         }
@@ -1410,8 +1428,7 @@ impl PlatformProfileHotkeyTracker {
 
     pub fn note_ac_change(&mut self, on_ac: bool, now: Instant) {
         self.last_on_ac = on_ac;
-        self.ac_grace_until =
-            Some(now + Duration::from_millis(PLATFORM_PROFILE_AC_GRACE_MS));
+        self.ac_grace_until = Some(now + Duration::from_millis(PLATFORM_PROFILE_AC_GRACE_MS));
     }
 
     pub fn note_internal_write(&mut self, written_profile: &str, now: Instant) {
@@ -1589,8 +1606,7 @@ impl OrphanedHoldTracker {
         active_profile: PowerProfile,
         ppd_base_profile: Option<PowerProfile>,
     ) -> Option<PowerProfile> {
-        let Some(target) =
-            orphaned_hold_restore_candidate(on_ac, active_profile, ppd_base_profile)
+        let Some(target) = orphaned_hold_restore_candidate(on_ac, active_profile, ppd_base_profile)
         else {
             self.reset();
             return None;
@@ -1727,8 +1743,7 @@ impl PolicyState {
         cfg: &Config,
     ) -> Option<ThreadTarget> {
         let s = cfg.profile_settings_for(profile, on_ac);
-        let eff_other_cpus =
-            resolve_other_cpus(profile, on_ac, idle_quiet, bg_pool_override, cfg);
+        let eff_other_cpus = resolve_other_cpus(profile, on_ac, idle_quiet, bg_pool_override, cfg);
         let passthrough = !idle_quiet && s.is_passthrough() && eff_other_cpus == CpuPool::All;
 
         if class == ProcessClass::Exempt || passthrough {
@@ -1765,7 +1780,7 @@ impl PolicyState {
             current_nice
         };
         let orig_nice = *self.original_nice.entry(key).or_insert(recorded_nice);
-        if class == ProcessClass::Other && orig_nice <= -10 {
+        if matches!(class, ProcessClass::Other | ProcessClass::BackgroundDrm) && orig_nice <= -10 {
             self.original_nice.remove(&key);
             self.last_applied.remove(&key);
             return None;
@@ -1792,6 +1807,19 @@ impl PolicyState {
                         uclamp_max: s.vip_uclamp_max,
                         nice: Some(desired_nice),
                     }
+                }
+            }
+            ProcessClass::BackgroundDrm => {
+                let cpu_pool = if eff_other_cpus == CpuPool::All {
+                    CpuPool::All
+                } else {
+                    CpuPool::Eff
+                };
+                ThreadTarget {
+                    cpu_pool,
+                    uclamp_min: 0,
+                    uclamp_max: 1024,
+                    nice: Some(orig_nice),
                 }
             }
             ProcessClass::Other => {
@@ -2630,15 +2658,8 @@ mod tests {
 
         // On AC during idle_quiet in balanced: P-cores relax to "power" EPP while LP-E stays
         // uncapped with turbo enabled and balance_performance EPP for background builds.
-        let sys_idle_ac = PolicyState::desired_sysfs(
-            PowerProfile::Balanced,
-            true,
-            true,
-            None,
-            None,
-            &cfg,
-            &topo,
-        );
+        let sys_idle_ac =
+            PolicyState::desired_sysfs(PowerProfile::Balanced, true, true, None, None, &cfg, &topo);
         assert!(!sys_idle_ac.no_turbo);
         assert_eq!(
             sys_idle_ac.per_cpu_epp,
@@ -4039,11 +4060,13 @@ mod tests {
 
         // Same on AC (`balanced-ac`) and Power Saver (`power-saver`)
         assert_eq!(
-            cfg.profile_settings_for(PowerProfile::Balanced, true).vip_cpus,
+            cfg.profile_settings_for(PowerProfile::Balanced, true)
+                .vip_cpus,
             CpuPool::Perf
         );
         assert_eq!(
-            cfg.profile_settings_for(PowerProfile::PowerSaver, false).vip_cpus,
+            cfg.profile_settings_for(PowerProfile::PowerSaver, false)
+                .vip_cpus,
             CpuPool::Perf
         );
         // Default Performance keeps focused VIP on P-cores (unchanged from Balanced)
@@ -4326,10 +4349,7 @@ mod tests {
             Some(PowerProfile::Balanced)
         );
         tracker.note_restore_err(t23);
-        assert_eq!(
-            tracker.next_deadline(),
-            Some(t23 + Duration::from_secs(10))
-        );
+        assert_eq!(tracker.next_deadline(), Some(t23 + Duration::from_secs(10)));
         assert_eq!(
             tracker.poll_due(
                 t23 + Duration::from_secs(9),
@@ -5144,7 +5164,10 @@ mod tests {
         assert!(!tr.is_active());
 
         // Steady false -> false is a no-op.
-        assert!(tr.reconcile(false, &[("tpacpi::kbd_backlight".into(), 2)]).is_empty());
+        assert!(
+            tr.reconcile(false, &[("tpacpi::kbd_backlight".into(), 2)])
+                .is_empty()
+        );
         assert!(!tr.is_active());
 
         // Enter Eco: non-zero brightness is saved and zeroed; already-zero LEDs are left alone.
@@ -5159,7 +5182,10 @@ mod tests {
         assert_eq!(enter, vec![("tpacpi::kbd_backlight".into(), 0)]);
 
         // Steady Eco: edge-triggered no-op so manual Fn+Space edits are respected.
-        assert!(tr.reconcile(true, &[("tpacpi::kbd_backlight".into(), 1)]).is_empty());
+        assert!(
+            tr.reconcile(true, &[("tpacpi::kbd_backlight".into(), 1)])
+                .is_empty()
+        );
 
         // Exit Eco while user manually set brightness to 1: do not clobber manual level.
         assert!(
@@ -5182,9 +5208,15 @@ mod tests {
         assert!(!tr.is_active());
 
         // Enter Eco when already 0 -> no write, exit restores nothing.
-        assert!(tr.reconcile(true, &[("tpacpi::kbd_backlight".into(), 0)]).is_empty());
+        assert!(
+            tr.reconcile(true, &[("tpacpi::kbd_backlight".into(), 0)])
+                .is_empty()
+        );
         assert!(tr.is_active());
-        assert!(tr.reconcile(false, &[("tpacpi::kbd_backlight".into(), 0)]).is_empty());
+        assert!(
+            tr.reconcile(false, &[("tpacpi::kbd_backlight".into(), 0)])
+                .is_empty()
+        );
 
         // Shutdown restores active Eco backlight if still at 0.
         assert_eq!(
@@ -5196,6 +5228,239 @@ mod tests {
             vec![("tpacpi::kbd_backlight".into(), 2)]
         );
         assert!(!tr.is_active());
+    }
+
+    #[test]
+    fn classifies_background_drm_clients_without_promoting_non_drm_or_containers() {
+        let cfg = Config::default();
+        let mut ov = RuntimeOverlays {
+            focus_active: true,
+            ..Default::default()
+        };
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(100),
+                tokens: vec!["kukka".into(), "dev.kukka.kukka".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(3),
+        );
+        ov.drm_client_pids.extend([100, 200, 300, 400, 500]);
+
+        let procs = vec![
+            mk_proc(
+                100,
+                1,
+                "kukka",
+                Some("kukka"),
+                "0::/user.slice/user-1000.slice/app.slice/app-flatpak-dev.kukka.Kukka-1.scope",
+            ),
+            mk_proc(
+                200,
+                1,
+                "firefox",
+                Some("firefox"),
+                "0::/user.slice/user-1000.slice/app.slice/app-firefox.scope",
+            ),
+            mk_proc(
+                201,
+                200,
+                "Isolated Web Co",
+                Some("firefox"),
+                "0::/user.slice/user-1000.slice/app.slice/app-firefox.scope",
+            ),
+            mk_proc(
+                300,
+                1,
+                "gnome-shell",
+                Some("gnome-shell"),
+                "0::/user.slice/user-1000.slice/session.slice/org.gnome.Shell@user.service",
+            ),
+            mk_proc(
+                400,
+                1,
+                "pipewire",
+                Some("pipewire"),
+                "0::/user.slice/user-1000.slice/session.slice/pipewire.service",
+            ),
+            mk_proc(
+                500,
+                1,
+                "chrome",
+                Some("chrome"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/libpod-1234.scope",
+            ),
+            mk_proc(
+                600,
+                1,
+                "rustc",
+                Some("rustc"),
+                "0::/user.slice/user-1000.slice/app.slice/app-cargo.scope",
+            ),
+        ];
+
+        let classes = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(classes[&100], ProcessClass::Vip);
+        assert_eq!(classes[&200], ProcessClass::BackgroundDrm);
+        assert_eq!(classes[&201], ProcessClass::Other);
+        assert_eq!(classes[&300], ProcessClass::Vip);
+        assert_eq!(classes[&400], ProcessClass::Exempt);
+        assert_eq!(classes[&500], ProcessClass::Other);
+        assert_eq!(classes[&600], ProcessClass::Other);
+    }
+
+    #[test]
+    fn plan_thread_keeps_background_drm_off_e1_and_batch_nice_while_keeping_idle_quiet() {
+        let cfg = Config::default();
+        let mut policy = PolicyState::default();
+
+        // In power-saver, BackgroundDrm uses all LP-E cores with normal nice 0 and full uclamp,
+        // normalizing previously applied lapmode batch nice (19) back to 0.
+        let key_eco = ThreadKey {
+            tid: 200,
+            starttime: 10,
+        };
+        assert_eq!(
+            policy.plan_thread(
+                key_eco,
+                ProcessClass::BackgroundDrm,
+                19,
+                PowerProfile::PowerSaver,
+                false,
+                false,
+                None,
+                &cfg,
+            ),
+            Some(ThreadTarget {
+                cpu_pool: CpuPool::Eff,
+                uclamp_min: 0,
+                uclamp_max: 1024,
+                nice: Some(0),
+            })
+        );
+
+        // In balanced on battery, BackgroundDrm also gets CpuPool::Eff and nice 0 (not e-half/15).
+        let key_bal = ThreadKey {
+            tid: 201,
+            starttime: 11,
+        };
+        assert_eq!(
+            policy.plan_thread(
+                key_bal,
+                ProcessClass::BackgroundDrm,
+                15,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg,
+            ),
+            Some(ThreadTarget {
+                cpu_pool: CpuPool::Eff,
+                uclamp_min: 0,
+                uclamp_max: 1024,
+                nice: Some(0),
+            })
+        );
+
+        // In performance mode (where other_cpus == All), BackgroundDrm uses CpuPool::All.
+        let key_perf = ThreadKey {
+            tid: 202,
+            starttime: 12,
+        };
+        assert_eq!(
+            policy.plan_thread(
+                key_perf,
+                ProcessClass::BackgroundDrm,
+                0,
+                PowerProfile::Performance,
+                true,
+                false,
+                None,
+                &cfg,
+            ),
+            Some(ThreadTarget {
+                cpu_pool: CpuPool::All,
+                uclamp_min: 0,
+                uclamp_max: 1024,
+                nice: Some(0),
+            })
+        );
+
+        // During idle_quiet, BackgroundDrm stays on CpuPool::Eff with uclamp_min=0 (P-cores sleep)
+        // and does not block is_idle_quiet.
+        let key_idle = ThreadKey {
+            tid: 203,
+            starttime: 13,
+        };
+        assert_eq!(
+            policy.plan_thread(
+                key_idle,
+                ProcessClass::BackgroundDrm,
+                0,
+                PowerProfile::Balanced,
+                false,
+                true,
+                None,
+                &cfg,
+            ),
+            Some(ThreadTarget {
+                cpu_pool: CpuPool::Eff,
+                uclamp_min: 0,
+                uclamp_max: 1024,
+                nice: Some(0),
+            })
+        );
+        let ov_idle = RuntimeOverlays {
+            focus_active: true,
+            user_input_idle: true,
+            ..Default::default()
+        };
+        let idle_procs = vec![mk_proc(
+            300,
+            1,
+            "gnome-shell",
+            Some("gnome-shell"),
+            "0::/user.slice/user-1000.slice/session.slice/org.gnome.Shell@user.service",
+        )];
+        let mut idle_classes = HashMap::new();
+        idle_classes.insert(300, ProcessClass::Vip);
+        idle_classes.insert(203, ProcessClass::BackgroundDrm);
+        assert!(is_idle_quiet(
+            &ov_idle,
+            PowerProfile::Balanced,
+            &idle_procs,
+            &idle_classes,
+            &cfg
+        ));
+
+        // RT/low-nice threads (<= -10) remain untouched.
+        let key_rt = ThreadKey {
+            tid: 204,
+            starttime: 14,
+        };
+        assert_eq!(
+            policy.plan_thread(
+                key_rt,
+                ProcessClass::BackgroundDrm,
+                -15,
+                PowerProfile::PowerSaver,
+                false,
+                false,
+                None,
+                &cfg,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn runtime_overlays_prune_drops_dead_drm_client_pids() {
+        let mut ov = RuntimeOverlays::default();
+        ov.drm_client_pids.extend([10, 20, 30]);
+        let live: HashSet<i32> = [10, 30].into_iter().collect();
+        ov.prune(Instant::now(), &live);
+        assert_eq!(ov.drm_client_pids, [10, 30].into_iter().collect());
     }
 }
 

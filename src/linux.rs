@@ -12,7 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{PowerProfile, normalize_vt_name};
 use crate::energy::{BatterySample, BatteryStatus, RaplSample};
-use crate::policy::{DesiredSysfs, PpdHold, ProcessSnapshot, ThreadKey, ThreadTarget, VtSessionInfo};
+use crate::policy::{
+    DesiredSysfs, PpdHold, ProcessSnapshot, ThreadKey, ThreadTarget, VtSessionInfo,
+};
 use crate::topology::{CpuInfo, CpuTopology};
 
 pub const SOCKET_DIR: &str = "/run/lapmode";
@@ -1135,8 +1137,8 @@ impl<'a> JsonCursor<'a> {
                             if !(0xDC00..=0xDFFF).contains(&low) {
                                 return None;
                             }
-                            let cp = 0x10000
-                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            let cp =
+                                0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                             out.push(char::from_u32(cp)?);
                         } else if (0xDC00..=0xDFFF).contains(&code) {
                             return None;
@@ -1686,6 +1688,87 @@ impl ProcScanCache {
 pub fn scan_processes() -> Vec<ProcessSnapshot> {
     let mut cache = ProcScanCache::default();
     cache.scan(true)
+}
+
+/// Parses `/sys/kernel/debug/dri/<N>/clients` rows and returns the set of client TGIDs.
+///
+/// Each kernel `drm_clients_info` line prints:
+/// `<command> <tgid> <dev> <master> <auth> <uid> <magic> [name]`
+/// Because `<command>` can contain spaces (e.g. `RDD Process`), this locates the 6-token
+/// tuple `(tgid: i32 > 0, dev: u32, master: y|n, auth: y|n, uid: u32, magic: u32)`
+/// rather than indexing from the start of the line.
+pub fn parse_drm_debugfs_clients(raw: &str) -> HashSet<i32> {
+    let mut pids = HashSet::new();
+    for line in raw.lines() {
+        let tokens: Vec<&str> = line.split_ascii_whitespace().collect();
+        if tokens.len() < 7 {
+            continue;
+        }
+        for i in 2..tokens.len().saturating_sub(3) {
+            if let Ok(tgid) = tokens[i - 2].parse::<i32>()
+                && tgid > 0
+                && tokens[i - 1].parse::<u32>().is_ok()
+                && matches!(tokens[i], "y" | "n")
+                && matches!(tokens[i + 1], "y" | "n")
+                && tokens[i + 2].parse::<u32>().is_ok()
+                && tokens[i + 3].parse::<u32>().is_ok()
+            {
+                pids.insert(tgid);
+                break;
+            }
+        }
+    }
+    pids
+}
+
+/// Reads active DRM client TGIDs from `/sys/kernel/debug/dri/*/clients` in O(1).
+/// Returns `None` when debugfs is unreadable (non-root CLI or Secure Boot lockdown).
+pub fn scan_drm_client_pids_debugfs() -> Option<HashSet<i32>> {
+    let entries = fs::read_dir("/sys/kernel/debug/dri").ok()?;
+    let mut read_any = false;
+    let mut out = HashSet::new();
+    for entry in entries.flatten() {
+        let clients_path = entry.path().join("clients");
+        if let Ok(raw) = fs::read_to_string(&clients_path) {
+            read_any = true;
+            out.extend(parse_drm_debugfs_clients(&raw));
+        }
+    }
+    read_any.then_some(out)
+}
+
+/// Fallback DRM client scan via `/proc/<pid>/fd` for non-container `user.slice` processes.
+pub fn scan_drm_client_pids_procfs(procs: &[ProcessSnapshot]) -> HashSet<i32> {
+    let mut out = HashSet::new();
+    for p in procs {
+        if p.is_kernel_thread
+            || !p.cgroup.contains("/user.slice/")
+            || crate::policy::is_container_cgroup(&p.cgroup)
+        {
+            continue;
+        }
+        let Ok(fds) = fs::read_dir(format!("/proc/{}/fd", p.pid)) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let name = fd.file_name();
+            if matches!(name.to_str(), Some("0" | "1" | "2")) {
+                continue;
+            }
+            if let Ok(target) = fs::read_link(fd.path())
+                && target.to_str().is_some_and(|s| s.starts_with("/dev/dri/"))
+            {
+                out.insert(p.pid);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Scans active DRM client TGIDs using debugfs when available, falling back to procfs.
+pub fn scan_drm_client_pids(procs: &[ProcessSnapshot]) -> HashSet<i32> {
+    scan_drm_client_pids_debugfs().unwrap_or_else(|| scan_drm_client_pids_procfs(procs))
 }
 
 pub fn list_process_threads(pid: i32) -> Vec<ThreadStat> {
@@ -3174,10 +3257,7 @@ B: SW=140
         );
 
         // Wrong root type, non-object root/items, wrong variant type, depth limit, and >64 KiB cap fail closed.
-        assert_eq!(
-            parse_ppd_holds_json(r#"{"type":"as","data":[]}"#),
-            None
-        );
+        assert_eq!(parse_ppd_holds_json(r#"{"type":"as","data":[]}"#), None);
         assert_eq!(parse_ppd_holds_json(r#"[]"#), None);
         assert_eq!(
             parse_ppd_holds_json(r#"{"type":"aa{sv}","data":["bad"]}"#),
@@ -3211,5 +3291,20 @@ B: SW=140
         assert_eq!(parse_inotify_name(b"\0\0\0"), None);
         assert_eq!(parse_inotify_name(b""), None);
         assert_eq!(parse_inotify_name(b"\xff\xfe\0"), None);
+    }
+
+    #[test]
+    fn parses_drm_debugfs_clients_rows_with_spaces_and_optional_names() {
+        let sample = "\
+             command   tgid dev master a   uid      magic     name
+         gnome-shell   4872   0   y    y  1000          0 <none>
+         RDD Process  76592 128   n    n  1000          1
+             firefox  76336 128   n    y  1000         42 firefox-main
+              broken    abc 128   n    n  1000          2
+
+             bad_tgid     0 128   n    n  1000          3
+";
+        let pids = parse_drm_debugfs_clients(sample);
+        assert_eq!(pids, [4872, 76592, 76336].into_iter().collect());
     }
 }

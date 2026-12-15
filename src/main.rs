@@ -318,7 +318,8 @@ fn run_profile(args: &[String]) {
         if let Ok(live) = linux::send_control_command("STATUS")
             && let Some(base) = extract_json_string(&live, "base_profile")
         {
-            let eff = extract_json_string(&live, "effective_profile").unwrap_or_else(|| base.clone());
+            let eff =
+                extract_json_string(&live, "effective_profile").unwrap_or_else(|| base.clone());
             if eff != base {
                 println!("lapmode: base={base}, effective={eff}");
             } else {
@@ -607,6 +608,7 @@ fn run_status(config_path: &str) {
             ov.active_pty_minors = linux::scan_recently_typed_ptys(12, Some(&eligible));
         }
     }
+    ov.drm_client_pids = linux::scan_drm_client_pids(&procs);
 
     let on_ac = linux::is_on_ac_power();
     let effective_profile = if vt_performance || turbo_secs > 0 || full_leases > 0 {
@@ -792,6 +794,7 @@ fn run_status(config_path: &str) {
     let mut vip_groups: BTreeMap<String, usize> = BTreeMap::new();
     let mut other_groups: BTreeMap<String, usize> = BTreeMap::new();
     let mut vip_count = 0usize;
+    let mut drm_count = 0usize;
     let mut other_count = 0usize;
     let mut exempt_count = 0usize;
 
@@ -801,6 +804,11 @@ fn run_status(config_path: &str) {
                 vip_count += 1;
                 let label = p.exe_name.clone().unwrap_or_else(|| p.comm.clone());
                 *vip_groups.entry(label).or_default() += 1;
+            }
+            ProcessClass::BackgroundDrm => {
+                drm_count += 1;
+                let label = p.exe_name.clone().unwrap_or_else(|| p.comm.clone());
+                *other_groups.entry(label).or_default() += 1;
             }
             ProcessClass::Other => {
                 other_count += 1;
@@ -813,7 +821,7 @@ fn run_status(config_path: &str) {
 
     println!();
     println!(
-        "Processes      : {vip_count} FG/VIP, {other_count} BG (LP-E pinned in balanced/eco), {exempt_count} Exempt"
+        "Processes      : {vip_count} FG/VIP, {drm_count} BG-DRM (LP-E nice 0), {other_count} BG (LP-E pinned in balanced/eco), {exempt_count} Exempt"
     );
     if !vip_groups.is_empty() {
         let list: Vec<String> = vip_groups
@@ -950,6 +958,7 @@ fn run_check(config_path: &str) {
         ov.update_active_vt_state(active_vt, sess, &cfg);
     }
     let topo = linux::detect_topology();
+    ov.drm_client_pids = linux::scan_drm_client_pids(&procs);
     let classes = classify_processes(&procs, &cfg, &ov);
 
     let mut out = io::BufWriter::new(io::stdout().lock());
@@ -969,6 +978,7 @@ fn run_check(config_path: &str) {
         }
         let cls_str = match cls {
             ProcessClass::Vip => "VIP",
+            ProcessClass::BackgroundDrm => "DRM",
             ProcessClass::Other => "BG",
             ProcessClass::Exempt => "EXEMPT",
         };
@@ -1310,8 +1320,7 @@ fn run_daemon(config_path: &str) {
                             Ok(()) => {
                                 ctx.last_base_profile = target;
                                 reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, false);
-                                settle_deadline =
-                                    Some(Instant::now() + Duration::from_millis(450));
+                                settle_deadline = Some(Instant::now() + Duration::from_millis(450));
                             }
                             Err(e) => {
                                 eprintln!(
@@ -1971,7 +1980,9 @@ fn reconcile_once(
                 .map(|u| u.saturating_sub(cfg.startup_boost_secs.saturating_mul(100)))
         })
         .flatten();
-    let procs = ctx.proc_cache.scan_with_recent_floor(full_sweep, recent_floor);
+    let procs = ctx
+        .proc_cache
+        .scan_with_recent_floor(full_sweep, recent_floor);
     let live_pids: HashSet<i32> = procs.iter().map(|p| p.pid).collect();
     overlays.prune(now, &live_pids);
 
@@ -2026,6 +2037,12 @@ fn reconcile_once(
         overlays.active_pty_minors = linux::scan_recently_typed_ptys(12, Some(&eligible));
     } else if !overlays.active_pty_minors.is_empty() {
         overlays.active_pty_minors.clear();
+    }
+
+    if let Some(debugfs_pids) = linux::scan_drm_client_pids_debugfs() {
+        overlays.drm_client_pids = debugfs_pids;
+    } else if full_sweep || overlays.drm_client_pids.is_empty() {
+        overlays.drm_client_pids = linux::scan_drm_client_pids_procfs(&procs);
     }
 
     refresh_active_vt(overlays, cfg);
@@ -2158,7 +2175,9 @@ fn reconcile_once(
         }
     }
     sysfs_writes += linux::apply_sysfs(&desired_sysfs);
-    let want_kbd_off = cfg.profile_settings_for(base_profile, on_ac).kbd_backlight_off;
+    let want_kbd_off = cfg
+        .profile_settings_for(base_profile, on_ac)
+        .kbd_backlight_off;
     if want_kbd_off != ctx.kbd_eco.is_active() {
         let cur_kbd = linux::read_kbd_backlights();
         for (name, val) in ctx.kbd_eco.reconcile(want_kbd_off, &cur_kbd) {
@@ -2187,7 +2206,7 @@ fn reconcile_once(
                 ProcessClass::Vip => {
                     *p_groups.entry(name).or_default() += 1;
                 }
-                ProcessClass::Other => {
+                ProcessClass::BackgroundDrm | ProcessClass::Other => {
                     if is_perf {
                         *p_groups.entry(name).or_default() += 1;
                     } else {
