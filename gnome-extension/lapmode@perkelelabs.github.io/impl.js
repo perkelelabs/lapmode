@@ -8,7 +8,10 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
-import {
+const _formatQuery = import.meta.url.includes('?')
+    ? import.meta.url.slice(import.meta.url.indexOf('?'))
+    : `?v=${Date.now()}`;
+const {
     GRAPH_LEN,
     computePanelDisplay,
     makeCpuBar,
@@ -16,7 +19,7 @@ import {
     planEcoDisplayTransition,
     resolveGraphSeries,
     resolveTargetRefreshHz,
-} from './format.js';
+} = await import(`./format.js${_formatQuery}`);
 
 const SOCKET_PATH = '/run/lapmode/control.sock';
 const ECO_DISPLAY_STATE_FILE = 'lapmode-eco-display.json';
