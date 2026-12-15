@@ -152,7 +152,7 @@ pub fn resolve_other_cpus(
     cfg: &Config,
 ) -> CpuPool {
     if profile == PowerProfile::Performance {
-        CpuPool::All
+        cfg.profile_settings_for(profile, on_ac).other_cpus
     } else if let Some(ov) = bg_pool_override {
         ov
     } else if idle_quiet && !on_ac {
@@ -172,7 +172,7 @@ pub fn resolve_lpe_max_mhz(
     cfg: &Config,
 ) -> u64 {
     if profile == PowerProfile::Performance {
-        0
+        cfg.profile_settings_for(profile, on_ac).e_core_max_freq_mhz
     } else if let Some(ov) = lpe_max_mhz_override {
         ov
     } else {
@@ -1725,8 +1725,11 @@ impl PolicyState {
         cfg: &Config,
     ) -> Option<ThreadTarget> {
         let s = cfg.profile_settings_for(profile, on_ac);
+        let eff_other_cpus =
+            resolve_other_cpus(profile, on_ac, idle_quiet, bg_pool_override, cfg);
+        let passthrough = !idle_quiet && s.is_passthrough() && eff_other_cpus == CpuPool::All;
 
-        if class == ProcessClass::Exempt || profile == PowerProfile::Performance {
+        if class == ProcessClass::Exempt || passthrough {
             if let Some(orig_nice) = self.original_nice.remove(&key) {
                 self.last_applied.remove(&key);
                 return Some(ThreadTarget {
@@ -1740,18 +1743,20 @@ impl PolicyState {
         }
 
         // Threads spawned by a boosted VIP app, a demoted BG process, or surviving a daemon
-        // restart inherit `vip_nice` (-5) or `other_nice` (+5/+15/+19). Normalize any
-        // lapmode-managed nice back to 0 so profile transitions (e.g. Balanced -> Performance)
+        // restart inherit `vip_nice` (-5) or `other_nice` (+5/+10/+15/+19). Normalize any
+        // lapmode-managed nice back to 0 so profile transitions (or passthrough Performance)
         // restore default scheduling priority, while leaving custom user nice and RT/audio
         // threads (<= -10) untouched.
         let is_lapmode_managed_nice = (current_nice < 0
             && (current_nice == cfg.power_saver.vip_nice
                 || current_nice == cfg.balanced.vip_nice
-                || current_nice == cfg.balanced_ac.vip_nice))
+                || current_nice == cfg.balanced_ac.vip_nice
+                || current_nice == cfg.performance.vip_nice))
             || (current_nice > 0
                 && (current_nice == cfg.power_saver.other_nice
                     || current_nice == cfg.balanced.other_nice
-                    || current_nice == cfg.balanced_ac.other_nice));
+                    || current_nice == cfg.balanced_ac.other_nice
+                    || current_nice == cfg.performance.other_nice));
         let recorded_nice = if is_lapmode_managed_nice {
             0
         } else {
@@ -1790,13 +1795,7 @@ impl PolicyState {
             ProcessClass::Other => {
                 let desired_nice = orig_nice.max(s.other_nice);
                 ThreadTarget {
-                    cpu_pool: resolve_other_cpus(
-                        profile,
-                        on_ac,
-                        idle_quiet,
-                        bg_pool_override,
-                        cfg,
-                    ),
+                    cpu_pool: eff_other_cpus,
                     uclamp_min: s.other_uclamp_min,
                     uclamp_max: s.other_uclamp_max,
                     nice: Some(desired_nice),
@@ -2432,8 +2431,10 @@ mod tests {
             .unwrap();
         assert_eq!(t_other_1.cpu_pool, CpuPool::EffSingle);
 
-        let r_vip = st
-            .plan_thread(
+        // Default Performance keeps VIP on P-cores with interactive priority while
+        // unlocking background threads onto all cores at nice +10.
+        assert_eq!(
+            st.plan_thread(
                 vip,
                 ProcessClass::Vip,
                 -5,
@@ -2442,10 +2443,10 @@ mod tests {
                 false,
                 None,
                 &cfg,
-            )
-            .unwrap();
-        assert_eq!(r_vip.nice, Some(0));
-        let r_other = st
+            ),
+            None
+        );
+        let p_other = st
             .plan_thread(
                 other,
                 ProcessClass::Other,
@@ -2457,8 +2458,18 @@ mod tests {
                 &cfg,
             )
             .unwrap();
-        assert_eq!(r_other.cpu_pool, CpuPool::All);
-        assert_eq!(r_other.nice, Some(0));
+        assert_eq!(p_other.cpu_pool, CpuPool::All);
+        assert_eq!(p_other.uclamp_min, 0);
+        assert_eq!(p_other.uclamp_max, 1024);
+        assert_eq!(p_other.nice, Some(10));
+
+        // Draining restores both tracked threads to default kernel state
+        let restored = st.drain_restore_all();
+        assert_eq!(restored.len(), 2);
+        for (_, target) in restored {
+            assert_eq!(target.cpu_pool, CpuPool::All);
+            assert_eq!(target.nice, Some(0));
+        }
         assert_eq!(st.tracked_count(), 0);
     }
 
@@ -4033,9 +4044,10 @@ mod tests {
             cfg.profile_settings_for(PowerProfile::PowerSaver, false).vip_cpus,
             CpuPool::Perf
         );
-        // Performance mode still restores all cores uncapped
-        let perf = st
-            .plan_thread(
+        // Default Performance keeps focused VIP on P-cores (unchanged from Balanced)
+        // while moving background work to all cores at lower scheduling priority.
+        assert_eq!(
+            st.plan_thread(
                 browser,
                 ProcessClass::Vip,
                 -5,
@@ -4044,9 +4056,27 @@ mod tests {
                 false,
                 None,
                 &cfg,
+            ),
+            None
+        );
+        let bg = ThreadKey {
+            tid: 9002,
+            starttime: 56,
+        };
+        let bg_perf = st
+            .plan_thread(
+                bg,
+                ProcessClass::Other,
+                0,
+                PowerProfile::Performance,
+                false,
+                false,
+                None,
+                &cfg,
             )
             .unwrap();
-        assert_eq!(perf.cpu_pool, CpuPool::All);
+        assert_eq!(bg_perf.cpu_pool, CpuPool::All);
+        assert_eq!(bg_perf.nice, Some(10));
     }
 
     #[test]
@@ -4500,7 +4530,7 @@ mod tests {
         let cfg = Config::default();
         let mut st = PolicyState::default();
 
-        for (tid, inherited) in [(1001, 5), (1002, 15), (1003, 19)] {
+        for (tid, inherited) in [(1001, 5), (1002, 10), (1003, 15), (1004, 19)] {
             let key = ThreadKey { tid, starttime: 1 };
             let target = st
                 .plan_thread(
@@ -4516,8 +4546,8 @@ mod tests {
                 .unwrap();
             assert_eq!(target.nice, Some(5));
 
-            // Switching to Performance restores nice to 0, not the inherited lapmode nice
-            let restored = st
+            // Switching to default Performance sets background nice to 10 (not inherited 15/19)
+            let perf = st
                 .plan_thread(
                     key,
                     ProcessClass::Other,
@@ -4529,19 +4559,19 @@ mod tests {
                     &cfg,
                 )
                 .unwrap();
-            assert_eq!(restored.nice, Some(0));
+            assert_eq!(perf.nice, Some(10));
         }
 
-        // Non-lapmode custom user nice (e.g. +10) is preserved
+        // Non-lapmode custom user nice (e.g. +12) is preserved
         let custom = ThreadKey {
-            tid: 1004,
+            tid: 1005,
             starttime: 1,
         };
         let t_custom = st
             .plan_thread(
                 custom,
                 ProcessClass::Other,
-                10,
+                12,
                 PowerProfile::Balanced,
                 false,
                 false,
@@ -4562,11 +4592,22 @@ mod tests {
                 &cfg,
             )
             .unwrap();
-        assert_eq!(r_custom.nice, Some(10));
+        assert_eq!(r_custom.nice, Some(12));
+
+        // Restoring tracked threads restores 0 for inherited lapmode nices and +12 for custom
+        let restored: HashMap<i32, Option<i32>> = st
+            .drain_restore_all()
+            .into_iter()
+            .map(|(k, t)| (k.tid, t.nice))
+            .collect();
+        for tid in [1001, 1002, 1003, 1004] {
+            assert_eq!(restored.get(&tid).copied(), Some(Some(0)));
+        }
+        assert_eq!(restored.get(&1005).copied(), Some(Some(12)));
 
         // Genuine RT/audio nice <= -10 stays untouched
         let rt = ThreadKey {
-            tid: 1005,
+            tid: 1006,
             starttime: 1,
         };
         assert!(
@@ -4896,6 +4937,177 @@ mod tests {
                 p.comm,
                 p.exe_name
             );
+        }
+    }
+
+    #[test]
+    fn passthrough_performance_profile_restores_all_threads() {
+        let mut cfg = Config::default();
+        cfg.performance.vip_cpus = CpuPool::All;
+        cfg.performance.vip_uclamp_min = 0;
+        cfg.performance.vip_uclamp_max = 1024;
+        cfg.performance.vip_nice = 0;
+        cfg.performance.other_cpus = CpuPool::All;
+        cfg.performance.other_uclamp_min = 0;
+        cfg.performance.other_uclamp_max = 1024;
+        cfg.performance.other_nice = 0;
+        assert!(cfg.performance.is_passthrough());
+
+        let mut st = PolicyState::default();
+        let vip = ThreadKey {
+            tid: 9101,
+            starttime: 10,
+        };
+        let other = ThreadKey {
+            tid: 9102,
+            starttime: 11,
+        };
+
+        assert!(
+            st.plan_thread(
+                vip,
+                ProcessClass::Vip,
+                0,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg,
+            )
+            .is_some()
+        );
+        assert!(
+            st.plan_thread(
+                other,
+                ProcessClass::Other,
+                0,
+                PowerProfile::Balanced,
+                false,
+                false,
+                None,
+                &cfg,
+            )
+            .is_some()
+        );
+        assert_eq!(st.tracked_count(), 2);
+
+        let r_vip = st
+            .plan_thread(
+                vip,
+                ProcessClass::Vip,
+                -5,
+                PowerProfile::Performance,
+                false,
+                false,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(r_vip.cpu_pool, CpuPool::All);
+        assert_eq!(r_vip.uclamp_min, 0);
+        assert_eq!(r_vip.uclamp_max, 1024);
+        assert_eq!(r_vip.nice, Some(0));
+
+        let r_other = st
+            .plan_thread(
+                other,
+                ProcessClass::Other,
+                15,
+                PowerProfile::Performance,
+                false,
+                false,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(r_other.cpu_pool, CpuPool::All);
+        assert_eq!(r_other.uclamp_min, 0);
+        assert_eq!(r_other.uclamp_max, 1024);
+        assert_eq!(r_other.nice, Some(0));
+        assert_eq!(st.tracked_count(), 0);
+    }
+
+    #[test]
+    fn performance_mode_normalizes_inherited_nice_and_preserves_rt_audio() {
+        let cfg = Config::default();
+        let mut st = PolicyState::default();
+        let inherited_bg = ThreadKey {
+            tid: 9201,
+            starttime: 20,
+        };
+        let inherited_vip = ThreadKey {
+            tid: 9202,
+            starttime: 21,
+        };
+        let rt_audio = ThreadKey {
+            tid: 9203,
+            starttime: 22,
+        };
+
+        // Inherited +10 from performance.other_nice must normalize orig_nice to 0,
+        // so switching to Balanced on AC (other_nice=5) lowers nice to 5.
+        let p_bg = st
+            .plan_thread(
+                inherited_bg,
+                ProcessClass::Other,
+                10,
+                PowerProfile::Performance,
+                true,
+                false,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(p_bg.nice, Some(10));
+
+        let bal_ac_bg = st
+            .plan_thread(
+                inherited_bg,
+                ProcessClass::Other,
+                10,
+                PowerProfile::Balanced,
+                true,
+                false,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(bal_ac_bg.nice, Some(5));
+
+        // Inherited -5 from performance.vip_nice must normalize orig_nice to 0.
+        let p_vip = st
+            .plan_thread(
+                inherited_vip,
+                ProcessClass::Vip,
+                -5,
+                PowerProfile::Performance,
+                true,
+                false,
+                None,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(p_vip.nice, Some(-5));
+
+        // RT/audio threads (<= -10) classified as Other stay untouched even in Performance.
+        assert_eq!(
+            st.plan_thread(
+                rt_audio,
+                ProcessClass::Other,
+                -15,
+                PowerProfile::Performance,
+                true,
+                false,
+                None,
+                &cfg,
+            ),
+            None
+        );
+
+        let restored = st.drain_restore_all();
+        assert_eq!(restored.len(), 2);
+        for (_, target) in restored {
+            assert_eq!(target.nice, Some(0));
         }
     }
 }

@@ -176,16 +176,19 @@ other_uclamp_max = 1024
 other_nice = 5
 
 [profiles.performance]
-# Full Send (GNOME gauge icon): all processes uncapped on all cores for builds and heavy loads.
+# Full Send with interactive priority (GNOME gauge icon): background workloads get all cores
+# uncapped with full turbo and performance EPP, while focused apps and the compositor keep
+# P-core priority (uclamp_min=768, nice=-5 vs background nice=10). Set all pools to "all",
+# uclamp to 0..1024, and nice to 0 to disable per-thread steering completely.
 turbo = true
 p_core_epp = "performance"
 e_core_epp = "performance"
 e_core_max_freq_mhz = 0
-vip_cpus = "all"
-vip_uclamp_min = 0
+vip_cpus = "p"
+vip_uclamp_min = 768
 vip_uclamp_max = 1024
-vip_nice = 0
+vip_nice = -5
 other_cpus = "all"
 other_uclamp_min = 0
 other_uclamp_max = 1024
-other_nice = 0
+other_nice = 10

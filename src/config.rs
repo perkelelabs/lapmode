@@ -84,6 +84,21 @@ pub struct ProfileSettings {
     pub other_nice: i32,
 }
 
+impl ProfileSettings {
+    /// Returns true when this profile applies no per-thread CPU pinning,
+    /// uclamp bounds, or nice adjustments (flat kernel default passthrough).
+    pub fn is_passthrough(&self) -> bool {
+        self.vip_cpus == CpuPool::All
+            && self.vip_uclamp_min == 0
+            && self.vip_uclamp_max == 1024
+            && self.vip_nice == 0
+            && self.other_cpus == CpuPool::All
+            && self.other_uclamp_min == 0
+            && self.other_uclamp_max == 1024
+            && self.other_nice == 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub poll_interval_ms: u64,
@@ -495,14 +510,14 @@ impl Default for Config {
                 p_core_epp: "performance".into(),
                 e_core_epp: "performance".into(),
                 e_core_max_freq_mhz: 0,
-                vip_cpus: CpuPool::All,
-                vip_uclamp_min: 0,
+                vip_cpus: CpuPool::Perf,
+                vip_uclamp_min: 768,
                 vip_uclamp_max: 1024,
-                vip_nice: 0,
+                vip_nice: -5,
                 other_cpus: CpuPool::All,
                 other_uclamp_min: 0,
                 other_uclamp_max: 1024,
-                other_nice: 0,
+                other_nice: 10,
             },
         }
     }
@@ -731,7 +746,13 @@ mod tests {
         assert_eq!(cfg.balanced_ac.other_uclamp_max, 1024);
         assert_eq!(cfg.balanced_ac.other_nice, 5);
         assert_eq!(cfg.performance.e_core_max_freq_mhz, 0);
+        assert_eq!(cfg.performance.vip_cpus, CpuPool::Perf);
+        assert_eq!(cfg.performance.vip_uclamp_min, 768);
+        assert_eq!(cfg.performance.vip_nice, -5);
+        assert_eq!(cfg.performance.other_cpus, CpuPool::All);
         assert_eq!(cfg.performance.other_uclamp_max, 1024);
+        assert_eq!(cfg.performance.other_nice, 10);
+        assert!(!cfg.performance.is_passthrough());
     }
 
     #[test]
