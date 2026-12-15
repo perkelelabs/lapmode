@@ -1699,6 +1699,8 @@ impl PolicyState {
             };
             let max_khz = if is_eff && eff_lpe_mhz > 0 {
                 Some(eff_lpe_mhz.saturating_mul(1000))
+            } else if !is_eff && s.p_core_max_freq_mhz > 0 {
+                Some(s.p_core_max_freq_mhz.saturating_mul(1000))
             } else {
                 None
             };
@@ -5109,5 +5111,135 @@ mod tests {
         for (_, target) in restored {
             assert_eq!(target.nice, Some(0));
         }
+    }
+
+    #[test]
+    fn desired_sysfs_applies_p_core_max_freq_mhz() {
+        let mut cfg = Config::default();
+        cfg.power_saver.p_core_max_freq_mhz = 1600;
+        let topo = sample_topo();
+        let sys = PolicyState::desired_sysfs(
+            PowerProfile::PowerSaver,
+            false,
+            false,
+            None,
+            None,
+            &cfg,
+            &topo,
+        );
+        assert_eq!(
+            sys.per_cpu_max_khz,
+            vec![
+                (0, Some(1_600_000)),
+                (1, Some(1_600_000)),
+                (4, Some(1_000_000)),
+                (5, Some(1_000_000)),
+            ]
+        );
+    }
+
+    #[test]
+    fn kbd_backlight_eco_tracker_saves_respects_manual_and_restores() {
+        let mut tr = KbdBacklightEcoTracker::default();
+        assert!(!tr.is_active());
+
+        // Steady false -> false is a no-op.
+        assert!(tr.reconcile(false, &[("tpacpi::kbd_backlight".into(), 2)]).is_empty());
+        assert!(!tr.is_active());
+
+        // Enter Eco: non-zero brightness is saved and zeroed; already-zero LEDs are left alone.
+        let enter = tr.reconcile(
+            true,
+            &[
+                ("tpacpi::kbd_backlight".into(), 2),
+                ("other::kbd_backlight".into(), 0),
+            ],
+        );
+        assert!(tr.is_active());
+        assert_eq!(enter, vec![("tpacpi::kbd_backlight".into(), 0)]);
+
+        // Steady Eco: edge-triggered no-op so manual Fn+Space edits are respected.
+        assert!(tr.reconcile(true, &[("tpacpi::kbd_backlight".into(), 1)]).is_empty());
+
+        // Exit Eco while user manually set brightness to 1: do not clobber manual level.
+        assert!(
+            tr.reconcile(
+                false,
+                &[
+                    ("tpacpi::kbd_backlight".into(), 1),
+                    ("other::kbd_backlight".into(), 0),
+                ],
+            )
+            .is_empty()
+        );
+        assert!(!tr.is_active());
+
+        // Re-enter Eco with brightness=1, then exit while still 0 -> restores to 1.
+        let enter2 = tr.reconcile(true, &[("tpacpi::kbd_backlight".into(), 1)]);
+        assert_eq!(enter2, vec![("tpacpi::kbd_backlight".into(), 0)]);
+        let exit2 = tr.reconcile(false, &[("tpacpi::kbd_backlight".into(), 0)]);
+        assert_eq!(exit2, vec![("tpacpi::kbd_backlight".into(), 1)]);
+        assert!(!tr.is_active());
+
+        // Enter Eco when already 0 -> no write, exit restores nothing.
+        assert!(tr.reconcile(true, &[("tpacpi::kbd_backlight".into(), 0)]).is_empty());
+        assert!(tr.is_active());
+        assert!(tr.reconcile(false, &[("tpacpi::kbd_backlight".into(), 0)]).is_empty());
+
+        // Shutdown restores active Eco backlight if still at 0.
+        assert_eq!(
+            tr.reconcile(true, &[("tpacpi::kbd_backlight".into(), 2)]),
+            vec![("tpacpi::kbd_backlight".into(), 0)]
+        );
+        assert_eq!(
+            tr.restore_on_shutdown(&[("tpacpi::kbd_backlight".into(), 0)]),
+            vec![("tpacpi::kbd_backlight".into(), 2)]
+        );
+        assert!(!tr.is_active());
+    }
+}
+
+/// Edge-triggered state machine for turning keyboard backlights off in Eco mode
+/// without fighting manual user Fn+Space adjustments or losing pre-Eco brightness.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct KbdBacklightEcoTracker {
+    active: bool,
+    saved: Vec<(String, u32)>,
+}
+
+impl KbdBacklightEcoTracker {
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn reconcile(&mut self, want_off: bool, current: &[(String, u32)]) -> Vec<(String, u32)> {
+        if want_off && !self.active {
+            self.active = true;
+            self.saved.clear();
+            let mut writes = Vec::new();
+            for (name, val) in current {
+                if *val > 0 {
+                    self.saved.push((name.clone(), *val));
+                    writes.push((name.clone(), 0));
+                }
+            }
+            return writes;
+        }
+        if !want_off && self.active {
+            self.active = false;
+            let saved = std::mem::take(&mut self.saved);
+            let mut writes = Vec::new();
+            for (name, prev) in saved {
+                if current.iter().any(|(n, cur)| n == &name && *cur == 0) {
+                    writes.push((name, prev));
+                }
+            }
+            return writes;
+        }
+        Vec::new()
+    }
+
+    pub fn restore_on_shutdown(&mut self, current: &[(String, u32)]) -> Vec<(String, u32)> {
+        self.reconcile(false, current)
     }
 }

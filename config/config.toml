@@ -126,12 +126,16 @@ performance_vts = []
 [profiles.power-saver]
 # Ultra Eco (GNOME leaf icon): turbo OFF everywhere for flights, trains, and cold/silent lap.
 # Focused app stays smooth on non-turbo P-cores; background throttled to 1 LP-E core at <=1.0 GHz.
+# Built-in display drops to 60 Hz and keyboard backlight turns off automatically (restoring on exit).
 turbo = false
-p_core_epp = "balance_power"
+p_core_epp = "power"
 e_core_epp = "power"
+p_core_max_freq_mhz = 0
 e_core_max_freq_mhz = 1000
+display_refresh_hz = 60
+kbd_backlight_off = true
 vip_cpus = "p"
-vip_uclamp_min = 512
+vip_uclamp_min = 256
 vip_uclamp_max = 1024
 vip_nice = -5
 other_cpus = "e-1"

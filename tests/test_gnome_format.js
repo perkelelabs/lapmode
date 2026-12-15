@@ -4,7 +4,10 @@ import {
     formatDurationShort,
     makeCpuBar,
     makeSpark,
+    pickEcoDisplayMode,
+    planEcoDisplayTransition,
     resolveGraphSeries,
+    resolveTargetRefreshHz,
 } from '../gnome-extension/lapmode@perkelelabs.github.io/format.js';
 
 function assert(cond, msg) {
@@ -155,4 +158,83 @@ assertEq(spLive.range, '(5.0-29.5W)', 'spark range includes live value');
     assert(Math.abs(fb[1] - 5.5) < 0.01, 'fallback preserves local values');
 }
 
-print('ALL GNOME FORMAT TESTS PASSED (7 suites, exhaustive status matrix OK)');
+// 8. Eco 60Hz display refresh rate planner & fallback
+{
+    assertEq(resolveTargetRefreshHz({base_profile: 'power-saver', target_refresh_hz: 60}), 60, 'explicit target_refresh_hz');
+    assertEq(resolveTargetRefreshHz({base_profile: 'power-saver', target_refresh_hz: 0}), 0, 'explicit disable overrides');
+    assertEq(resolveTargetRefreshHz({base_profile: 'power-saver'}), 60, 'legacy daemon fallback in power-saver');
+    assertEq(resolveTargetRefreshHz({base_profile: 'balanced'}), 0, 'legacy daemon balanced=0');
+
+    const edpModes120Vrr = [
+        {id: '2880x1800@120.000', width: 2880, height: 1800, refreshRate: 120.0, isCurrent: false, refreshRateMode: null},
+        {id: '2880x1800@120.000+vrr', width: 2880, height: 1800, refreshRate: 120.0, isCurrent: true, refreshRateMode: 'variable'},
+        {id: '2880x1800@60.000', width: 2880, height: 1800, refreshRate: 60.0, isCurrent: false, refreshRateMode: null},
+        {id: '2880x1800@60.000+vrr', width: 2880, height: 1800, refreshRate: 60.0, isCurrent: false, refreshRateMode: 'variable'},
+        {id: '1920x1200@60.000', width: 1920, height: 1200, refreshRate: 60.0, isCurrent: false, refreshRateMode: null},
+    ];
+
+    const picked = pickEcoDisplayMode(edpModes120Vrr, '2880x1800@120.000+vrr', 60);
+    assertEq(picked.prevModeId, '2880x1800@120.000+vrr', 'captures prev VRR mode');
+    assertEq(picked.nextModeId, '2880x1800@60.000', 'prefers fixed 60Hz over 60Hz+vrr at same resolution');
+
+    const stateMulti = {
+        serial: 7,
+        layoutMode: 1,
+        supportsChangingLayoutMode: true,
+        monitors: [
+            {
+                connector: 'eDP-1',
+                isBuiltin: true,
+                props: {colorMode: 0, rgbRange: 1},
+                modes: edpModes120Vrr,
+            },
+            {
+                connector: 'HDMI-1',
+                isBuiltin: false,
+                props: {colorMode: 0, rgbRange: 1},
+                modes: [
+                    {id: '3840x2160@59.997', width: 3840, height: 2160, refreshRate: 59.997, isCurrent: true, refreshRateMode: null},
+                ],
+            },
+        ],
+        logicalMonitors: [
+            {x: 0, y: 519, scale: 1.6666666, transform: 0, isPrimary: false, monitors: [{connector: 'eDP-1'}]},
+            {x: 1728, y: 0, scale: 1.25, transform: 0, isPrimary: true, monitors: [{connector: 'HDMI-1'}]},
+        ],
+    };
+
+    const enterPlan = planEcoDisplayTransition(stateMulti, 60, {});
+    assert(enterPlan.apply, 'enter Eco applies 60Hz');
+    assertEq(enterPlan.activeEcoHz, 60, 'activeEcoHz is 60');
+    assertEq(enterPlan.logicalConfigs.length, 2, 'preserves both logical monitors');
+    assertEq(enterPlan.logicalConfigs[0].monitors[0].modeId, '2880x1800@60.000', 'eDP-1 switched to 60Hz');
+    assertEq(enterPlan.logicalConfigs[0].monitors[0].options.colorMode, 0, 'preserves colorMode');
+    assertEq(enterPlan.logicalConfigs[0].monitors[0].options.rgbRange, 1, 'preserves rgbRange');
+    assertEq(enterPlan.logicalConfigs[1].monitors[0].modeId, '3840x2160@59.997', 'HDMI-1 untouched');
+    assertEq(enterPlan.nextSaved['eDP-1'].prevModeId, '2880x1800@120.000+vrr', 'saved pre-Eco mode');
+
+    // Simulate display now at 60Hz
+    const at60 = JSON.parse(JSON.stringify(stateMulti));
+    at60.monitors[0].modes[1].isCurrent = false;
+    at60.monitors[0].modes[2].isCurrent = true;
+
+    const steady = planEcoDisplayTransition(at60, 60, enterPlan.nextSaved);
+    assert(!steady.apply, 'steady Eco at 60Hz is a no-op');
+    assertEq(steady.activeEcoHz, 60, 'still reports 60Hz active');
+
+    // Exit Eco -> restores 120+vrr
+    const exitPlan = planEcoDisplayTransition(at60, 0, steady.nextSaved);
+    assert(exitPlan.apply, 'exit Eco restores mode');
+    assertEq(exitPlan.logicalConfigs[0].monitors[0].modeId, '2880x1800@120.000+vrr', 'restores 120+vrr');
+    assertEq(Object.keys(exitPlan.nextSaved).length, 0, 'clears saved map on exit');
+
+    // Manual override while in Eco (user picked 120Hz fixed) -> exit does not clobber manual mode
+    const manual120 = JSON.parse(JSON.stringify(stateMulti));
+    manual120.monitors[0].modes[0].isCurrent = true;
+    manual120.monitors[0].modes[1].isCurrent = false;
+    const exitManual = planEcoDisplayTransition(manual120, 0, enterPlan.nextSaved);
+    assert(!exitManual.apply, 'does not clobber manual user mode change on Eco exit');
+    assertEq(Object.keys(exitManual.nextSaved).length, 0, 'clears saved map even after manual override');
+}
+
+print('ALL GNOME FORMAT TESTS PASSED (8 suites, exhaustive status matrix OK)');

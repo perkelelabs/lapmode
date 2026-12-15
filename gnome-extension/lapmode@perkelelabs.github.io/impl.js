@@ -13,10 +13,15 @@ import {
     computePanelDisplay,
     makeCpuBar,
     makeSpark,
+    planEcoDisplayTransition,
     resolveGraphSeries,
+    resolveTargetRefreshHz,
 } from './format.js';
 
 const SOCKET_PATH = '/run/lapmode/control.sock';
+const ECO_DISPLAY_STATE_FILE = 'lapmode-eco-display.json';
+const DISPLAY_DBUS_NAME = 'org.gnome.Mutter.DisplayConfig';
+const DISPLAY_DBUS_PATH = '/org/gnome/Mutter/DisplayConfig';
 const INPUT_IDLE_MS = 10000;
 const CLOSED_POLL_SEC = 3;
 const OPEN_POLL_SEC = 1;
@@ -115,6 +120,216 @@ function sendCommandAsync(payload, cancellable, callback = null) {
     });
 }
 
+class EcoDisplayController {
+    constructor(cancellable, onStateChange = null) {
+        this._cancellable = cancellable;
+        this._onStateChange = onStateChange;
+        this._statePath = `${GLib.get_user_runtime_dir()}/${ECO_DISPLAY_STATE_FILE}`;
+        this._savedModes = this._loadSavedModes();
+        this._busy = false;
+        this._pendingTargetHz = null;
+        this._activeEcoHz = 0;
+    }
+
+    get activeEcoHz() {
+        return this._activeEcoHz;
+    }
+
+    syncTarget(targetHz) {
+        const norm = targetHz > 0 ? Math.round(targetHz) : 0;
+        if (norm === 0 && Object.keys(this._savedModes).length === 0) {
+            this._activeEcoHz = 0;
+            return;
+        }
+        this._pendingTargetHz = norm;
+        if (!this._busy)
+            this._drainNext();
+    }
+
+    _loadSavedModes() {
+        try {
+            const [ok, bytes] = GLib.file_get_contents(this._statePath);
+            if (!ok || !bytes)
+                return {};
+            const parsed = JSON.parse(new TextDecoder().decode(bytes));
+            return parsed && typeof parsed === 'object' ? parsed : {};
+        } catch (_err) {
+            return {};
+        }
+    }
+
+    _saveSavedModes(nextSaved) {
+        this._savedModes = nextSaved || {};
+        try {
+            if (Object.keys(this._savedModes).length === 0) {
+                const f = Gio.File.new_for_path(this._statePath);
+                if (f.query_exists(null))
+                    f.delete(null);
+            } else {
+                GLib.file_set_contents(this._statePath, JSON.stringify(this._savedModes));
+            }
+        } catch (_err) {
+            // Runtime state persistence is best-effort
+        }
+    }
+
+    _drainNext() {
+        if (this._busy || this._pendingTargetHz === null)
+            return;
+        if (this._cancellable?.is_cancelled())
+            return;
+
+        const targetHz = this._pendingTargetHz;
+        this._pendingTargetHz = null;
+        this._busy = true;
+
+        Gio.DBus.session.call(
+            DISPLAY_DBUS_NAME,
+            DISPLAY_DBUS_PATH,
+            DISPLAY_DBUS_NAME,
+            'GetCurrentState',
+            null,
+            GLib.VariantType.new('(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})'),
+            Gio.DBusCallFlags.NO_AUTO_START,
+            2000,
+            this._cancellable,
+            (conn, res) => {
+                let result;
+                try {
+                    result = conn.call_finish(res);
+                } catch (err) {
+                    if (!err.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                        console.warn('lapmode: DisplayConfig.GetCurrentState failed', err);
+                    this._finishStep();
+                    return;
+                }
+
+                try {
+                    const state = this._unpackCurrentState(result);
+                    const plan = planEcoDisplayTransition(state, targetHz, this._savedModes);
+                    this._activeEcoHz = plan.activeEcoHz;
+                    this._saveSavedModes(plan.nextSaved);
+                    if (!plan.apply) {
+                        this._onStateChange?.();
+                        this._finishStep();
+                        return;
+                    }
+                    this._applyMonitorsConfig(state.serial, plan);
+                } catch (err) {
+                    console.warn('lapmode: DisplayConfig planning failed', err);
+                    this._finishStep();
+                }
+            }
+        );
+    }
+
+    _unpackCurrentState(variant) {
+        const [serial, rawMonitors, rawLogical, rawProps] = variant.deepUnpack();
+        const monitors = rawMonitors.map(([spec, rawModes, props]) => ({
+            connector: spec[0],
+            vendor: spec[1],
+            product: spec[2],
+            serial: spec[3],
+            isBuiltin: Boolean(props?.['is-builtin']),
+            props: {
+                colorMode: typeof props?.['color-mode'] === 'number' ? props['color-mode'] : undefined,
+                rgbRange: typeof props?.['rgb-range'] === 'number' ? props['rgb-range'] : undefined,
+                underscanning: typeof props?.['is-underscanning'] === 'boolean'
+                    ? props['is-underscanning']
+                    : (typeof props?.underscanning === 'boolean' ? props.underscanning : undefined),
+            },
+            modes: rawModes.map(([id, width, height, refreshRate, _prefScale, _scales, modeProps]) => ({
+                id,
+                width,
+                height,
+                refreshRate,
+                isCurrent: Boolean(modeProps?.['is-current']),
+                refreshRateMode: typeof modeProps?.['refresh-rate-mode'] === 'string'
+                    ? modeProps['refresh-rate-mode']
+                    : null,
+            })),
+        }));
+
+        const logicalMonitors = rawLogical.map(([x, y, scale, transform, isPrimary, assigned]) => ({
+            x,
+            y,
+            scale,
+            transform,
+            isPrimary: Boolean(isPrimary),
+            monitors: assigned.map(([connector]) => ({connector})),
+        }));
+
+        return {
+            serial,
+            monitors,
+            logicalMonitors,
+            layoutMode: typeof rawProps?.['layout-mode'] === 'number' ? rawProps['layout-mode'] : null,
+            supportsChangingLayoutMode: Boolean(rawProps?.['supports-changing-layout-mode']),
+        };
+    }
+
+    _applyMonitorsConfig(serial, plan) {
+        const logicalTuples = plan.logicalConfigs.map(lm => [
+            lm.x,
+            lm.y,
+            lm.scale,
+            lm.transform,
+            lm.isPrimary,
+            lm.monitors.map(m => {
+                const opts = {};
+                if (typeof m.options?.colorMode === 'number')
+                    opts['color-mode'] = GLib.Variant.new_uint32(m.options.colorMode);
+                if (typeof m.options?.rgbRange === 'number')
+                    opts['rgb-range'] = GLib.Variant.new_uint32(m.options.rgbRange);
+                if (typeof m.options?.underscanning === 'boolean')
+                    opts.underscanning = GLib.Variant.new_boolean(m.options.underscanning);
+                return [m.connector, m.modeId, opts];
+            }),
+        ]);
+
+        const properties = {};
+        if (plan.supportsChangingLayoutMode && typeof plan.layoutMode === 'number')
+            properties['layout-mode'] = GLib.Variant.new_uint32(plan.layoutMode);
+
+        // method = 1 (temporary): never writes or overwrites ~/.config/monitors.xml
+        const params = new GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', [
+            serial,
+            1,
+            logicalTuples,
+            properties,
+        ]);
+
+        Gio.DBus.session.call(
+            DISPLAY_DBUS_NAME,
+            DISPLAY_DBUS_PATH,
+            DISPLAY_DBUS_NAME,
+            'ApplyMonitorsConfig',
+            params,
+            null,
+            Gio.DBusCallFlags.NO_AUTO_START,
+            3000,
+            this._cancellable,
+            (conn, res) => {
+                try {
+                    conn.call_finish(res);
+                    this._onStateChange?.();
+                } catch (err) {
+                    if (!err.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                        console.warn('lapmode: DisplayConfig.ApplyMonitorsConfig failed', err);
+                } finally {
+                    this._finishStep();
+                }
+            }
+        );
+    }
+
+    _finishStep() {
+        this._busy = false;
+        if (this._pendingTargetHz !== null && !this._cancellable?.is_cancelled())
+            this._drainNext();
+    }
+}
+
 class LapmodePanelIndicator {
     constructor(cancellable) {
         this._cancellable = cancellable;
@@ -128,6 +343,10 @@ class LapmodePanelIndicator {
         this._pkgHist = [];
         this._skinHist = [];
         this._buttons = {};
+        this._displayCtrl = new EcoDisplayController(cancellable, () => {
+            if (this._lastStatus)
+                this._updateModeBadge(this._lastStatus);
+        });
 
         this.button = new PanelMenu.Button(0.5, 'lapmode', false);
         this.menu = this.button.menu;
@@ -530,11 +749,37 @@ class LapmodePanelIndicator {
         }
     }
 
+    _updateModeBadge(st) {
+        const prof = st.effective_profile || 'balanced';
+        const onAc = Boolean(st.on_ac);
+        const turboSecs = Number(st.turbo_remaining_secs || 0);
+        const idleQuiet = Boolean(st.idle_quiet);
+        const ecoHz = this._displayCtrl?.activeEcoHz || 0;
+        const hzTag = ecoHz > 0 ? ` · ${ecoHz}Hz` : '';
+
+        if (prof === 'power-saver') {
+            this._modeBadge.set_text(`${idleQuiet ? 'ECO IDLE' : 'ECO'}${hzTag}`);
+            this._modeBadge.style_class = 'lapmode-badge lapmode-badge-eco';
+        } else if (prof === 'performance') {
+            this._modeBadge.set_text(turboSecs > 0 ? `FULL SEND ${turboSecs}s` : 'PERFORMANCE');
+            this._modeBadge.style_class = 'lapmode-badge lapmode-badge-perf';
+        } else if (idleQuiet) {
+            this._modeBadge.set_text(onAc ? 'BALANCED AC IDLE' : 'BALANCED IDLE');
+            this._modeBadge.style_class = onAc
+                ? 'lapmode-badge'
+                : 'lapmode-badge lapmode-badge-eco';
+        } else {
+            this._modeBadge.set_text(onAc ? 'BALANCED AC++' : 'BALANCED');
+            this._modeBadge.style_class = 'lapmode-badge';
+        }
+    }
+
     _applyStatus(st) {
         this._lastStatus = st;
         const prof = st.effective_profile || 'balanced';
         const baseProf = st.base_profile || prof;
         this._lastDbusProfile = baseProf;
+        this._displayCtrl?.syncTarget(resolveTargetRefreshHz(st));
         const onAc = Boolean(st.on_ac);
         const noTurbo = Boolean(st.no_turbo);
         const turboSecs = Number(st.turbo_remaining_secs || 0);
@@ -554,21 +799,7 @@ class LapmodePanelIndicator {
 
         // Header badge & turbo
         const idleQuiet = Boolean(st.idle_quiet);
-        if (prof === 'power-saver') {
-            this._modeBadge.set_text(idleQuiet ? 'ECO IDLE' : 'ECO');
-            this._modeBadge.style_class = 'lapmode-badge lapmode-badge-eco';
-        } else if (prof === 'performance') {
-            this._modeBadge.set_text(turboSecs > 0 ? `FULL SEND ${turboSecs}s` : 'PERFORMANCE');
-            this._modeBadge.style_class = 'lapmode-badge lapmode-badge-perf';
-        } else if (idleQuiet) {
-            this._modeBadge.set_text(onAc ? 'BALANCED AC IDLE' : 'BALANCED IDLE');
-            this._modeBadge.style_class = onAc
-                ? 'lapmode-badge'
-                : 'lapmode-badge lapmode-badge-eco';
-        } else {
-            this._modeBadge.set_text(onAc ? 'BALANCED AC++' : 'BALANCED');
-            this._modeBadge.style_class = 'lapmode-badge';
-        }
+        this._updateModeBadge(st);
         this._turboBadge.set_text(noTurbo ? 'turbo:OFF' : 'turbo:ON');
         this._batLine.set_text(disp.batLine);
 

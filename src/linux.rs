@@ -496,6 +496,37 @@ pub fn restore_cpu_freq_limits(topo: &CpuTopology) {
     }
 }
 
+/// Scan `/sys/class/leds/*kbd_backlight*` and return sorted `(led_name, brightness)` pairs.
+pub fn read_kbd_backlights() -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/class/leds") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.contains("kbd_backlight") {
+            continue;
+        }
+        let path = entry.path().join("brightness");
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(val) = raw.trim().parse::<u32>()
+        {
+            out.push((name, val));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Write keyboard backlight brightness to `/sys/class/leds/<name>/brightness` if changed.
+pub fn write_kbd_backlight(name: &str, value: u32) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains("..") {
+        return false;
+    }
+    let path = Path::new("/sys/class/leds").join(name).join("brightness");
+    path.exists() && write_sysfs_if_changed(&path, &value.to_string())
+}
+
 fn write_sysfs_if_changed(path: &Path, desired: &str) -> bool {
     if let Ok(cur) = fs::read_to_string(path)
         && cur.trim() == desired

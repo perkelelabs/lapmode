@@ -72,8 +72,14 @@ pub struct ProfileSettings {
     pub turbo: bool,
     pub p_core_epp: String,
     pub e_core_epp: String,
+    /// Optional per-CPU frequency ceiling (MHz) on P-cores (`0` = uncapped hardware max).
+    pub p_core_max_freq_mhz: u64,
     /// Optional per-CPU frequency ceiling (MHz) on E/LP-E cores (`0` = uncapped hardware max).
     pub e_core_max_freq_mhz: u64,
+    /// Optional built-in display refresh rate cap (Hz) in GNOME Wayland (`0` = leave unchanged).
+    pub display_refresh_hz: u32,
+    /// Automatically turn off keyboard backlight while this profile is active, restoring on exit.
+    pub kbd_backlight_off: bool,
     pub vip_cpus: CpuPool,
     pub vip_uclamp_min: u32,
     pub vip_uclamp_max: u32,
@@ -372,6 +378,11 @@ impl Config {
             if !(-20..=19).contains(&p.vip_nice) || !(-20..=19).contains(&p.other_nice) {
                 return Err(format!("nice value out of [-20, 19] in profile '{name}'"));
             }
+            if p.display_refresh_hz != 0 && !(24..=240).contains(&p.display_refresh_hz) {
+                return Err(format!(
+                    "display_refresh_hz out of [24, 240] (or 0) in profile '{name}'"
+                ));
+            }
         }
         Ok(())
     }
@@ -465,11 +476,14 @@ impl Default for Config {
             performance_vts: Vec::new(),
             power_saver: ProfileSettings {
                 turbo: false,
-                p_core_epp: "balance_power".into(),
+                p_core_epp: "power".into(),
                 e_core_epp: "power".into(),
+                p_core_max_freq_mhz: 0,
                 e_core_max_freq_mhz: 1000,
+                display_refresh_hz: 60,
+                kbd_backlight_off: true,
                 vip_cpus: CpuPool::Perf,
-                vip_uclamp_min: 512,
+                vip_uclamp_min: 256,
                 vip_uclamp_max: 1024,
                 vip_nice: -5,
                 other_cpus: CpuPool::EffSingle,
@@ -481,7 +495,10 @@ impl Default for Config {
                 turbo: true,
                 p_core_epp: "balance_performance".into(),
                 e_core_epp: "power".into(),
+                p_core_max_freq_mhz: 0,
                 e_core_max_freq_mhz: 1600,
+                display_refresh_hz: 0,
+                kbd_backlight_off: false,
                 vip_cpus: CpuPool::Perf,
                 vip_uclamp_min: 768,
                 vip_uclamp_max: 1024,
@@ -495,7 +512,10 @@ impl Default for Config {
                 turbo: true,
                 p_core_epp: "balance_performance".into(),
                 e_core_epp: "balance_performance".into(),
+                p_core_max_freq_mhz: 0,
                 e_core_max_freq_mhz: 0,
+                display_refresh_hz: 0,
+                kbd_backlight_off: false,
                 vip_cpus: CpuPool::Perf,
                 vip_uclamp_min: 768,
                 vip_uclamp_max: 1024,
@@ -509,7 +529,10 @@ impl Default for Config {
                 turbo: true,
                 p_core_epp: "performance".into(),
                 e_core_epp: "performance".into(),
+                p_core_max_freq_mhz: 0,
                 e_core_max_freq_mhz: 0,
+                display_refresh_hz: 0,
+                kbd_backlight_off: false,
                 vip_cpus: CpuPool::Perf,
                 vip_uclamp_min: 768,
                 vip_uclamp_max: 1024,
@@ -686,9 +709,24 @@ fn apply_scalar(cfg: &mut Config, section: &str, key: &str, val: &str) -> Result
         }
         "p_core_epp" => profile.p_core_epp = parse_string(val)?,
         "e_core_epp" => profile.e_core_epp = parse_string(val)?,
+        "p_core_max_freq_mhz" => {
+            profile.p_core_max_freq_mhz =
+                val.parse().map_err(|_| format!("invalid u64 '{val}'"))?;
+        }
         "e_core_max_freq_mhz" => {
             profile.e_core_max_freq_mhz =
                 val.parse().map_err(|_| format!("invalid u64 '{val}'"))?;
+        }
+        "display_refresh_hz" => {
+            profile.display_refresh_hz =
+                val.parse().map_err(|_| format!("invalid u32 '{val}'"))?;
+        }
+        "kbd_backlight_off" => {
+            profile.kbd_backlight_off = match val {
+                "true" => true,
+                "false" => false,
+                _ => return Err(format!("invalid bool '{val}'")),
+            };
         }
         "vip_cpus" => profile.vip_cpus = CpuPool::parse(&parse_string(val)?)?,
         "vip_uclamp_min" => {
@@ -733,12 +771,18 @@ mod tests {
         assert!(cfg.fallback_vip.iter().any(|x| x == "firefox"));
         assert!(cfg.fallback_vip.iter().any(|x| x == "com.slack.Slack"));
         assert!(!cfg.power_saver.turbo);
+        assert_eq!(cfg.power_saver.p_core_epp, "power");
+        assert_eq!(cfg.power_saver.p_core_max_freq_mhz, 0);
         assert_eq!(cfg.power_saver.other_cpus, CpuPool::EffSingle);
         assert_eq!(cfg.power_saver.e_core_max_freq_mhz, 1000);
-        assert_eq!(cfg.power_saver.vip_uclamp_min, 512);
+        assert_eq!(cfg.power_saver.display_refresh_hz, 60);
+        assert!(cfg.power_saver.kbd_backlight_off);
+        assert_eq!(cfg.power_saver.vip_uclamp_min, 256);
         assert!(cfg.balanced.turbo);
         assert_eq!(cfg.balanced.other_cpus, CpuPool::EffHalf);
         assert_eq!(cfg.balanced.e_core_max_freq_mhz, 1600);
+        assert_eq!(cfg.balanced.display_refresh_hz, 0);
+        assert!(!cfg.balanced.kbd_backlight_off);
         assert_eq!(cfg.balanced.vip_uclamp_min, 768);
         assert_eq!(cfg.balanced_ac.other_cpus, CpuPool::Eff);
         assert_eq!(cfg.balanced_ac.e_core_epp, "balance_performance");
@@ -882,6 +926,36 @@ performance_vts = ["*"]
 
         assert!(
             Config::parse_toml("[general]\nplatform_profile_hotkey = \"invalid\"\n").is_err()
+        );
+    }
+
+    #[test]
+    fn parses_and_validates_eco_display_and_freq_caps() {
+        let toml = r#"
+[profiles.power-saver]
+p_core_max_freq_mhz = 1600
+display_refresh_hz = 60
+kbd_backlight_off = true
+
+[profiles.balanced]
+display_refresh_hz = 0
+kbd_backlight_off = false
+"#;
+        let cfg = Config::parse_toml(toml).expect("valid eco display and freq caps must parse");
+        assert_eq!(cfg.power_saver.p_core_max_freq_mhz, 1600);
+        assert_eq!(cfg.power_saver.display_refresh_hz, 60);
+        assert!(cfg.power_saver.kbd_backlight_off);
+        assert_eq!(cfg.balanced.display_refresh_hz, 0);
+        assert!(!cfg.balanced.kbd_backlight_off);
+
+        assert!(
+            Config::parse_toml("[profiles.power-saver]\ndisplay_refresh_hz = 10\n").is_err()
+        );
+        assert!(
+            Config::parse_toml("[profiles.power-saver]\ndisplay_refresh_hz = 500\n").is_err()
+        );
+        assert!(
+            Config::parse_toml("[profiles.power-saver]\nkbd_backlight_off = \"yes\"\n").is_err()
         );
     }
 }

@@ -1032,6 +1032,7 @@ struct DaemonCtx {
     pp_hotkey: policy::PlatformProfileHotkeyTracker,
     last_base_profile: PowerProfile,
     drain_platform_profile: bool,
+    kbd_eco: policy::KbdBacklightEcoTracker,
 }
 
 fn refresh_active_vt(overlays: &mut RuntimeOverlays, cfg: &Config) {
@@ -1124,6 +1125,7 @@ fn run_daemon(config_path: &str) {
         pp_hotkey: policy::PlatformProfileHotkeyTracker::new(init_pp, init_on_ac),
         last_base_profile: init_base,
         drain_platform_profile: false,
+        kbd_eco: policy::KbdBacklightEcoTracker::default(),
     };
     let mut settle_deadline: Option<Instant> = None;
     let mut launch_settle = policy::LaunchSettleSchedule::default();
@@ -1184,6 +1186,12 @@ fn run_daemon(config_path: &str) {
                 save_energy_history(&ctx.energy);
                 if ctx.manual_fan_override {
                     let _ = linux::set_dual_fan_levels("auto", "auto");
+                }
+                if ctx.kbd_eco.is_active() {
+                    let cur_kbd = linux::read_kbd_backlights();
+                    for (name, val) in ctx.kbd_eco.restore_on_shutdown(&cur_kbd) {
+                        let _ = linux::write_kbd_backlight(&name, val);
+                    }
                 }
                 if let Some((saved_pp, saved_base, saved_on_ac)) =
                     ctx.platform_profile_restore.take()
@@ -1555,15 +1563,20 @@ fn handle_client(
             let bg_pool = overlays.effective_other_cpus(eff, on_ac, idle_quiet, cfg);
             let bg_cpus = format_cpu_list(topo.cpus_for_pool(bg_pool));
             let lpe_max_mhz = overlays.effective_lpe_max_mhz(eff, on_ac, idle_quiet, cfg);
+            let base_settings = cfg.profile_settings_for(base, on_ac);
+            let target_refresh_hz = base_settings.display_refresh_hz;
+            let kbd_backlight_off = base_settings.kbd_backlight_off;
             let has_override = overlays.bg_pool_override.is_some()
                 || overlays.lpe_max_mhz_override.is_some()
                 || overlays.turbo_override.is_some();
             let resp = format!(
-                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"active_vt\":{},\"vt_focus\":{},\"vt_performance\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"idle_quiet\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"pkg_now_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"hist_step_secs\":{},\"hist_power_dw\":[{}],\"hist_bat_dw\":[{}],\"hist_pkg_dw\":[{}],\"hist_pkg_c\":[{}],\"hist_skin_c\":[{}],\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"target_refresh_hz\":{},\"kbd_backlight_off\":{},\"active_vt\":{},\"vt_focus\":{},\"vt_performance\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"idle_quiet\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"pkg_now_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"hist_step_secs\":{},\"hist_power_dw\":[{}],\"hist_bat_dw\":[{}],\"hist_pkg_dw\":[{}],\"hist_pkg_c\":[{}],\"hist_skin_c\":[{}],\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
                 eff.as_str(),
                 on_ac,
                 no_turbo,
+                target_refresh_hz,
+                kbd_backlight_off,
                 active_vt_json,
                 overlays.is_vt_focus_active(),
                 overlays.vt_performance_active,
@@ -2145,6 +2158,16 @@ fn reconcile_once(
         }
     }
     sysfs_writes += linux::apply_sysfs(&desired_sysfs);
+    let want_kbd_off = cfg.profile_settings_for(base_profile, on_ac).kbd_backlight_off;
+    if want_kbd_off != ctx.kbd_eco.is_active() {
+        let cur_kbd = linux::read_kbd_backlights();
+        for (name, val) in ctx.kbd_eco.reconcile(want_kbd_off, &cur_kbd) {
+            if linux::write_kbd_backlight(&name, val) {
+                sysfs_writes += 1;
+                eprintln!("lapmode: kbd_backlight {name} -> {val}");
+            }
+        }
+    }
     let eff_bg_pool = overlays.effective_other_cpus(effective, on_ac, idle_quiet, cfg);
 
     // Cache clean P-core / LP-E app lists for zero-overhead STATUS / GNOME monitor queries
