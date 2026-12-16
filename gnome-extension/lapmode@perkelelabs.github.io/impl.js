@@ -392,7 +392,9 @@ class EcoDisplayController {
 class LapmodePanelIndicator {
     constructor(cancellable) {
         this._cancellable = cancellable;
+        this._destroyed = false;
         this._timerId = 0;
+        this._actionTimers = new Set();
         this._ppdSignalId = 0;
         this._ppdRefreshId = 0;
         this._lastDbusProfile = null;
@@ -742,13 +744,21 @@ class LapmodePanelIndicator {
         });
     }
 
+    _isAlive() {
+        return !this._destroyed && !!this.button && !!this._cancellable && !this._cancellable.is_cancelled();
+    }
+
     _setDisplayHz(hz, toastText) {
+        if (!this._isAlive())
+            return;
         this._displayCtrl?.setManualOverride(hz);
         this._toastLbl.set_text(toastText);
         this._updateDisplayPills();
     }
 
     _updateDisplayPills() {
+        if (!this._isAlive())
+            return;
         const manualHz = this._displayCtrl?.manualOverrideHz ?? null;
         this._setPillActive(this._buttons.dispAuto, manualHz === null ? 'lapmode-pill-active' : '');
         this._setPillActive(this._buttons.disp60, manualHz === 60 ? 'lapmode-pill-active-eco' : '');
@@ -756,7 +766,12 @@ class LapmodePanelIndicator {
     }
 
     _runAction(cmd, toastText) {
-        sendCommandAsync(cmd, this._cancellable, (err, line) => {
+        if (!this._isAlive())
+            return;
+        const cancellable = this._cancellable;
+        sendCommandAsync(cmd, cancellable, (err, line) => {
+            if (!this._isAlive() || this._cancellable !== cancellable)
+                return;
             if (err || !line) {
                 this._toastLbl.set_text('Daemon error');
                 return;
@@ -765,15 +780,23 @@ class LapmodePanelIndicator {
                 this._toastLbl.set_text(toastText);
             else
                 this._toastLbl.set_text(line);
-            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
-                this.refresh();
+            const tid = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+                this._actionTimers.delete(tid);
+                if (this._isAlive())
+                    this.refresh();
                 return GLib.SOURCE_REMOVE;
             });
+            this._actionTimers.add(tid);
         });
     }
 
     _runFan(args, label) {
-        sendCommandAsync(`FAN ${args}`, this._cancellable, (err, line) => {
+        if (!this._isAlive())
+            return;
+        const cancellable = this._cancellable;
+        sendCommandAsync(`FAN ${args}`, cancellable, (err, line) => {
+            if (!this._isAlive() || this._cancellable !== cancellable)
+                return;
             if (err || !line) {
                 this._toastLbl.set_text('Fan error');
                 return;
@@ -786,15 +809,23 @@ class LapmodePanelIndicator {
                 this._toastLbl.set_text('Load lapmode_fan.ko or fan_control=1');
             else
                 this._toastLbl.set_text(line);
-            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
-                this.refresh();
+            const tid = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+                this._actionTimers.delete(tid);
+                if (this._isAlive())
+                    this.refresh();
                 return GLib.SOURCE_REMOVE;
             });
+            this._actionTimers.add(tid);
         });
     }
 
     refresh() {
-        sendCommandAsync('STATUS', this._cancellable, (err, line) => {
+        if (!this._isAlive())
+            return;
+        const cancellable = this._cancellable;
+        sendCommandAsync('STATUS', cancellable, (err, line) => {
+            if (!this._isAlive() || this._cancellable !== cancellable)
+                return;
             if (err || !line) {
                 this._setOffline();
                 return;
@@ -819,6 +850,8 @@ class LapmodePanelIndicator {
     }
 
     _setOffline() {
+        if (!this._isAlive())
+            return;
         this._lastStatus = null;
         this._icon.icon_name = 'power-profile-balanced-symbolic';
         this._label.set_text('off');
@@ -836,6 +869,8 @@ class LapmodePanelIndicator {
     }
 
     _updateModeBadge(st) {
+        if (!this._isAlive())
+            return;
         const prof = st.effective_profile || 'balanced';
         const onAc = Boolean(st.on_ac);
         const turboSecs = Number(st.turbo_remaining_secs || 0);
@@ -865,6 +900,8 @@ class LapmodePanelIndicator {
     }
 
     _applyStatus(st) {
+        if (!this._isAlive())
+            return;
         this._lastStatus = st;
         const prof = st.effective_profile || 'balanced';
         const baseProf = st.base_profile || prof;
@@ -1014,6 +1051,10 @@ class LapmodePanelIndicator {
     }
 
     destroy() {
+        this._destroyed = true;
+        for (const tid of this._actionTimers)
+            GLib.source_remove(tid);
+        this._actionTimers.clear();
         if (this._ppdSignalId) {
             try {
                 Gio.DBus.system.signal_unsubscribe(this._ppdSignalId);
@@ -1053,6 +1094,7 @@ export class LapmodeRuntime {
         this._idleMonitor = null;
         this._idleWatchId = 0;
         this._activeWatchId = 0;
+        this._runRetryTimerId = 0;
 
         this._indicator = new LapmodePanelIndicator(this._cancellable);
         Main.panel.addToStatusArea(this._uuid, this._indicator.button, 1, 'right');
@@ -1096,7 +1138,15 @@ export class LapmodeRuntime {
             this._runMonitorId = this._runMonitor.connect('changed', (_mon, file, _other, eventType) => {
                 if (file?.get_basename() === 'lapmode' &&
                     eventType === Gio.FileMonitorEvent.CREATED) {
-                    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
+                    if (this._runRetryTimerId) {
+                        GLib.source_remove(this._runRetryTimerId);
+                        this._runRetryTimerId = 0;
+                    }
+                    const cancellable = this._cancellable;
+                    this._runRetryTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
+                        this._runRetryTimerId = 0;
+                        if (!this._cancellable || this._cancellable !== cancellable || cancellable.is_cancelled())
+                            return GLib.SOURCE_REMOVE;
                         this._reportFocus(true);
                         this._indicator?.refresh();
                         return GLib.SOURCE_REMOVE;
@@ -1127,6 +1177,14 @@ export class LapmodeRuntime {
     }
 
     disable() {
+        if (this._cancellable) {
+            this._cancellable.cancel();
+            this._cancellable = null;
+        }
+        if (this._runRetryTimerId) {
+            GLib.source_remove(this._runRetryTimerId);
+            this._runRetryTimerId = 0;
+        }
         if (this._indicator) {
             this._indicator.destroy();
             this._indicator = null;
@@ -1162,14 +1220,12 @@ export class LapmodeRuntime {
             global.display.disconnect(this._focusSignalId);
             this._focusSignalId = null;
         }
-        if (this._cancellable) {
-            this._cancellable.cancel();
-            this._cancellable = null;
-        }
         this._lastPayload = null;
     }
 
     _reportFocus(force) {
+        if (!this._cancellable || this._cancellable.is_cancelled())
+            return;
         const win = global.display.get_focus_window();
         if (!win)
             return;
