@@ -479,16 +479,16 @@ impl Default for Config {
                 p_core_epp: "power".into(),
                 e_core_epp: "power".into(),
                 p_core_max_freq_mhz: 0,
-                e_core_max_freq_mhz: 1000,
+                e_core_max_freq_mhz: 1400,
                 display_refresh_hz: 60,
                 kbd_backlight_off: true,
                 vip_cpus: CpuPool::Perf,
                 vip_uclamp_min: 256,
                 vip_uclamp_max: 1024,
                 vip_nice: -5,
-                other_cpus: CpuPool::EffSingle,
+                other_cpus: CpuPool::EffHalf,
                 other_uclamp_min: 0,
-                other_uclamp_max: 128,
+                other_uclamp_max: 256,
                 other_nice: 19,
             },
             balanced: ProfileSettings {
@@ -773,8 +773,9 @@ mod tests {
         assert!(!cfg.power_saver.turbo);
         assert_eq!(cfg.power_saver.p_core_epp, "power");
         assert_eq!(cfg.power_saver.p_core_max_freq_mhz, 0);
-        assert_eq!(cfg.power_saver.other_cpus, CpuPool::EffSingle);
-        assert_eq!(cfg.power_saver.e_core_max_freq_mhz, 1000);
+        assert_eq!(cfg.power_saver.other_cpus, CpuPool::EffHalf);
+        assert_eq!(cfg.power_saver.e_core_max_freq_mhz, 1400);
+        assert_eq!(cfg.power_saver.other_uclamp_max, 256);
         assert_eq!(cfg.power_saver.display_refresh_hz, 60);
         assert!(cfg.power_saver.kbd_backlight_off);
         assert_eq!(cfg.power_saver.vip_uclamp_min, 256);
