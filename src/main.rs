@@ -1540,6 +1540,11 @@ fn handle_client(
                 .collect();
 
             let on_ac = linux::is_on_ac_power();
+            let charger_max_mw = if on_ac {
+                linux::read_charger_max_mw().unwrap_or(0)
+            } else {
+                0
+            };
             let bat_graph_w = (now_w > 0.1).then_some(now_w);
             let pkg_graph_w = (pkg_now_mw > 50).then_some(pkg_now_mw as f64 / 1000.0);
             ctx.telemetry.push(
@@ -1581,7 +1586,7 @@ fn handle_client(
                 || overlays.lpe_max_mhz_override.is_some()
                 || overlays.turbo_override.is_some();
             let resp = format!(
-                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"target_refresh_hz\":{},\"kbd_backlight_off\":{},\"active_vt\":{},\"vt_focus\":{},\"vt_performance\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"idle_quiet\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"pkg_now_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"hist_step_secs\":{},\"hist_power_dw\":[{}],\"hist_bat_dw\":[{}],\"hist_pkg_dw\":[{}],\"hist_pkg_c\":[{}],\"hist_skin_c\":[{}],\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"target_refresh_hz\":{},\"kbd_backlight_off\":{},\"active_vt\":{},\"vt_focus\":{},\"vt_performance\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"idle_quiet\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"pkg_now_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"charger_max_mw\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"hist_step_secs\":{},\"hist_power_dw\":[{}],\"hist_bat_dw\":[{}],\"hist_pkg_dw\":[{}],\"hist_pkg_c\":[{}],\"hist_skin_c\":[{}],\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
                 eff.as_str(),
                 on_ac,
@@ -1604,6 +1609,7 @@ fn handle_client(
                 bat_st.as_str(),
                 bat_now_mw,
                 bat_eta_secs,
+                charger_max_mw,
                 pkg_temp_c,
                 skin_temp_c,
                 wifi_temp_c,

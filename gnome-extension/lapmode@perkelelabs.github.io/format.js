@@ -89,6 +89,8 @@ export function computePanelDisplay(st) {
     const nowW = Number(st.bat_now_mw || 0) / 1000.0;
     const avg5W = Number(st.avg5_mw || 0) / 1000.0;
     const pkgW = Number(st.pkg_now_mw || st.pkg_mw || 0) / 1000.0;
+    const chargerW = Number(st.charger_max_mw || 0) / 1000.0;
+    const chargerStr = chargerW >= 5.0 ? `${Math.round(chargerW)}W` : '';
     const etaSecs = Number(st.bat_eta_secs || 0);
     const etaStr = formatDurationShort(etaSecs);
     const turboSecs = Number(st.turbo_remaining_secs || 0);
@@ -109,7 +111,9 @@ export function computePanelDisplay(st) {
     let tint = '';
 
     if (batPresent && isCharging) {
-        const wPart = nowW > 0.2 ? `+${nowW.toFixed(1)}W` : 'AC';
+        const wPart = nowW > 0.2
+            ? (chargerStr ? `+${nowW.toFixed(1)}/${chargerStr}` : `+${nowW.toFixed(1)}W`)
+            : (chargerStr ? `AC ${chargerStr}` : 'AC');
         barText = etaStr ? `${wPart} · ${etaStr}` : wPart;
         tint = 'lapmode-label-charging';
     } else if (batPresent && isDischarging) {
@@ -134,15 +138,17 @@ export function computePanelDisplay(st) {
 
     let batLine = '';
     if (batPresent && isCharging) {
+        const chgTxt = chargerStr ? `/${chargerStr}` : 'W';
         const etaTxt = etaStr ? ` · ~${etaStr} to full` : '';
-        batLine = `Charging ${batPct}% · +${nowW.toFixed(1)}W${etaTxt}`;
+        batLine = `Charging ${batPct}% · +${nowW.toFixed(1)}${chgTxt}${etaTxt}`;
     } else if (batPresent && isDischarging) {
         const avgTxt = avg5W > 0.2 ? ` (${avg5W.toFixed(1)}W avg)` : '';
         const etaTxt = etaStr ? ` · ~${etaStr} left` : '';
         batLine = `Battery ${batPct}% · ${nowW.toFixed(1)}W${avgTxt}${etaTxt}`;
     } else if (batPresent) {
+        const chgTxt = chargerStr ? ` · ${chargerStr}` : '';
         const pkgTxt = pkgW > 0.1 ? ` · CPU Pkg ${pkgW.toFixed(1)}W` : '';
-        batLine = `${batStatus} ${batPct}%${pkgTxt}`;
+        batLine = `${batStatus} ${batPct}%${chgTxt}${pkgTxt}`;
     } else {
         batLine = `AC Power · CPU Pkg ${pkgW.toFixed(1)}W`;
     }

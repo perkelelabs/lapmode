@@ -1397,6 +1397,165 @@ pub fn read_battery_sample() -> BatterySample {
     }
 }
 
+const MIN_PLAUSIBLE_CHARGER_MW: u64 = 1_000;
+const MAX_PLAUSIBLE_CHARGER_MW: u64 = 300_000;
+
+/// Parse a sysfs integer attribute with an optional case-insensitive trailing unit (e.g. `mV`, `mA`, `mW`).
+pub fn parse_sysfs_milli_value(raw: &str, unit: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let num_part = if !unit.is_empty() && trimmed.len() >= unit.len() {
+        let split_at = trimmed.len() - unit.len();
+        if trimmed.is_char_boundary(split_at) && trimmed[split_at..].eq_ignore_ascii_case(unit) {
+            trimmed[..split_at].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    num_part.parse::<u64>().ok()
+}
+
+/// Compute negotiated/live USB charger power in milliwatts from `power_supply` microvolt/microamp/microwatt fields.
+pub fn parse_usb_psy_power_mw(
+    online: bool,
+    voltage_now_uv: Option<u64>,
+    current_now_ua: Option<u64>,
+    power_now_uw: Option<u64>,
+) -> Option<u64> {
+    if !online {
+        return None;
+    }
+    let mw = match (voltage_now_uv, current_now_ua) {
+        (Some(v_uv), Some(i_ua)) if v_uv > 0 && i_ua > 0 => {
+            ((v_uv as u128 * i_ua as u128) / 1_000_000_000) as u64
+        }
+        _ => match power_now_uw {
+            Some(p_uw) if p_uw > 0 => p_uw / 1_000,
+            _ => return None,
+        },
+    };
+    (MIN_PLAUSIBLE_CHARGER_MW..=MAX_PLAUSIBLE_CHARGER_MW)
+        .contains(&mw)
+        .then_some(mw)
+}
+
+/// Compute a single USB PD Source Capability PDO's power in milliwatts.
+pub fn parse_pdo_power_mw(
+    voltage_mv: Option<u64>,
+    max_current_ma: Option<u64>,
+    max_power_mw: Option<u64>,
+) -> Option<u64> {
+    if let Some(p_mw) = max_power_mw
+        && (MIN_PLAUSIBLE_CHARGER_MW..=MAX_PLAUSIBLE_CHARGER_MW).contains(&p_mw)
+    {
+        return Some(p_mw);
+    }
+    let (Some(v_mv), Some(i_ma)) = (voltage_mv, max_current_ma) else {
+        return None;
+    };
+    if v_mv == 0 || i_ma == 0 {
+        return None;
+    }
+    let mw = ((v_mv as u128 * i_ma as u128) / 1_000) as u64;
+    (MIN_PLAUSIBLE_CHARGER_MW..=MAX_PLAUSIBLE_CHARGER_MW)
+        .contains(&mw)
+        .then_some(mw)
+}
+
+fn read_sysfs_milli(path: &Path, unit: &str) -> Option<u64> {
+    let raw = fs::read_to_string(path).ok()?;
+    parse_sysfs_milli_value(&raw, unit)
+}
+
+/// Read the connected charger's rated or negotiated wattage in milliwatts without polling the EC.
+pub fn read_charger_max_mw() -> Option<u64> {
+    let mut best_mw: Option<u64> = None;
+
+    // Source 1: Online USB power_supply entries (zero EC GPEs; kernel-cached UCSI/PD contract).
+    if let Ok(entries) = fs::read_dir("/sys/class/power_supply") {
+        for entry in entries.flatten() {
+            let base = entry.path();
+            let kind = fs::read_to_string(base.join("type"))
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !kind.starts_with("usb") {
+                continue;
+            }
+            let online = fs::read_to_string(base.join("online"))
+                .map(|s| s.trim() == "1")
+                .unwrap_or(false);
+            if !online {
+                continue;
+            }
+            let v_uv = read_sysfs_milli(&base.join("voltage_now"), "");
+            let i_ua = read_sysfs_milli(&base.join("current_now"), "");
+            let p_uw = read_sysfs_milli(&base.join("power_now"), "");
+            if let Some(mw) = parse_usb_psy_power_mw(online, v_uv, i_ua, p_uw) {
+                best_mw = Some(best_mw.map_or(mw, |prev| prev.max(mw)));
+            }
+        }
+    }
+    if best_mw.is_some() {
+        return best_mw;
+    }
+
+    // Source 2: USB PD partner source-capabilities PDOs under /sys/class/typec/*-partner.
+    if let Ok(entries) = fs::read_dir("/sys/class/typec") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(|n| n.ends_with("-partner")) {
+                continue;
+            }
+            let caps_dir = entry
+                .path()
+                .join("usb_power_delivery/source-capabilities");
+            let Ok(pdos) = fs::read_dir(&caps_dir) else {
+                continue;
+            };
+            for pdo in pdos.flatten() {
+                let pbase = pdo.path();
+                if !pbase.is_dir() {
+                    continue;
+                }
+                let max_power_mw = read_sysfs_milli(&pbase.join("maximum_power"), "mW");
+                let voltage_mv = read_sysfs_milli(&pbase.join("voltage"), "mV")
+                    .or_else(|| read_sysfs_milli(&pbase.join("maximum_voltage"), "mV"));
+                let max_current_ma = read_sysfs_milli(&pbase.join("maximum_current"), "mA");
+                if let Some(mw) = parse_pdo_power_mw(voltage_mv, max_current_ma, max_power_mw) {
+                    best_mw = Some(best_mw.map_or(mw, |prev| prev.max(mw)));
+                }
+            }
+        }
+    }
+    if best_mw.is_some() {
+        return best_mw;
+    }
+
+    // Source 3: Intel DPTF platform power driver adapter_rating_mw (when bound).
+    for drv_dir in [
+        "/sys/bus/acpi/drivers/dptf_power",
+        "/sys/bus/platform/drivers/dptf_power",
+    ] {
+        let Ok(entries) = fs::read_dir(drv_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let rating_path = entry.path().join("adapter_rating_mw");
+            if let Some(mw) = read_sysfs_milli(&rating_path, "mW")
+                && (MIN_PLAUSIBLE_CHARGER_MW..=MAX_PLAUSIBLE_CHARGER_MW).contains(&mw)
+            {
+                best_mw = Some(best_mw.map_or(mw, |prev| prev.max(mw)));
+            }
+        }
+    }
+
+    best_mw
+}
+
 /// Read Intel/AMD RAPL energy counters from `/sys/class/powercap/intel-rapl:0*`.
 pub fn read_rapl_sample() -> RaplSample {
     let mut sample = RaplSample::default();
@@ -3321,5 +3480,63 @@ B: SW=140
 ";
         let pids = parse_drm_debugfs_clients(sample);
         assert_eq!(pids, [4872, 76592, 76336].into_iter().collect());
+    }
+
+    #[test]
+    fn parses_sysfs_milli_values_with_optional_units() {
+        assert_eq!(parse_sysfs_milli_value("20000mV\n", "mV"), Some(20_000));
+        assert_eq!(parse_sysfs_milli_value("3250mA", "mA"), Some(3_250));
+        assert_eq!(parse_sysfs_milli_value("65000mW", "mW"), Some(65_000));
+        assert_eq!(parse_sysfs_milli_value(" 65000 \n", "mW"), Some(65_000));
+        assert_eq!(parse_sysfs_milli_value("20000mv", "mV"), Some(20_000));
+        assert_eq!(parse_sysfs_milli_value("", "mV"), None);
+        assert_eq!(parse_sysfs_milli_value("mV", "mV"), None);
+        assert_eq!(parse_sysfs_milli_value("N/A", "mV"), None);
+    }
+
+    #[test]
+    fn parses_usb_psy_power_mw_and_rejects_zeros_or_outliers() {
+        assert_eq!(
+            parse_usb_psy_power_mw(true, Some(20_000_000), Some(3_250_000), None),
+            Some(65_000)
+        );
+        assert_eq!(
+            parse_usb_psy_power_mw(false, Some(20_000_000), Some(3_250_000), None),
+            None
+        );
+        assert_eq!(
+            parse_usb_psy_power_mw(true, Some(0), Some(0), Some(0)),
+            None
+        );
+        assert_eq!(
+            parse_usb_psy_power_mw(true, Some(0), Some(0), Some(65_000_000)),
+            Some(65_000)
+        );
+        assert_eq!(
+            parse_usb_psy_power_mw(true, None, None, Some(500_000)),
+            None
+        );
+        assert_eq!(
+            parse_usb_psy_power_mw(true, None, None, Some(350_000_000)),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_pdo_power_mw_for_fixed_and_battery_pdos() {
+        assert_eq!(
+            parse_pdo_power_mw(Some(20_000), Some(3_250), None),
+            Some(65_000)
+        );
+        assert_eq!(
+            parse_pdo_power_mw(Some(20_000), None, Some(65_000)),
+            Some(65_000)
+        );
+        assert_eq!(parse_pdo_power_mw(Some(0), Some(3_250), None), None);
+        assert_eq!(parse_pdo_power_mw(Some(20_000), Some(0), None), None);
+        assert_eq!(
+            parse_pdo_power_mw(Some(50_000), Some(10_000), None),
+            None
+        );
     }
 }
