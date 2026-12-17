@@ -1543,23 +1543,12 @@ pub fn is_audio_playing() -> bool {
     false
 }
 
-/// Return `/dev/pts/<minor>` numbers that received keyboard input (`atime`) within `max_age_secs`.
-/// Only returns the most recently typed-in PTY (plus any tied within 1 second) so background tabs
-/// that only emit output (`mtime`) are excluded.
-pub fn scan_recently_typed_ptys(
-    max_age_secs: u64,
-    allowed_minors: Option<&HashSet<u32>>,
-) -> HashSet<u32> {
-    let mut out = HashSet::new();
-    let Ok(now_dur) = SystemTime::now().duration_since(UNIX_EPOCH) else {
-        return out;
-    };
-    let now_sec = now_dur.as_secs() as i64;
+/// Scan `/dev/pts/<minor>` devices and return `(minor, atime_secs)` pairs.
+pub fn scan_pty_atimes(allowed_minors: Option<&HashSet<u32>>) -> Vec<(u32, i64)> {
     let Ok(entries) = fs::read_dir("/dev/pts") else {
-        return out;
+        return Vec::new();
     };
-
-    let mut recent: Vec<(u32, i64)> = Vec::new();
+    let mut out = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -1574,21 +1563,47 @@ pub fn scan_recently_typed_ptys(
         let Ok(meta) = fs::metadata(entry.path()) else {
             continue;
         };
-        let atime = meta.atime();
-        if now_sec - atime <= max_age_secs as i64 {
-            recent.push((minor, atime));
-        }
-    }
-
-    if let Some(max_atime) = recent.iter().map(|(_, a)| *a).max() {
-        for (minor, atime) in recent {
-            // Keep the most recently typed PTY (and any within 2s in case user just switched tabs)
-            if max_atime - atime <= 2 {
-                out.insert(minor);
-            }
-        }
+        out.push((minor, meta.atime()));
     }
     out
+}
+
+/// Resolve active terminal PTY minors using recent keyboard input (`atime`) with sticky
+/// retention of `previous` while a terminal window stays focused.
+pub fn resolve_active_pty_minors(
+    previous: &HashSet<u32>,
+    eligible: &HashSet<u32>,
+) -> HashSet<u32> {
+    let Ok(now_dur) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return previous.intersection(eligible).copied().collect();
+    };
+    let now_sec = now_dur.as_secs() as i64;
+    let atimes = scan_pty_atimes(Some(eligible));
+    crate::policy::select_active_pty_minors(
+        &atimes,
+        now_sec,
+        crate::policy::ACTIVE_PTY_RECENT_SECS,
+        previous,
+        eligible,
+    )
+}
+
+/// Return `/dev/pts/<minor>` numbers that received keyboard input (`atime`) within `max_age_secs`.
+/// Only returns the most recently typed-in PTY (plus any tied within 2 seconds) so background tabs
+/// that only emit output (`mtime`) are excluded.
+#[allow(dead_code)]
+pub fn scan_recently_typed_ptys(
+    max_age_secs: u64,
+    allowed_minors: Option<&HashSet<u32>>,
+) -> HashSet<u32> {
+    let Ok(now_dur) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return HashSet::new();
+    };
+    let now_sec = now_dur.as_secs() as i64;
+    let atimes = scan_pty_atimes(allowed_minors);
+    let eligible: HashSet<u32> = atimes.iter().map(|&(m, _)| m).collect();
+    let empty = HashSet::new();
+    crate::policy::select_active_pty_minors(&atimes, now_sec, max_age_secs, &empty, &eligible)
 }
 /// ticks only read `/proc/<pid>/stat` and skip `readlink(exe)` + `read(cgroup)`.
 #[derive(Debug, Default)]

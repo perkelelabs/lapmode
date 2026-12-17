@@ -605,7 +605,8 @@ fn run_status(config_path: &str) {
         }
         if policy::is_focused_terminal(&ov) && ov.is_focus_boost_active() {
             let eligible = policy::eligible_terminal_pty_minors(&procs);
-            ov.active_pty_minors = linux::scan_recently_typed_ptys(12, Some(&eligible));
+            let empty = std::collections::HashSet::new();
+            ov.active_pty_minors = linux::resolve_active_pty_minors(&empty, &eligible);
         }
     }
     ov.drm_client_pids = linux::scan_drm_client_pids(&procs);
@@ -949,7 +950,8 @@ fn run_check(config_path: &str) {
             }
             if policy::is_focused_terminal(&ov) {
                 let eligible = policy::eligible_terminal_pty_minors(&procs);
-                ov.active_pty_minors = linux::scan_recently_typed_ptys(12, Some(&eligible));
+                let empty = std::collections::HashSet::new();
+                ov.active_pty_minors = linux::resolve_active_pty_minors(&empty, &eligible);
             }
         }
     } else {
@@ -2034,7 +2036,8 @@ fn reconcile_once(
     // When a terminal window is focused AND active (not demoted on idle), refresh recently-typed PTYs.
     if policy::is_focused_terminal(overlays) && overlays.is_focus_boost_active() {
         let eligible = policy::eligible_terminal_pty_minors(&procs);
-        overlays.active_pty_minors = linux::scan_recently_typed_ptys(12, Some(&eligible));
+        overlays.active_pty_minors =
+            linux::resolve_active_pty_minors(&overlays.active_pty_minors, &eligible);
     } else if !overlays.active_pty_minors.is_empty() {
         overlays.active_pty_minors.clear();
     }

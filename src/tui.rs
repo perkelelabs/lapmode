@@ -677,7 +677,8 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
             }
             if crate::policy::is_focused_terminal(&ov) && ov.is_focus_boost_active() {
                 let eligible = crate::policy::eligible_terminal_pty_minors(&procs);
-                ov.active_pty_minors = linux::scan_recently_typed_ptys(12, Some(&eligible));
+                let empty = std::collections::HashSet::new();
+                ov.active_pty_minors = linux::resolve_active_pty_minors(&empty, &eligible);
             }
         }
         let classes = classify_processes(&procs, cfg, &ov);

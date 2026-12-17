@@ -945,6 +945,43 @@ pub fn is_eligible_terminal_pty(
     true
 }
 
+pub const ACTIVE_PTY_RECENT_SECS: u64 = 300;
+pub const ACTIVE_PTY_TIE_WINDOW_SECS: i64 = 2;
+
+/// Select active terminal PTY minor numbers from `/dev/pts` `atime` samples.
+///
+/// Picks the most recently typed eligible PTY (plus ties within `ACTIVE_PTY_TIE_WINDOW_SECS`)
+/// within `max_age_secs`. If no eligible PTY was typed recently (for example while the user is
+/// reading output in a focused terminal for more than `max_age_secs`), keeps `previous`
+/// intersected with `eligible` so an active foreground terminal stays boosted until focus changes
+/// or the PTY closes.
+pub fn select_active_pty_minors(
+    pty_atimes: &[(u32, i64)],
+    now_sec: i64,
+    max_age_secs: u64,
+    previous: &HashSet<u32>,
+    eligible: &HashSet<u32>,
+) -> HashSet<u32> {
+    let max_age = i64::try_from(max_age_secs).unwrap_or(i64::MAX);
+    let mut recent: Vec<(u32, i64)> = Vec::new();
+    for &(minor, atime) in pty_atimes {
+        if eligible.contains(&minor) && now_sec.saturating_sub(atime) <= max_age {
+            recent.push((minor, atime));
+        }
+    }
+
+    if let Some(max_atime) = recent.iter().map(|(_, a)| *a).max() {
+        return recent
+            .into_iter()
+            .filter_map(|(minor, atime)| {
+                (max_atime.saturating_sub(atime) <= ACTIVE_PTY_TIE_WINDOW_SECS).then_some(minor)
+            })
+            .collect();
+    }
+
+    previous.intersection(eligible).copied().collect()
+}
+
 /// Collect PTY minor numbers belonging to eligible terminal foreground process groups.
 pub fn eligible_terminal_pty_minors(procs: &[ProcessSnapshot]) -> HashSet<u32> {
     let by_pid: HashMap<i32, &ProcessSnapshot> = procs.iter().map(|p| (p.pid, p)).collect();
@@ -5461,6 +5498,58 @@ mod tests {
         let live: HashSet<i32> = [10, 30].into_iter().collect();
         ov.prune(Instant::now(), &live);
         assert_eq!(ov.drm_client_pids, [10, 30].into_iter().collect());
+    }
+
+    #[test]
+    fn select_active_pty_minors_picks_latest_and_stays_sticky_past_timeout() {
+        let now = 10_000;
+        let eligible: HashSet<u32> = [11, 12, 13].into_iter().collect();
+        let prev = HashSet::new();
+
+        // Picks only the most recently typed eligible PTY (ignores older tabs and ineligible sub-PTYs).
+        let atimes = vec![(11, now - 80), (12, now - 13), (13, now - 250), (99, now - 1)];
+        let picked = select_active_pty_minors(&atimes, now, ACTIVE_PTY_RECENT_SECS, &prev, &eligible);
+        assert_eq!(picked, [12].into_iter().collect());
+
+        // Stays active after 13s, 60s, and 299s without typing.
+        for age in [13, 60, 299] {
+            let atimes = vec![(11, now - 400), (12, now - age)];
+            let active =
+                select_active_pty_minors(&atimes, now, ACTIVE_PTY_RECENT_SECS, &prev, &eligible);
+            assert_eq!(active, [12].into_iter().collect(), "failed at age={age}");
+        }
+
+        // Switches immediately when another eligible tab receives newer input.
+        let switched = select_active_pty_minors(
+            &[(11, now - 2), (12, now - 60)],
+            now,
+            ACTIVE_PTY_RECENT_SECS,
+            &[12].into_iter().collect(),
+            &eligible,
+        );
+        assert_eq!(switched, [11].into_iter().collect());
+
+        // Retains previous active PTY past max_age_secs while focused, dropping exited PTYs not in eligible.
+        let stale_atimes = vec![(11, now - 900), (12, now - 600)];
+        let prev_with_exited: HashSet<u32> = [12, 42].into_iter().collect();
+        let retained = select_active_pty_minors(
+            &stale_atimes,
+            now,
+            ACTIVE_PTY_RECENT_SECS,
+            &prev_with_exited,
+            &eligible,
+        );
+        assert_eq!(retained, [12].into_iter().collect());
+
+        // Without previous selection and only stale PTYs, returns empty.
+        let empty = select_active_pty_minors(
+            &stale_atimes,
+            now,
+            ACTIVE_PTY_RECENT_SECS,
+            &HashSet::new(),
+            &eligible,
+        );
+        assert!(empty.is_empty());
     }
 }
 
