@@ -1702,6 +1702,38 @@ fn handle_client(
             reconcile_once(cfg, overlays, topo, ctx, false);
             let _ = writeln!(stream, "OK");
         }
+        "ACTIVATE" => {
+            let raw_pid = parts
+                .get(1)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            let pid = if raw_pid > 2 && linux::peer_owns_pid(peer.uid, raw_pid) {
+                Some(raw_pid)
+            } else {
+                None
+            };
+            let mut tokens = Vec::new();
+            for raw_tok in parts.iter().skip(2).take(8) {
+                if let Ok(norm) = normalize_vip_pattern(raw_tok) {
+                    tokens.push(norm);
+                }
+            }
+            let target = FocusTarget { pid, tokens };
+            let peer_vt =
+                linux::resolve_peer_vt(peer.pid, peer.uid).or_else(|| overlays.active_vt.clone());
+            let from_background_vt =
+                peer_vt.is_some() && overlays.active_vt.is_some() && peer_vt != overlays.active_vt;
+            if !from_background_vt {
+                overlays.set_activation_boost(
+                    target,
+                    now,
+                    Duration::from_secs(policy::ACTIVATION_BOOST_SECS),
+                );
+                input_monitor.note_external_activity(now);
+                reconcile_once(cfg, overlays, topo, ctx, false);
+            }
+            let _ = writeln!(stream, "OK");
+        }
         "BOOST_PID" => {
             let Some(pid) = parts.get(1).and_then(|s| s.parse::<i32>().ok()) else {
                 let _ = writeln!(stream, "ERR bad_pid");

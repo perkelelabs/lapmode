@@ -72,6 +72,46 @@ function collectFocusTokens(win) {
     return Array.from(tokens);
 }
 
+function addIdTokens(tokens, rawId) {
+    if (!rawId || typeof rawId !== 'string')
+        return;
+    const stripped = rawId.replace(/\.desktop$/i, '');
+    const cleanId = sanitizeToken(stripped);
+    if (cleanId)
+        tokens.add(cleanId);
+    const parts = stripped.split('.');
+    const last = sanitizeToken(parts[parts.length - 1]);
+    if (last && last.length >= 3 && last !== 'desktop' && last !== 'app')
+        tokens.add(last);
+}
+
+function collectAppTokens(app, extraIds = []) {
+    const tokens = new Set();
+    let pid = 0;
+
+    if (app) {
+        try {
+            addIdTokens(tokens, app.get_id?.());
+            const wins = app.get_windows?.();
+            if (Array.isArray(wins) && wins.length > 0) {
+                const win = wins[0];
+                const rawPid = typeof win?.get_pid === 'function' ? win.get_pid() : 0;
+                if (Number.isInteger(rawPid) && rawPid > 2)
+                    pid = rawPid;
+                for (const tok of collectFocusTokens(win))
+                    tokens.add(tok);
+            }
+        } catch (_err) {
+            // Best-effort token extraction from Shell.App
+        }
+    }
+
+    for (const id of extraIds)
+        addIdTokens(tokens, id);
+
+    return {pid, tokens: Array.from(tokens)};
+}
+
 function sendCommandAsync(payload, cancellable, callback = null) {
     const address = Gio.UnixSocketAddress.new(SOCKET_PATH);
     const client = new Gio.SocketClient();
@@ -1095,6 +1135,11 @@ export class LapmodeRuntime {
         this._idleWatchId = 0;
         this._activeWatchId = 0;
         this._runRetryTimerId = 0;
+        this._messageTraySignals = [];
+        this._notifSources = new Map();
+        this._notifs = new Map();
+        this._appSystem = null;
+        this._appStateSignalId = 0;
 
         this._indicator = new LapmodePanelIndicator(this._cancellable);
         Main.panel.addToStatusArea(this._uuid, this._indicator.button, 1, 'right');
@@ -1103,6 +1148,9 @@ export class LapmodeRuntime {
             this._isIdle = false;
             this._reportFocus(false);
         });
+
+        this._hookNotifications();
+        this._hookAppLaunch();
 
         try {
             this._idleMonitor = global.backend.get_core_idle_monitor();
@@ -1220,7 +1268,202 @@ export class LapmodeRuntime {
             global.display.disconnect(this._focusSignalId);
             this._focusSignalId = null;
         }
+        this._unhookNotifications();
+        this._unhookAppLaunch();
         this._lastPayload = null;
+    }
+
+    _hookNotifications() {
+        try {
+            if (!Main.messageTray)
+                return;
+            this._messageTraySignals.push(
+                Main.messageTray.connect('source-added', (_tray, source) => {
+                    this._trackNotificationSource(source);
+                }),
+                Main.messageTray.connect('source-removed', (_tray, source) => {
+                    this._untrackNotificationSource(source);
+                })
+            );
+            for (const source of Main.messageTray.getSources?.() || [])
+                this._trackNotificationSource(source);
+        } catch (_err) {
+            // Defensive: GNOME Shell messageTray internals may vary
+        }
+    }
+
+    _unhookNotifications() {
+        for (const id of this._messageTraySignals || []) {
+            try {
+                Main.messageTray?.disconnect(id);
+            } catch (_err) {
+                // Ignore disconnect errors on teardown
+            }
+        }
+        this._messageTraySignals = [];
+
+        if (this._notifs) {
+            for (const [notif, ids] of this._notifs.entries()) {
+                for (const id of ids) {
+                    try {
+                        notif.disconnect(id);
+                    } catch (_err) {
+                        // Ignore already-disposed notifications
+                    }
+                }
+            }
+            this._notifs.clear();
+        }
+
+        if (this._notifSources) {
+            for (const [source, ids] of this._notifSources.entries()) {
+                for (const id of ids) {
+                    try {
+                        source.disconnect(id);
+                    } catch (_err) {
+                        // Ignore already-destroyed sources
+                    }
+                }
+            }
+            this._notifSources.clear();
+        }
+    }
+
+    _trackNotificationSource(source) {
+        if (!source || this._notifSources.has(source))
+            return;
+        try {
+            const ids = [
+                source.connect('notification-added', (_src, notif) => {
+                    this._trackNotification(source, notif);
+                }),
+                source.connect('destroy', () => {
+                    this._untrackNotificationSource(source);
+                }),
+            ];
+            this._notifSources.set(source, ids);
+            for (const notif of source.notifications || [])
+                this._trackNotification(source, notif);
+        } catch (_err) {
+            // Ignore transient source errors
+        }
+    }
+
+    _untrackNotificationSource(source) {
+        const ids = this._notifSources?.get(source);
+        if (!ids)
+            return;
+        this._notifSources.delete(source);
+        for (const id of ids) {
+            try {
+                source.disconnect(id);
+            } catch (_err) {
+                // Ignore disconnect errors on teardown
+            }
+        }
+    }
+
+    _trackNotification(source, notif) {
+        if (!notif || this._notifs.has(notif))
+            return;
+        try {
+            const ids = [
+                notif.connect('activated', () => {
+                    this._isIdle = false;
+                    this._reportActivationForSource(source);
+                }),
+                notif.connect('destroy', () => {
+                    this._untrackNotification(notif);
+                }),
+            ];
+            this._notifs.set(notif, ids);
+        } catch (_err) {
+            // Ignore notification hook errors
+        }
+    }
+
+    _untrackNotification(notif) {
+        const ids = this._notifs?.get(notif);
+        if (!ids)
+            return;
+        this._notifs.delete(notif);
+        for (const id of ids) {
+            try {
+                notif.disconnect(id);
+            } catch (_err) {
+                // Ignore disconnect errors on teardown
+            }
+        }
+    }
+
+    _hookAppLaunch() {
+        try {
+            this._appSystem = Shell.AppSystem.get_default();
+            if (!this._appSystem)
+                return;
+            this._appStateSignalId = this._appSystem.connect('app-state-changed', (_sys, app) => {
+                try {
+                    if (app?.get_state?.() === Shell.AppState.STARTING) {
+                        this._isIdle = false;
+                        this._reportActivationForApp(app);
+                    }
+                } catch (_err) {
+                    // Ignore transient app-state query errors
+                }
+            });
+        } catch (_err) {
+            this._appSystem = null;
+            this._appStateSignalId = 0;
+        }
+    }
+
+    _unhookAppLaunch() {
+        if (this._appSystem && this._appStateSignalId) {
+            try {
+                this._appSystem.disconnect(this._appStateSignalId);
+            } catch (_err) {
+                // Ignore disconnect errors on teardown
+            }
+        }
+        this._appStateSignalId = 0;
+        this._appSystem = null;
+    }
+
+    _reportActivationForSource(source) {
+        if (!this._cancellable || this._cancellable.is_cancelled() || !source)
+            return;
+        try {
+            const appSys = Shell.AppSystem.get_default();
+            const rawAppId = source._appId || source.policy?.id || null;
+            const app = source.app ||
+                source._app ||
+                (rawAppId ? appSys?.lookup_app(`${rawAppId.replace(/\.desktop$/i, '')}.desktop`) : null);
+            const {pid, tokens} = collectAppTokens(app, [
+                source._appId,
+                source.policy?.id,
+                source._appName,
+            ]);
+            if (pid === 0 && tokens.length === 0)
+                return;
+            const payload = `ACTIVATE ${pid}${tokens.length ? ' ' + tokens.join(' ') : ''}`;
+            sendCommandAsync(payload, this._cancellable);
+        } catch (_err) {
+            // Best-effort notification pre-boost
+        }
+    }
+
+    _reportActivationForApp(app) {
+        if (!this._cancellable || this._cancellable.is_cancelled() || !app)
+            return;
+        try {
+            const {pid, tokens} = collectAppTokens(app);
+            if (pid === 0 && tokens.length === 0)
+                return;
+            const payload = `ACTIVATE ${pid}${tokens.length ? ' ' + tokens.join(' ') : ''}`;
+            sendCommandAsync(payload, this._cancellable);
+        } catch (_err) {
+            // Best-effort app launch pre-boost
+        }
     }
 
     _reportFocus(force) {

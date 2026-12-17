@@ -115,6 +115,8 @@ pub struct RuntimeOverlays {
     pub current_focus: Option<FocusTarget>,
     /// Previously focused window kept boosted during the short grace period to avoid thrash.
     pub previous_focus: Option<(FocusTarget, Instant)>,
+    /// App being activated (e.g. notification click or app launch), pre-boosted before its window focuses.
+    pub activation_boost: Option<(FocusTarget, Instant)>,
     /// Active `/dev/pts/<minor>` devices that received keyboard input recently (only populated
     /// while a terminal emulator window has focus).
     pub active_pty_minors: HashSet<u32>,
@@ -343,6 +345,13 @@ impl RuntimeOverlays {
         // Switching windows implies active human interaction
         self.user_input_idle = false;
         self.idle_media_keep = false;
+        if let Some((act, _)) = &self.activation_boost {
+            let same_pid = target.pid.is_some() && target.pid == act.pid;
+            let same_token = target.tokens.iter().any(|t| act.tokens.contains(t));
+            if same_pid || same_token {
+                self.activation_boost = None;
+            }
+        }
         if self.current_focus.as_ref() == Some(&target) {
             return;
         }
@@ -354,6 +363,17 @@ impl RuntimeOverlays {
         if target.pid.is_some() || !target.tokens.is_empty() {
             self.current_focus = Some(target);
         }
+    }
+
+    /// Pre-boost an app being activated (for example from a notification click or launcher)
+    /// so it gets P-core turbo before its window opens or gains focus.
+    pub fn set_activation_boost(&mut self, target: FocusTarget, now: Instant, duration: Duration) {
+        if duration.is_zero() || (target.pid.is_none() && target.tokens.is_empty()) {
+            return;
+        }
+        self.user_input_idle = false;
+        self.idle_media_keep = false;
+        self.activation_boost = Some((target, now + duration));
     }
 
     pub fn set_input_idle(&mut self, idle: bool) {
@@ -466,6 +486,11 @@ impl RuntimeOverlays {
                         set.insert(t.clone());
                     }
                 }
+                if let Some((act, _)) = &self.activation_boost {
+                    for t in &act.tokens {
+                        set.insert(t.clone());
+                    }
+                }
             }
         } else if self.is_focus_boost_active() {
             for f in &cfg.fallback_vip {
@@ -494,6 +519,12 @@ impl RuntimeOverlays {
         }
         if let Some((prev, _)) = &self.previous_focus
             && let Some(pid) = prev.pid
+            && pid > 2
+        {
+            pids.insert(pid);
+        }
+        if let Some((act, _)) = &self.activation_boost
+            && let Some(pid) = act.pid
             && pid > 2
         {
             pids.insert(pid);
@@ -563,17 +594,16 @@ impl RuntimeOverlays {
         }
     }
 
-    /// Next deadline when an ephemeral timer (focus grace or turbo) will expire.
+    /// Next deadline when an ephemeral timer (focus grace, activation boost, or turbo) will expire.
     pub fn next_deadline(&self) -> Option<Instant> {
-        match (
+        [
             self.turbo_until,
             self.previous_focus.as_ref().map(|(_, t)| *t),
-        ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+            self.activation_boost.as_ref().map(|(_, t)| *t),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Prune expired timers and dead PIDs.
@@ -587,6 +617,11 @@ impl RuntimeOverlays {
             && now >= *until
         {
             self.previous_focus = None;
+        }
+        if let Some((_, until)) = &self.activation_boost
+            && now >= *until
+        {
+            self.activation_boost = None;
         }
         self.boosted_pids.retain(|pid| live_pids.contains(pid));
         self.full_lease_pids.retain(|pid| live_pids.contains(pid));
@@ -945,6 +980,7 @@ pub fn is_eligible_terminal_pty(
     true
 }
 
+pub const ACTIVATION_BOOST_SECS: u64 = 8;
 pub const ACTIVE_PTY_RECENT_SECS: u64 = 300;
 pub const ACTIVE_PTY_TIE_WINDOW_SECS: i64 = 2;
 
@@ -5550,6 +5586,90 @@ mod tests {
             &eligible,
         );
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn activation_boost_promotes_background_app_expires_and_clears_on_focus() {
+        let cfg = Config::default();
+        let mut ov = RuntimeOverlays::default();
+        let t0 = Instant::now();
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(100),
+                tokens: vec!["org.mozilla.firefox".into(), "firefox".into()],
+            },
+            t0,
+            Duration::from_secs(3),
+        );
+
+        let slack = mk_proc(
+            200,
+            1,
+            "slack",
+            Some("slack"),
+            "0::/user.slice/user-1000.slice/app.slice/app-flatpak-com.slack.Slack-123.scope",
+        );
+        let firefox = mk_proc(
+            100,
+            1,
+            "firefox",
+            Some("firefox"),
+            "0::/user.slice/user-1000.slice/app.slice/app-gnome-org.mozilla.firefox-1.scope",
+        );
+        let procs = vec![firefox, slack];
+
+        // Initially Slack is background (Other) while Firefox is Vip.
+        let before = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(before[&100], ProcessClass::Vip);
+        assert_eq!(before[&200], ProcessClass::Other);
+
+        // Activating Slack via notification click pre-boosts Slack alongside focused Firefox.
+        ov.set_activation_boost(
+            FocusTarget {
+                pid: None,
+                tokens: vec!["com.slack.slack".into(), "slack".into()],
+            },
+            t0,
+            Duration::from_secs(ACTIVATION_BOOST_SECS),
+        );
+        let boosted = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(boosted[&100], ProcessClass::Vip);
+        assert_eq!(boosted[&200], ProcessClass::Vip);
+        assert_eq!(ov.next_deadline(), Some(t0 + Duration::from_secs(ACTIVATION_BOOST_SECS)));
+
+        // Once Slack gains focus, activation_boost is cleared cleanly.
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(200),
+                tokens: vec!["com.slack.slack".into(), "slack".into()],
+            },
+            t0 + Duration::from_secs(1),
+            Duration::from_secs(3),
+        );
+        assert!(ov.activation_boost.is_none());
+
+        // Otherwise, prune expires activation_boost back to ProcessClass::Other.
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(100),
+                tokens: vec!["org.mozilla.firefox".into(), "firefox".into()],
+            },
+            t0 + Duration::from_secs(2),
+            Duration::from_secs(0),
+        );
+        ov.set_activation_boost(
+            FocusTarget {
+                pid: None,
+                tokens: vec!["com.slack.slack".into(), "slack".into()],
+            },
+            t0 + Duration::from_secs(2),
+            Duration::from_secs(ACTIVATION_BOOST_SECS),
+        );
+        let live: HashSet<i32> = [100, 200].into_iter().collect();
+        ov.prune(t0 + Duration::from_secs(2 + ACTIVATION_BOOST_SECS), &live);
+        assert!(ov.activation_boost.is_none());
+        let after = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(after[&200], ProcessClass::Other);
     }
 }
 
