@@ -198,8 +198,8 @@ pub fn app_group_name(p: &ProcessSnapshot) -> String {
         if low.starts_with("agy") {
             return "agy".to_string();
         }
-        if low.starts_with("kukka") {
-            return "kukka".to_string();
+        if low.starts_with("pytty") {
+            return "pytty".to_string();
         }
         if low.starts_with("1password") {
             return "1password".to_string();
@@ -214,8 +214,8 @@ pub fn app_group_name(p: &ProcessSnapshot) -> String {
     if comm_low.starts_with("agy") {
         return "agy".to_string();
     }
-    if comm_low.starts_with("kukka") {
-        return "kukka".to_string();
+    if comm_low.starts_with("pytty") {
+        return "pytty".to_string();
     }
     comm_low
 }

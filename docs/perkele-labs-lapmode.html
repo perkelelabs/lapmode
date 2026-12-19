@@ -1138,7 +1138,7 @@
   podman (containers)    <span class="t-g">LP-E</span>     0.58W     696.0   19.9%  11m04s (0s/11m04s)
   agy                    <span class="t-r">P+E</span>      0.41W     492.0   14.1%  4m18s (2m50s/1m28s)
   gnome-shell            <span class="t-r">P</span>        0.29W     348.0    9.9%  2m45s (2m45s/0s)
-  kukka                  <span class="t-r">P</span>        0.18W     216.0    6.2%  1m52s (1m52s/0s)
+  pytty                  <span class="t-r">P</span>        0.18W     216.0    6.2%  1m52s (1m52s/0s)
 
 <span class="t-d">Power history (48m, 79% -&gt; 71%, 6.8-11.4 W):</span>
   <span class="t-g">▃▂▃▄▆▅▃▂▂▂▃▄▃▂▂▃▅▇▆▄▃▂▂▂▂▃▃▄▃▂▂▂▃▄▃▂▂▃▃▂▁▂▂▃▄▃▂▂</span></div>
@@ -1229,7 +1229,7 @@
 
       <div class="term-box"><span class="t-g">$</span> <span class="t-w">lapmode status</span>
 <span class="t-d">Active profile :</span> <span class="t-w">balanced</span> (tuned: lapmode-balanced-battery)
-<span class="t-d">Focus tracking :</span> <span class="t-g">active</span> (focused: <span class="t-r">dev.kukka.kukka</span>)
+<span class="t-d">Focus tracking :</span> <span class="t-g">active</span> (focused: <span class="t-r">com.perkelelabs.pytty</span>)
 <span class="t-d">CPU topology   :</span> <span class="t-c">hybrid</span> (P-cores: 0-3, E/LP-E cores: 4-7)
 <span class="t-d">Turbo boost    :</span> <span class="t-g">enabled</span>
 <span class="t-d">Policy target  :</span> <span class="t-r">FG[all, 768..1024, ni -5]</span>  <span class="t-g">BG[e, 0..384, ni +10]</span>
@@ -1242,7 +1242,7 @@
   cpu4..7 [<span class="t-g">E</span>] 1300 / 3400 MHz   epp=<span class="t-g">power</span>
 
 <span class="t-g">$</span> <span class="t-w">lapmode check</span>  <span class="t-d"># focused terminal + active PTY pane</span>
-kukka + kukka-host-agent   <span class="t-r">VIP</span>   0-7   <span class="t-r">768..1024</span>
+pytty + pytty-host-agent   <span class="t-r">VIP</span>   0-7   <span class="t-r">768..1024</span>
 agy (active typed PTY)     <span class="t-r">VIP</span>   0-7   <span class="t-r">768..1024</span>
 btop / ping / 25x zsh      <span class="t-g">BG</span>    <span class="t-g">4-7</span>   <span class="t-g">0..384</span>
 podman / rustc / zig       <span class="t-g">BG</span>    <span class="t-g">4-7</span>   <span class="t-g">0..384</span>

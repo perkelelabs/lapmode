@@ -741,8 +741,8 @@ pub fn is_focused_terminal(overlays: &RuntimeOverlays) -> bool {
         return false;
     }
     const TERMINAL_TOKENS: &[&str] = &[
-        "kukka",
-        "dev.kukka.kukka",
+        "pytty",
+        "com.perkelelabs.pytty",
         "ghostty",
         "com.mitchellh.ghostty",
         "alacritty",
@@ -902,9 +902,9 @@ impl LaunchSettleSchedule {
 
 fn is_terminal_emulator(p: &ProcessSnapshot) -> bool {
     const TERMINALS: &[&str] = &[
-        "kukka",
-        "kukka-host-agent",
-        "kukka-host-agen",
+        "pytty",
+        "pytty-host-agent",
+        "pytty-host-agen",
         "ghostty",
         "alacritty",
         "kitty",
@@ -1036,7 +1036,7 @@ pub fn eligible_terminal_pty_minors(procs: &[ProcessSnapshot]) -> HashSet<u32> {
 }
 
 fn is_focused_terminal_helper(p: &ProcessSnapshot, patterns: &[String]) -> bool {
-    // Match helper daemons like `kukka-host-agent` when `kukka` is focused.
+    // Match helper daemons like `pytty-host-agent` when `pytty` is focused.
     let exe = p.exe_name.as_deref().map(|s| s.to_ascii_lowercase());
     let comm = p.comm.to_ascii_lowercase();
     patterns.iter().any(|pat| {
@@ -1147,7 +1147,7 @@ pub fn classify_processes(
             continue;
         }
 
-        // Boost focused terminal host-helper daemons (e.g. `kukka-host-agent --ptyd` and
+        // Boost focused terminal host-helper daemons (e.g. `pytty-host-agent --ptyd` and
         // `--scope-exec` in `*-spawn-*.scope`) without propagating VIP to existing background
         // child shells, while still excluding containers.
         if terminal_focused
@@ -1267,7 +1267,7 @@ fn matches_vip(p: &ProcessSnapshot, patterns: &[String]) -> bool {
         return true;
     }
     // Match only against the leaf cgroup unit (e.g. `app-flatpak-com.slack.Slack-123.scope`),
-    // NOT parent slices like `app-dev.kukka.Kukka.slice`, so spawned child scopes never inherit VIP.
+    // NOT parent slices like `app-com.perkelelabs.PyTTY.slice`, so spawned child scopes never inherit VIP.
     let leaf = leaf_cgroup_unit(&p.cgroup).to_ascii_lowercase();
     patterns
         .iter()
@@ -2172,7 +2172,7 @@ mod tests {
         ov.set_focus(
             FocusTarget {
                 pid: Some(1267230),
-                tokens: vec!["dev.kukka.kukka".into(), "kukka".into()],
+                tokens: vec!["com.perkelelabs.pytty".into(), "pytty".into()],
             },
             Instant::now(),
             Duration::from_secs(3),
@@ -2189,7 +2189,7 @@ mod tests {
             1058542,
             "agy",
             Some("agy"),
-            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-active.scope",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-active.scope",
         );
         active_agy.tty_nr = pts21;
         active_agy.pgrp = 1058637;
@@ -2200,7 +2200,7 @@ mod tests {
             372127,
             "btop",
             Some("btop"),
-            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-dde8c4cc.scope",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-dde8c4cc.scope",
         );
         inactive_btop.tty_nr = pts6;
         inactive_btop.pgrp = 984252;
@@ -2210,15 +2210,15 @@ mod tests {
             mk_proc(
                 1267230,
                 1,
-                "kukka",
-                Some("kukka"),
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-dev.kukka.Kukka-2545999762.scope",
+                "pytty",
+                Some("pytty"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.perkelelabs.PyTTY-2545999762.scope",
             ),
             mk_proc(
                 1267253,
                 1,
-                "kukka-host-agen",
-                Some("kukka-host-agent"),
+                "pytty-host-agen",
+                Some("pytty-host-agent"),
                 "0::/user.slice/user-1000.slice/user@1000.service/app.slice/flatpak-session-helper.service",
             ),
             active_agy,
@@ -2228,14 +2228,14 @@ mod tests {
                 385405,
                 "ping",
                 Some("ping"),
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-8426ac4a.scope",
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-8426ac4a.scope",
             ),
             mk_proc(
                 1294291,
                 1294013,
                 "podman",
                 Some("podman"),
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-c4b0d759.scope",
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-c4b0d759.scope",
             ),
             mk_proc(
                 1300271,
@@ -2249,13 +2249,13 @@ mod tests {
                 1267230,
                 "zsh",
                 Some("zsh"),
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-dev.kukka.Kukka-2545999762.scope",
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.perkelelabs.PyTTY-2545999762.scope",
             ),
         ];
 
         let map = classify_processes(&procs, &cfg, &ov);
-        assert_eq!(map[&1267230], ProcessClass::Vip); // kukka UI
-        assert_eq!(map[&1267253], ProcessClass::Vip); // kukka-host-agent PTY bridge
+        assert_eq!(map[&1267230], ProcessClass::Vip); // pytty UI
+        assert_eq!(map[&1267253], ProcessClass::Vip); // pytty-host-agent PTY bridge
         assert_eq!(map[&1058637], ProcessClass::Vip); // active typed-in agy pane!
         assert_eq!(map[&984252], ProcessClass::Other); // inactive btop tab -> LP-E
         assert_eq!(map[&531007], ProcessClass::Other); // ping -> LP-E
@@ -2271,7 +2271,7 @@ mod tests {
         ov.set_focus(
             FocusTarget {
                 pid: Some(4836),
-                tokens: vec!["dev.kukka.kukka".into(), "kukka".into()],
+                tokens: vec!["com.perkelelabs.pytty".into(), "pytty".into()],
             },
             Instant::now(),
             Duration::from_secs(0),
@@ -2281,36 +2281,36 @@ mod tests {
             mk_proc(
                 4836,
                 1,
-                "kukka",
-                Some("kukka"),
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-dev.kukka.Kukka-1143919154.scope",
+                "pytty",
+                Some("pytty"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-com.perkelelabs.PyTTY-1143919154.scope",
             ),
             mk_proc(
                 5341,
                 1442,
                 "exe",
-                Some("kukka-host-agent"),
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-dbf3c409.scope",
+                Some("pytty-host-agent"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-dbf3c409.scope",
             ),
             mk_proc(
                 5446,
                 5341,
                 "zsh",
                 Some("zsh"),
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-11111111.scope",
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-11111111.scope",
             ),
             mk_proc(
                 5500,
                 5341,
                 "podman",
                 Some("podman"),
-                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-22222222.scope",
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-22222222.scope",
             ),
             mk_proc(
                 6000,
                 5999,
-                "kukka-host-agen",
-                Some("kukka-host-agent"),
+                "pytty-host-agen",
+                Some("pytty-host-agent"),
                 "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abc.scope/container",
             ),
         ];
@@ -2322,7 +2322,7 @@ mod tests {
         assert_eq!(map[&5500], ProcessClass::Other);
         assert_eq!(map[&6000], ProcessClass::Other);
 
-        // Moving focus away without grace drops kukka-host-agent --ptyd back to Other.
+        // Moving focus away without grace drops pytty-host-agent --ptyd back to Other.
         ov.set_focus(
             FocusTarget {
                 pid: Some(9000),
@@ -2965,7 +2965,7 @@ mod tests {
         ov.set_focus(
             FocusTarget {
                 pid: Some(100),
-                tokens: vec!["dev.kukka.kukka".into(), "kukka".into()],
+                tokens: vec!["com.perkelelabs.pytty".into(), "pytty".into()],
             },
             Instant::now(),
             Duration::from_secs(3),
@@ -2986,9 +2986,9 @@ mod tests {
                 starttime: 1,
                 num_threads: 4,
                 cpu_ticks: 0,
-                comm: "kukka".into(),
-                exe_name: Some("kukka".into()),
-                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka.scope".into(),
+                comm: "pytty".into(),
+                exe_name: Some("pytty".into()),
+                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-com.perkelelabs.PyTTY.slice/pytty.scope".into(),
                 is_kernel_thread: false,
             },
             // Session #1 wrapped with `lapmode -- myagent` on active pts/1
@@ -3003,7 +3003,7 @@ mod tests {
                 cpu_ticks: 0,
                 comm: "lapmode".into(),
                 exe_name: Some("lapmode".into()),
-                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-1.scope".into(),
+                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-1.scope".into(),
                 is_kernel_thread: false,
             },
             ProcessSnapshot {
@@ -3017,7 +3017,7 @@ mod tests {
                 cpu_ticks: 0,
                 comm: "myagent".into(),
                 exe_name: Some("myagent".into()),
-                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-1.scope".into(),
+                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-1.scope".into(),
                 is_kernel_thread: false,
             },
             ProcessSnapshot {
@@ -3031,7 +3031,7 @@ mod tests {
                 cpu_ticks: 0,
                 comm: "rustc".into(),
                 exe_name: Some("rustc".into()),
-                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-1.scope".into(),
+                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-1.scope".into(),
                 is_kernel_thread: false,
             },
             // Sibling session #2 (NOT wrapped with `lapmode --`) on inactive pts/2
@@ -3046,7 +3046,7 @@ mod tests {
                 cpu_ticks: 0,
                 comm: "myagent".into(),
                 exe_name: Some("myagent".into()),
-                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-2.scope".into(),
+                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-2.scope".into(),
                 is_kernel_thread: false,
             },
             ProcessSnapshot {
@@ -3060,7 +3060,7 @@ mod tests {
                 cpu_ticks: 0,
                 comm: "rustc".into(),
                 exe_name: Some("rustc".into()),
-                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-2.scope".into(),
+                cgroup: "0::/user.slice/user-1000.slice/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-2.scope".into(),
                 is_kernel_thread: false,
             },
         ];
@@ -3081,7 +3081,7 @@ mod tests {
         ov.set_focus(
             FocusTarget {
                 pid: Some(10),
-                tokens: vec!["dev.kukka.kukka".into(), "kukka".into()],
+                tokens: vec!["com.perkelelabs.pytty".into(), "pytty".into()],
             },
             Instant::now(),
             Duration::from_secs(3),
@@ -3203,7 +3203,7 @@ mod tests {
         ov.set_focus(
             FocusTarget {
                 pid: Some(10),
-                tokens: vec!["dev.kukka.kukka".into(), "kukka".into()],
+                tokens: vec!["com.perkelelabs.pytty".into(), "pytty".into()],
             },
             Instant::now(),
             Duration::from_secs(3),
@@ -3368,7 +3368,7 @@ mod tests {
                 cpu_ticks: 0,
                 comm: "flatpak".into(),
                 exe_name: Some("flatpak".into()),
-                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-302.scope".into(),
+                cgroup: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-302.scope".into(),
                 is_kernel_thread: false,
             },
             // Fresh localsearch/tracker-miner inside dbus-*.service -> must stay Other!
@@ -3439,10 +3439,10 @@ mod tests {
         ));
 
         assert!(!is_app_launch_cgroup_dir("libpod-abc.scope"));
-        assert!(!is_app_launch_cgroup_dir("kukka-spawn-123.scope"));
+        assert!(!is_app_launch_cgroup_dir("pytty-spawn-123.scope"));
         assert!(!is_app_launch_cgroup_dir("gnome-software.service"));
         assert!(!is_app_launch_cgroup_dir("flatpak-session-helper.service"));
-        assert!(!is_app_launch_cgroup_dir("app-dev.kukka.Kukka.slice"));
+        assert!(!is_app_launch_cgroup_dir("app-com.perkelelabs.PyTTY.slice"));
         assert!(!is_app_launch_cgroup_dir("dbus.socket"));
     }
 
@@ -3635,7 +3635,7 @@ mod tests {
                 Some("firefox"),
                 "0::/user.slice/user-1000.slice/app.slice/app-firefox.scope",
             ),
-            // bareland + kukka + zsh + agy on tty3
+            // bareland + pytty + zsh + agy on tty3
             mk_proc(
                 28951,
                 1,
@@ -3646,8 +3646,8 @@ mod tests {
             mk_proc(
                 29032,
                 28951,
-                "kukka",
-                Some("kukka"),
+                "pytty",
+                Some("pytty"),
                 "0::/user.slice/user-1000.slice/session-302.scope",
             ),
             mk_proc(
@@ -4486,7 +4486,7 @@ mod tests {
         ov.set_focus(
             FocusTarget {
                 pid: Some(100),
-                tokens: vec!["dev.kukka.kukka".into(), "kukka".into()],
+                tokens: vec!["com.perkelelabs.pytty".into(), "pytty".into()],
             },
             Instant::now(),
             Duration::from_secs(3),
@@ -4501,9 +4501,9 @@ mod tests {
         let mut host_agent = mk_proc(
             50,
             1,
-            "kukka-host-agen",
-            Some("kukka-host-agent"),
-            "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-a.scope",
+            "pytty-host-agen",
+            Some("pytty-host-agent"),
+            "0::/user.slice/user-1000.slice/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-a.scope",
         );
         host_agent.tty_nr = 0;
 
@@ -4512,7 +4512,7 @@ mod tests {
             50,
             "zsh",
             Some("zsh"),
-            "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-5.scope",
+            "0::/user.slice/user-1000.slice/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-5.scope",
         );
         direct_zsh.tty_nr = pts5;
         direct_zsh.pgrp = 51;
@@ -4523,7 +4523,7 @@ mod tests {
             51,
             "nvim",
             Some("nvim"),
-            "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-5.scope",
+            "0::/user.slice/user-1000.slice/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-5.scope",
         );
         direct_nvim.tty_nr = pts5;
         direct_nvim.pgrp = 52;
@@ -4535,7 +4535,7 @@ mod tests {
             50,
             "zsh",
             Some("zsh"),
-            "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-6.scope",
+            "0::/user.slice/user-1000.slice/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-6.scope",
         );
         tab_zsh.tty_nr = pts6;
         tab_zsh.pgrp = 60;
@@ -4546,7 +4546,7 @@ mod tests {
             60,
             "agy",
             Some("agy"),
-            "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-6.scope",
+            "0::/user.slice/user-1000.slice/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-6.scope",
         );
         agent.tty_nr = pts6;
         agent.pgrp = 61;
@@ -4557,7 +4557,7 @@ mod tests {
             61,
             "bash",
             Some("bash"),
-            "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-6.scope",
+            "0::/user.slice/user-1000.slice/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-6.scope",
         );
         agent_bash.tty_nr = pts17;
         agent_bash.pgrp = 62;
@@ -4568,7 +4568,7 @@ mod tests {
             62,
             "web3",
             Some("web3"),
-            "0::/user.slice/user-1000.slice/app.slice/app-dev.kukka.Kukka.slice/kukka-spawn-6.scope",
+            "0::/user.slice/user-1000.slice/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-6.scope",
         );
         agent_web3.tty_nr = pts17;
         agent_web3.pgrp = 63;
@@ -4586,16 +4586,16 @@ mod tests {
         kmscon_login.pgrp = 70;
         kmscon_login.tpgid = 70;
 
-        let kukka_ui = mk_proc(
+        let pytty_ui = mk_proc(
             100,
             1,
-            "kukka",
-            Some("kukka"),
-            "0::/user.slice/user-1000.slice/app.slice/app-flatpak-dev.kukka.Kukka-1.scope",
+            "pytty",
+            Some("pytty"),
+            "0::/user.slice/user-1000.slice/app.slice/app-flatpak-com.perkelelabs.PyTTY-1.scope",
         );
 
         let procs = vec![
-            kukka_ui,
+            pytty_ui,
             host_agent,
             direct_zsh,
             direct_nvim,
@@ -5313,7 +5313,7 @@ mod tests {
         ov.set_focus(
             FocusTarget {
                 pid: Some(100),
-                tokens: vec!["kukka".into(), "dev.kukka.kukka".into()],
+                tokens: vec!["pytty".into(), "com.perkelelabs.pytty".into()],
             },
             Instant::now(),
             Duration::from_secs(3),
@@ -5324,9 +5324,9 @@ mod tests {
             mk_proc(
                 100,
                 1,
-                "kukka",
-                Some("kukka"),
-                "0::/user.slice/user-1000.slice/app.slice/app-flatpak-dev.kukka.Kukka-1.scope",
+                "pytty",
+                Some("pytty"),
+                "0::/user.slice/user-1000.slice/app.slice/app-flatpak-com.perkelelabs.PyTTY-1.scope",
             ),
             mk_proc(
                 200,
