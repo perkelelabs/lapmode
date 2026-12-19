@@ -354,6 +354,41 @@ pub fn read_platform_profile_choices() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Parse `/proc/acpi/button/lid/*/state` contents into `Some(true)` for closed,
+/// `Some(false)` for open, or `None` when unrecognized.
+pub fn parse_acpi_lid_state(raw: &str) -> Option<bool> {
+    let val = raw
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("state:").map(str::trim))
+        .unwrap_or_else(|| raw.trim());
+    let lower = val.to_ascii_lowercase();
+    if lower.contains("closed") {
+        Some(true)
+    } else if lower.contains("open") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Returns true if any ACPI lid button reports `closed`. Defaults to `false` on
+/// desktops or systems without `/proc/acpi/button/lid/*/state`.
+pub fn is_lid_closed() -> bool {
+    let Ok(entries) = fs::read_dir("/proc/acpi/button/lid") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let state_path = entry.path().join("state");
+        if let Ok(raw) = fs::read_to_string(state_path)
+            && parse_acpi_lid_state(&raw) == Some(true)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Write `/sys/firmware/acpi/platform_profile` if supported by the kernel and listed in
 /// `platform_profile_choices`. Returns true if the file was modified.
 pub fn write_platform_profile(desired: &str) -> bool {
@@ -3538,5 +3573,15 @@ B: SW=140
             parse_pdo_power_mw(Some(50_000), Some(10_000), None),
             None
         );
+    }
+
+    #[test]
+    fn parses_acpi_lid_state() {
+        assert_eq!(parse_acpi_lid_state("state:      closed\n"), Some(true));
+        assert_eq!(parse_acpi_lid_state("state:      open\n"), Some(false));
+        assert_eq!(parse_acpi_lid_state("state: CLOSED\r\n"), Some(true));
+        assert_eq!(parse_acpi_lid_state("Open"), Some(false));
+        assert_eq!(parse_acpi_lid_state(""), None);
+        assert_eq!(parse_acpi_lid_state("state: unknown\n"), None);
     }
 }

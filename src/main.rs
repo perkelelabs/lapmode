@@ -612,11 +612,19 @@ fn run_status(config_path: &str) {
     ov.drm_client_pids = linux::scan_drm_client_pids(&procs);
 
     let on_ac = linux::is_on_ac_power();
-    let effective_profile = if vt_performance || turbo_secs > 0 || full_leases > 0 {
-        PowerProfile::Performance
-    } else {
-        base_profile
-    };
+    let effective_profile = live_info
+        .as_deref()
+        .and_then(|j| extract_json_string(j, "effective_profile"))
+        .and_then(|s| PowerProfile::parse_any(&s))
+        .unwrap_or_else(|| {
+            if !(linux::is_lid_closed() && !on_ac)
+                && (vt_performance || turbo_secs > 0 || full_leases > 0)
+            {
+                PowerProfile::Performance
+            } else {
+                base_profile
+            }
+        });
     let s = cfg.profile_settings_for(effective_profile, on_ac);
     let idle_quiet = idle_quiet_raw.unwrap_or(
         input_idle && !idle_media_keep && effective_profile != PowerProfile::Performance,
@@ -1158,6 +1166,7 @@ fn run_daemon(config_path: &str) {
             overlays.next_deadline(),
             input_monitor.next_deadline(),
             ctx.orphaned_hold.next_deadline(),
+            ctx.pp_hotkey.next_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -1189,8 +1198,12 @@ fn run_daemon(config_path: &str) {
             watcher.drain_platform_profile();
         }
         let armed_fds = input_monitor.armed_fds();
-        match watcher.wait(timeout_ms, &armed_fds) {
+        let event = watcher.wait(timeout_ms, &armed_fds);
+        let mut is_terminate = false;
+        let is_timeout = matches!(event, WakeEvent::Timeout);
+        match event {
             WakeEvent::TerminateSignal => {
+                is_terminate = true;
                 eprintln!(
                     "lapmode: shutting down, restoring {} modified threads",
                     ctx.state.tracked_count()
@@ -1224,7 +1237,6 @@ fn run_daemon(config_path: &str) {
                 }
                 restore_all(&mut ctx.state, &topo);
                 let _ = fs::remove_file(linux::SOCKET_PATH);
-                break;
             }
             WakeEvent::ReloadSignal => {
                 eprintln!("lapmode: reloading config from {config_path}");
@@ -1293,48 +1305,33 @@ fn run_daemon(config_path: &str) {
                 let now = Instant::now();
                 let cur_pp = linux::read_platform_profile();
                 let on_ac = linux::is_on_ac_power();
-                if overlays.vt_performance_active {
+                let lid_closed = linux::is_lid_closed();
+                if overlays.vt_performance_active || lid_closed {
                     ctx.pp_hotkey
                         .note_ignored_observation(cur_pp.as_deref(), on_ac, now);
                 } else {
                     let (cur_base, _) = linux::read_active_profile();
-                    if let Some(target) = ctx.pp_hotkey.on_platform_profile_event(
+                    let _ = ctx.pp_hotkey.on_platform_profile_event(
                         cfg.platform_profile_hotkey,
                         cur_pp.as_deref(),
                         on_ac,
+                        lid_closed,
                         cur_base,
                         ctx.last_base_profile,
                         overlays.turbo_remaining_secs(now) > 0,
                         now,
-                    ) {
-                        eprintln!(
-                            "lapmode: hardware mode hotkey (platform_profile={}) -> {}",
-                            cur_pp.as_deref().unwrap_or("?"),
-                            target.as_str()
-                        );
-                        if target != PowerProfile::Performance {
-                            overlays.set_turbo_seconds(now, 0);
-                        }
-                        overlays.clear_tuning_overrides();
-                        let choices = linux::read_platform_profile_choices();
-                        ctx.pp_hotkey.note_ppd_switch(target, on_ac, &choices, now);
-                        match linux::set_ppd_profile(target) {
-                            Ok(()) => {
-                                ctx.last_base_profile = target;
-                                reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, false);
-                                settle_deadline = Some(Instant::now() + Duration::from_millis(450));
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "lapmode: hardware mode hotkey failed to switch profile: {e}"
-                                );
-                            }
-                        }
-                    }
+                    );
                 }
             }
             WakeEvent::Ignored => {}
             WakeEvent::Timeout => {
+                let hotkey_committed = commit_pending_hotkey(
+                    &cfg,
+                    &mut overlays,
+                    &topo,
+                    &mut ctx,
+                    &mut settle_deadline,
+                );
                 let now = Instant::now();
                 if let Some(deadline) = settle_deadline
                     && now >= deadline
@@ -1350,8 +1347,95 @@ fn run_daemon(config_path: &str) {
                 if periodic_full || watcher.app_slice_watch_count() == 0 {
                     watcher.refresh_app_slice_watches();
                 }
-                reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, periodic_full);
+                if !hotkey_committed || periodic_full {
+                    reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, periodic_full);
+                }
             }
+        }
+        if is_terminate {
+            break;
+        }
+        if !is_timeout
+            && ctx
+                .pp_hotkey
+                .next_deadline()
+                .is_some_and(|d| Instant::now() >= d)
+        {
+            let _ = commit_pending_hotkey(
+                &cfg,
+                &mut overlays,
+                &topo,
+                &mut ctx,
+                &mut settle_deadline,
+            );
+        }
+    }
+}
+
+fn commit_pending_hotkey(
+    cfg: &Config,
+    overlays: &mut RuntimeOverlays,
+    topo: &CpuTopology,
+    ctx: &mut DaemonCtx,
+    settle_deadline: &mut Option<Instant>,
+) -> bool {
+    if !ctx
+        .pp_hotkey
+        .next_deadline()
+        .is_some_and(|d| Instant::now() >= d)
+    {
+        return false;
+    }
+    let now = Instant::now();
+    let cur_pp = linux::read_platform_profile();
+    let on_ac = linux::is_on_ac_power();
+    let lid_closed = linux::is_lid_closed();
+    if overlays.vt_performance_active {
+        ctx.pp_hotkey
+            .note_ignored_observation(cur_pp.as_deref(), on_ac, now);
+        return false;
+    }
+    let (cur_base, _) = linux::read_active_profile();
+    let Some((pp_str, target)) = ctx.pp_hotkey.poll_pending(
+        cfg.platform_profile_hotkey,
+        cur_pp.as_deref(),
+        on_ac,
+        lid_closed,
+        cur_base,
+        ctx.last_base_profile,
+        overlays.turbo_remaining_secs(now) > 0,
+        now,
+    ) else {
+        return false;
+    };
+    if let Some(holds) = linux::read_ppd_holds()
+        && policy::ppd_hold_transition_in_flight(cur_base, &holds)
+    {
+        eprintln!(
+            "lapmode: ignoring platform_profile={pp_str} while PPD hold transition is in flight"
+        );
+        return false;
+    }
+    eprintln!(
+        "lapmode: hardware mode hotkey (platform_profile={pp_str}) -> {}",
+        target.as_str()
+    );
+    if target != PowerProfile::Performance {
+        overlays.set_turbo_seconds(now, 0);
+    }
+    overlays.clear_tuning_overrides();
+    let choices = linux::read_platform_profile_choices();
+    ctx.pp_hotkey.note_ppd_switch(target, on_ac, &choices, now);
+    match linux::set_ppd_profile(target) {
+        Ok(()) => {
+            ctx.last_base_profile = target;
+            reconcile_once(cfg, overlays, topo, ctx, false);
+            *settle_deadline = Some(Instant::now() + Duration::from_millis(450));
+            true
+        }
+        Err(e) => {
+            eprintln!("lapmode: hardware mode hotkey failed to switch profile: {e}");
+            false
         }
     }
 }
@@ -1388,7 +1472,12 @@ fn handle_client(
     match parts[0] {
         "STATUS" => {
             let (base, _) = linux::read_active_profile();
-            let eff = overlays.effective_profile(base, now);
+            let eff = overlays.effective_profile_for(
+                base,
+                linux::is_on_ac_power(),
+                linux::is_lid_closed(),
+                now,
+            );
             let vip_list = overlays.effective_vip_patterns(cfg);
             let vip_json: Vec<String> = vip_list
                 .iter()
@@ -2143,8 +2232,14 @@ fn reconcile_once(
             ctx.orphaned_hold.reset();
         }
     }
+    let lid_closed = linux::is_lid_closed();
+    if base_profile != ctx.last_base_profile {
+        let choices = linux::read_platform_profile_choices();
+        ctx.pp_hotkey
+            .note_ppd_switch(base_profile, on_ac, &choices, now);
+    }
     ctx.last_base_profile = base_profile;
-    let effective = overlays.effective_profile(base_profile, now);
+    let effective = overlays.effective_profile_for(base_profile, on_ac, lid_closed, now);
     let profile_changed = ctx.last_effective != Some(effective);
     if profile_changed {
         eprintln!(
