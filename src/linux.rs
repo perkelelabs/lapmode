@@ -1506,6 +1506,69 @@ fn read_sysfs_milli(path: &Path, unit: &str) -> Option<u64> {
     parse_sysfs_milli_value(&raw, unit)
 }
 
+fn collect_partner_source_caps_dirs(partner_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let link_caps = partner_dir.join("usb_power_delivery/source-capabilities");
+    if link_caps.is_dir() {
+        dirs.push(link_caps);
+        return dirs;
+    }
+
+    let Ok(entries) = fs::read_dir(partner_dir) else {
+        return dirs;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str
+            .strip_prefix("pd")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let caps_dir = entry.path().join("source-capabilities");
+        if caps_dir.is_dir() {
+            dirs.push(caps_dir);
+        }
+    }
+    dirs.sort();
+    dirs
+}
+
+fn read_typec_partner_charger_max_mw(typec_dir: &Path) -> Option<u64> {
+    let mut best_mw: Option<u64> = None;
+    let Ok(entries) = fs::read_dir(typec_dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(|n| n.ends_with("-partner")) {
+            continue;
+        }
+        for caps_dir in collect_partner_source_caps_dirs(&entry.path()) {
+            let Ok(pdos) = fs::read_dir(&caps_dir) else {
+                continue;
+            };
+            for pdo in pdos.flatten() {
+                let pbase = pdo.path();
+                if !pbase.is_dir() {
+                    continue;
+                }
+                let max_power_mw = read_sysfs_milli(&pbase.join("maximum_power"), "mW");
+                let voltage_mv = read_sysfs_milli(&pbase.join("voltage"), "mV")
+                    .or_else(|| read_sysfs_milli(&pbase.join("maximum_voltage"), "mV"));
+                let max_current_ma = read_sysfs_milli(&pbase.join("maximum_current"), "mA");
+                if let Some(mw) = parse_pdo_power_mw(voltage_mv, max_current_ma, max_power_mw) {
+                    best_mw = Some(best_mw.map_or(mw, |prev| prev.max(mw)));
+                }
+            }
+        }
+    }
+    best_mw
+}
+
 /// Read the connected charger's rated or negotiated wattage in milliwatts without polling the EC.
 pub fn read_charger_max_mw() -> Option<u64> {
     let mut best_mw: Option<u64> = None;
@@ -1539,35 +1602,8 @@ pub fn read_charger_max_mw() -> Option<u64> {
     }
 
     // Source 2: USB PD partner source-capabilities PDOs under /sys/class/typec/*-partner.
-    if let Ok(entries) = fs::read_dir("/sys/class/typec") {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if !name.to_str().is_some_and(|n| n.ends_with("-partner")) {
-                continue;
-            }
-            let caps_dir = entry
-                .path()
-                .join("usb_power_delivery/source-capabilities");
-            let Ok(pdos) = fs::read_dir(&caps_dir) else {
-                continue;
-            };
-            for pdo in pdos.flatten() {
-                let pbase = pdo.path();
-                if !pbase.is_dir() {
-                    continue;
-                }
-                let max_power_mw = read_sysfs_milli(&pbase.join("maximum_power"), "mW");
-                let voltage_mv = read_sysfs_milli(&pbase.join("voltage"), "mV")
-                    .or_else(|| read_sysfs_milli(&pbase.join("maximum_voltage"), "mV"));
-                let max_current_ma = read_sysfs_milli(&pbase.join("maximum_current"), "mA");
-                if let Some(mw) = parse_pdo_power_mw(voltage_mv, max_current_ma, max_power_mw) {
-                    best_mw = Some(best_mw.map_or(mw, |prev| prev.max(mw)));
-                }
-            }
-        }
-    }
-    if best_mw.is_some() {
-        return best_mw;
+    if let Some(mw) = read_typec_partner_charger_max_mw(Path::new("/sys/class/typec")) {
+        return Some(mw);
     }
 
     // Source 3: Intel DPTF platform power driver adapter_rating_mw (when bound).
@@ -3573,6 +3609,60 @@ B: SW=140
             parse_pdo_power_mw(Some(50_000), Some(10_000), None),
             None
         );
+    }
+
+    #[test]
+    fn reads_typec_partner_charger_max_mw_with_pd_fallback() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("lapmode-typec-test-{nanos}"));
+
+        // Case 1: standard usb_power_delivery symlink path with 5V/3A and 9V/3A.
+        let std_caps = root.join("case1/port0-partner/usb_power_delivery/source-capabilities");
+        fs::create_dir_all(std_caps.join("1:fixed_supply")).expect("mkdir");
+        fs::create_dir_all(std_caps.join("2:fixed_supply")).expect("mkdir");
+        fs::write(std_caps.join("1:fixed_supply/voltage"), "5000mV\n").expect("write");
+        fs::write(
+            std_caps.join("1:fixed_supply/maximum_current"),
+            "3000mA\n",
+        )
+        .expect("write");
+        fs::write(std_caps.join("2:fixed_supply/voltage"), "9000mV\n").expect("write");
+        fs::write(
+            std_caps.join("2:fixed_supply/maximum_current"),
+            "3000mA\n",
+        )
+        .expect("write");
+        assert_eq!(
+            read_typec_partner_charger_max_mw(&root.join("case1")),
+            Some(27_000)
+        );
+
+        // Case 2: missing usb_power_delivery symlink; direct pd3/source-capabilities fallback.
+        let fb_caps = root.join("case2/port2-partner/pd3/source-capabilities");
+        fs::create_dir_all(fb_caps.join("2:fixed_supply")).expect("mkdir");
+        fs::write(fb_caps.join("2:fixed_supply/voltage"), "9000mV\n").expect("write");
+        fs::write(
+            fb_caps.join("2:fixed_supply/maximum_current"),
+            "3000mA\n",
+        )
+        .expect("write");
+        assert_eq!(
+            read_typec_partner_charger_max_mw(&root.join("case2")),
+            Some(27_000)
+        );
+
+        // Case 3: empty pd3/source-capabilities directory returns None.
+        let empty_caps = root.join("case3/port0-partner/pd3/source-capabilities");
+        fs::create_dir_all(&empty_caps).expect("mkdir");
+        assert_eq!(
+            read_typec_partner_charger_max_mw(&root.join("case3")),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
