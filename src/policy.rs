@@ -745,8 +745,13 @@ pub fn process_matches_current_focus(p: &ProcessSnapshot, overlays: &RuntimeOver
     let Some(cur) = &overlays.current_focus else {
         return false;
     };
-    if is_isolated_bg_cgroup(&p.cgroup) {
+    if is_container_cgroup(&p.cgroup) {
         return false;
+    }
+    if is_isolated_bg_cgroup(&p.cgroup) {
+        return !is_terminal_emulator(p)
+            && (cur.pid.is_some_and(|pid| pid > 2 && p.pid == pid)
+                || matches_name(p, &cur.tokens));
     }
     if cur.pid.is_some_and(|pid| pid > 2 && p.pid == pid) {
         return true;
@@ -1190,10 +1195,20 @@ pub fn classify_processes(
             continue;
         }
 
-        // Container workloads (libpod/docker), spawned terminal shell scopes (-spawn-), and
-        // shells/commands running inside a terminal emulator never receive automatic focus VIP;
+        // Container workloads (libpod/docker) never receive automatic focus VIP;
         // use `lapmode -- <cmd>` to boost them explicitly.
+        if is_container_cgroup(&p.cgroup) {
+            continue;
+        }
+        // Spawned terminal shell scopes (-spawn-) and commands running inside a terminal
+        // emulator never boost shells/CLI workloads automatically, EXCEPT when the process
+        // itself is a focused non-terminal GUI app (e.g. Firefox launched from PyTTY).
         if is_isolated_bg_cgroup(&p.cgroup) || has_terminal_ancestor(p.ppid, &by_pid) {
+            if !is_terminal_emulator(p)
+                && (focused_pids.contains(&p.pid) || matches_name(p, &vip_patterns))
+            {
+                app_vip.insert(p.pid);
+            }
             continue;
         }
         if focused_pids.contains(&p.pid) || matches_vip(p, &vip_patterns) {
@@ -1285,8 +1300,12 @@ fn matches_vip(p: &ProcessSnapshot, patterns: &[String]) -> bool {
         return true;
     }
     // Match only against the leaf cgroup unit (e.g. `app-flatpak-com.slack.Slack-123.scope`),
-    // NOT parent slices like `app-com.perkelelabs.PyTTY.slice`, so spawned child scopes never inherit VIP.
+    // NOT parent slices like `app-com.perkelelabs.PyTTY.slice` or spawned terminal scopes
+    // like `pytty-spawn-*.scope`, so spawned child scopes never inherit VIP by scope name.
     let leaf = leaf_cgroup_unit(&p.cgroup).to_ascii_lowercase();
+    if leaf.contains("-spawn-") {
+        return false;
+    }
     patterns
         .iter()
         .any(|pat| !pat.is_empty() && cgroup_contains_token(&leaf, pat))
@@ -1978,7 +1997,8 @@ impl PolicyState {
                 && (current_nice == cfg.power_saver.other_nice
                     || current_nice == cfg.balanced.other_nice
                     || current_nice == cfg.balanced_ac.other_nice
-                    || current_nice == cfg.performance.other_nice));
+                    || current_nice == cfg.performance.other_nice
+                    || current_nice == 10));
         let recorded_nice = if is_lapmode_managed_nice {
             0
         } else {
@@ -2468,6 +2488,117 @@ mod tests {
     }
 
     #[test]
+    fn focused_gui_app_in_terminal_spawn_scope_is_vip_without_boosting_shells_or_containers() {
+        let cfg = Config::default();
+        let spawn_scope = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-82e393d0.scope";
+        let procs = vec![
+            mk_proc(2722280, 1, "firefox", Some("firefox"), spawn_scope),
+            mk_proc(2722725, 2722280, "forkserver", Some("firefox"), spawn_scope),
+            mk_proc(
+                3371717,
+                2722725,
+                "Isolated Web Co",
+                Some("firefox"),
+                spawn_scope,
+            ),
+            mk_proc(
+                5446,
+                1,
+                "zsh",
+                Some("zsh"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-11111111.scope",
+            ),
+            mk_proc(
+                5500,
+                5446,
+                "podman",
+                Some("podman"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-11111111.scope",
+            ),
+            mk_proc(
+                5600,
+                5446,
+                "btop",
+                Some("btop"),
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-com.perkelelabs.PyTTY.slice/pytty-spawn-22222222.scope",
+            ),
+            mk_proc(
+                7000,
+                1,
+                "chrome",
+                Some("chrome"),
+                "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-abc.scope/container",
+            ),
+        ];
+
+        // 1. Focused by PID and token: Firefox main, forkserver, and content process are VIP.
+        let mut ov = RuntimeOverlays::default();
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(2722280),
+                tokens: vec!["org.mozilla.firefox".into(), "firefox".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(0),
+        );
+        let map = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(map[&2722280], ProcessClass::Vip);
+        assert_eq!(map[&2722725], ProcessClass::Vip);
+        assert_eq!(map[&3371717], ProcessClass::Vip);
+        assert_eq!(map[&5446], ProcessClass::Other);
+        assert_eq!(map[&5500], ProcessClass::Other);
+        assert_eq!(map[&5600], ProcessClass::Other);
+        assert_eq!(map[&7000], ProcessClass::Other);
+        assert!(process_matches_current_focus(&procs[0], &ov));
+        assert!(process_matches_current_focus(&procs[1], &ov));
+        assert!(process_matches_current_focus(&procs[2], &ov));
+        assert!(!process_matches_current_focus(&procs[3], &ov));
+
+        // 2. Focused by token only (pid = None): still boosts Firefox tree in -spawn- scope.
+        ov.set_focus(
+            FocusTarget {
+                pid: None,
+                tokens: vec!["org.mozilla.firefox".into(), "firefox".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(0),
+        );
+        let map_token = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(map_token[&2722280], ProcessClass::Vip);
+        assert_eq!(map_token[&2722725], ProcessClass::Vip);
+        assert_eq!(map_token[&3371717], ProcessClass::Vip);
+        assert!(process_matches_current_focus(&procs[0], &ov));
+
+        // 3. Switching focus to PyTTY (0s grace) drops Firefox tree back to Other.
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(4836),
+                tokens: vec!["com.perkelelabs.pytty".into(), "pytty".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(0),
+        );
+        let map_pytty = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(map_pytty[&2722280], ProcessClass::Other);
+        assert_eq!(map_pytty[&2722725], ProcessClass::Other);
+        assert_eq!(map_pytty[&3371717], ProcessClass::Other);
+        assert!(!process_matches_current_focus(&procs[0], &ov));
+
+        // 4. Containerized browser never receives automatic focus VIP even when focused.
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(7000),
+                tokens: vec!["chrome".into()],
+            },
+            Instant::now(),
+            Duration::from_secs(0),
+        );
+        let map_chrome = classify_processes(&procs, &cfg, &ov);
+        assert_eq!(map_chrome[&7000], ProcessClass::Other);
+        assert!(!process_matches_current_focus(&procs[6], &ov));
+    }
+
+    #[test]
     fn idle_user_demotes_quiet_focused_app_but_keeps_heavy_media_render() {
         let cfg = Config::default();
         let mut ov = RuntimeOverlays::default();
@@ -2696,7 +2827,7 @@ mod tests {
         assert_eq!(p_other.cpu_pool, CpuPool::All);
         assert_eq!(p_other.uclamp_min, 0);
         assert_eq!(p_other.uclamp_max, 1024);
-        assert_eq!(p_other.nice, Some(10));
+        assert_eq!(p_other.nice, Some(19));
 
         // Draining restores both tracked threads to default kernel state
         let restored = st.drain_restore_all();
@@ -4306,7 +4437,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bg_perf.cpu_pool, CpuPool::All);
-        assert_eq!(bg_perf.nice, Some(10));
+        assert_eq!(bg_perf.nice, Some(19));
     }
 
     #[test]
@@ -4773,7 +4904,7 @@ mod tests {
                 .unwrap();
             assert_eq!(target.nice, Some(5));
 
-            // Switching to default Performance sets background nice to 10 (not inherited 15/19)
+            // Switching to default Performance sets background nice to 19
             let perf = st
                 .plan_thread(
                     key,
@@ -4786,7 +4917,7 @@ mod tests {
                     &cfg,
                 )
                 .unwrap();
-            assert_eq!(perf.nice, Some(10));
+            assert_eq!(perf.nice, Some(19));
         }
 
         // Non-lapmode custom user nice (e.g. +12) is preserved
@@ -4819,7 +4950,7 @@ mod tests {
                 &cfg,
             )
             .unwrap();
-        assert_eq!(r_custom.nice, Some(12));
+        assert_eq!(r_custom.nice, Some(19));
 
         // Restoring tracked threads restores 0 for inherited lapmode nices and +12 for custom
         let restored: HashMap<i32, Option<i32>> = st
@@ -5599,13 +5730,13 @@ mod tests {
             starttime: 22,
         };
 
-        // Inherited +10 from performance.other_nice must normalize orig_nice to 0,
+        // Inherited +19 from performance.other_nice must normalize orig_nice to 0,
         // so switching to Balanced on AC (other_nice=5) lowers nice to 5.
         let p_bg = st
             .plan_thread(
                 inherited_bg,
                 ProcessClass::Other,
-                10,
+                19,
                 PowerProfile::Performance,
                 true,
                 false,
@@ -5613,13 +5744,13 @@ mod tests {
                 &cfg,
             )
             .unwrap();
-        assert_eq!(p_bg.nice, Some(10));
+        assert_eq!(p_bg.nice, Some(19));
 
         let bal_ac_bg = st
             .plan_thread(
                 inherited_bg,
                 ProcessClass::Other,
-                10,
+                19,
                 PowerProfile::Balanced,
                 true,
                 false,

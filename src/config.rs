@@ -540,7 +540,7 @@ impl Default for Config {
                 other_cpus: CpuPool::All,
                 other_uclamp_min: 0,
                 other_uclamp_max: 1024,
-                other_nice: 10,
+                other_nice: 19,
             },
         }
     }
@@ -796,7 +796,7 @@ mod tests {
         assert_eq!(cfg.performance.vip_nice, -5);
         assert_eq!(cfg.performance.other_cpus, CpuPool::All);
         assert_eq!(cfg.performance.other_uclamp_max, 1024);
-        assert_eq!(cfg.performance.other_nice, 10);
+        assert_eq!(cfg.performance.other_nice, 19);
         assert!(!cfg.performance.is_passthrough());
     }
 
