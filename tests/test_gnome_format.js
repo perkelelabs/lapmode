@@ -84,6 +84,53 @@ function assertEq(actual, expected, msg) {
     assertEq(dIdleChg.barText, 'AC 65W', 'charging at 0W with known charger shows AC 65W');
 }
 
+// 2c. Discharging with a weak charger connected -> -drain/chargerW
+{
+    const dWeak = computePanelDisplay({
+        effective_profile: 'power-saver',
+        on_ac: false,
+        bat_present: true,
+        bat_status: 'Discharging',
+        bat_pct: 16,
+        bat_now_mw: 11900,
+        avg5_mw: 13600,
+        bat_eta_secs: 2460, // 41m
+        charger_max_mw: 7500,
+    });
+    assertEq(dWeak.barText, '-11.9/7.5W · 41m', 'discharging with 7.5W charger bar text');
+    assertEq(dWeak.tint, 'lapmode-label-warm', 'discharging with weak charger keeps discharging tint');
+    assert(
+        dWeak.batLine.includes('7.5W charger') && dWeak.batLine.includes('~41m left'),
+        'discharging with weak charger batLine'
+    );
+
+    const d20w = computePanelDisplay({
+        effective_profile: 'performance',
+        on_ac: false,
+        bat_present: true,
+        bat_status: 'Discharging',
+        bat_pct: 40,
+        bat_now_mw: 10200,
+        avg5_mw: 10200,
+        bat_eta_secs: 7200, // 2h 0m
+        charger_max_mw: 20000,
+    });
+    assertEq(d20w.barText, '-10.2/20W · 2h 0m', 'discharging with 20W charger bar text');
+
+    const dSub5w = computePanelDisplay({
+        effective_profile: 'balanced',
+        on_ac: false,
+        bat_present: true,
+        bat_status: 'Discharging',
+        bat_pct: 50,
+        bat_now_mw: 8000,
+        avg5_mw: 8000,
+        bat_eta_secs: 3600, // 1h 0m
+        charger_max_mw: 2500,
+    });
+    assertEq(dSub5w.barText, '-8.0/2.5W · 1h 0m', 'discharging with sub-5W 2.5W charger bar text');
+}
+
 // 3. REGRESSION TEST: ThinkPad 80% charge threshold ("AC (Not charging)", bat_now_mw = 0)
 // Must NEVER be empty and must show live RAPL pkg_now_mw!
 {
@@ -98,10 +145,23 @@ function assertEq(actual, expected, msg) {
         pkg_now_mw: 6200,
         charger_max_mw: 65000,
     });
-    assertEq(d.barText, 'AC · 6.2W', 'AC hold must show live RAPL pkg watts, never empty');
+    assertEq(d.barText, 'AC 65W · 6.2W', 'AC hold with known charger shows AC 65W and live RAPL pkg watts');
     assertEq(d.graphLabel, 'CPU W ', 'AC hold switches graph label to CPU W');
     assert(Math.abs(d.graphW - 6.2) < 0.01, 'AC hold graphW uses live pkg_now_mw');
     assert(d.batLine.includes('65W') && d.batLine.includes('CPU Pkg 6.2W'), 'AC hold batLine shows charger wattage and CPU Pkg');
+
+    const dNoCharger = computePanelDisplay({
+        effective_profile: 'balanced',
+        on_ac: true,
+        bat_present: true,
+        bat_status: 'AC (Not charging)',
+        bat_pct: 79,
+        bat_now_mw: 0,
+        pkg_mw: 4800,
+        pkg_now_mw: 6200,
+        charger_max_mw: 0,
+    });
+    assertEq(dNoCharger.barText, 'AC · 6.2W', 'AC hold without charger wattage shows AC and live RAPL pkg watts');
 }
 
 // 4. Exhaustive matrix: barText & iconName are NEVER empty for ANY battery status or profile

@@ -1537,6 +1537,22 @@ fn collect_partner_source_caps_dirs(partner_dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
+fn is_typec_port_sink(port_dir: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(port_dir.join("power_role")) else {
+        return true;
+    };
+    raw.contains("[sink]")
+}
+
+/// Map USB Type-C `power_operation_mode` values (at 5V) to milliwatts.
+pub fn parse_typec_power_operation_mode_mw(raw: &str) -> Option<u64> {
+    match raw.trim() {
+        "1.5A" => Some(7_500),
+        "3.0A" => Some(15_000),
+        _ => None,
+    }
+}
+
 fn read_typec_partner_charger_max_mw(typec_dir: &Path) -> Option<u64> {
     let mut best_mw: Option<u64> = None;
     let Ok(entries) = fs::read_dir(typec_dir) else {
@@ -1544,9 +1560,17 @@ fn read_typec_partner_charger_max_mw(typec_dir: &Path) -> Option<u64> {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if !name.to_str().is_some_and(|n| n.ends_with("-partner")) {
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(port_name) = name_str.strip_suffix("-partner") else {
+            continue;
+        };
+        let port_dir = typec_dir.join(port_name);
+        if !is_typec_port_sink(&port_dir) {
             continue;
         }
+        let mut partner_best_mw: Option<u64> = None;
         for caps_dir in collect_partner_source_caps_dirs(&entry.path()) {
             let Ok(pdos) = fs::read_dir(&caps_dir) else {
                 continue;
@@ -1561,16 +1585,24 @@ fn read_typec_partner_charger_max_mw(typec_dir: &Path) -> Option<u64> {
                     .or_else(|| read_sysfs_milli(&pbase.join("maximum_voltage"), "mV"));
                 let max_current_ma = read_sysfs_milli(&pbase.join("maximum_current"), "mA");
                 if let Some(mw) = parse_pdo_power_mw(voltage_mv, max_current_ma, max_power_mw) {
-                    best_mw = Some(best_mw.map_or(mw, |prev| prev.max(mw)));
+                    partner_best_mw = Some(partner_best_mw.map_or(mw, |prev| prev.max(mw)));
                 }
             }
+        }
+        if partner_best_mw.is_none()
+            && let Ok(mode) = fs::read_to_string(port_dir.join("power_operation_mode"))
+        {
+            partner_best_mw = parse_typec_power_operation_mode_mw(&mode);
+        }
+        if let Some(mw) = partner_best_mw {
+            best_mw = Some(best_mw.map_or(mw, |prev| prev.max(mw)));
         }
     }
     best_mw
 }
 
 /// Read the connected charger's rated or negotiated wattage in milliwatts without polling the EC.
-pub fn read_charger_max_mw() -> Option<u64> {
+pub fn read_charger_max_mw(on_ac: bool) -> Option<u64> {
     let mut best_mw: Option<u64> = None;
 
     // Source 1: Online USB power_supply entries (zero EC GPEs; kernel-cached UCSI/PD contract).
@@ -1592,7 +1624,12 @@ pub fn read_charger_max_mw() -> Option<u64> {
             let v_uv = read_sysfs_milli(&base.join("voltage_now"), "");
             let i_ua = read_sysfs_milli(&base.join("current_now"), "");
             let p_uw = read_sysfs_milli(&base.join("power_now"), "");
-            if let Some(mw) = parse_usb_psy_power_mw(online, v_uv, i_ua, p_uw) {
+            let mw = parse_usb_psy_power_mw(online, v_uv, i_ua, p_uw).or_else(|| {
+                let v_max_uv = read_sysfs_milli(&base.join("voltage_max"), "");
+                let i_max_ua = read_sysfs_milli(&base.join("current_max"), "");
+                parse_usb_psy_power_mw(online, v_max_uv, i_max_ua, None)
+            });
+            if let Some(mw) = mw {
                 best_mw = Some(best_mw.map_or(mw, |prev| prev.max(mw)));
             }
         }
@@ -1601,25 +1638,27 @@ pub fn read_charger_max_mw() -> Option<u64> {
         return best_mw;
     }
 
-    // Source 2: USB PD partner source-capabilities PDOs under /sys/class/typec/*-partner.
+    // Source 2: USB PD partner source-capabilities PDOs and sink power_operation_mode under /sys/class/typec.
     if let Some(mw) = read_typec_partner_charger_max_mw(Path::new("/sys/class/typec")) {
         return Some(mw);
     }
 
-    // Source 3: Intel DPTF platform power driver adapter_rating_mw (when bound).
-    for drv_dir in [
-        "/sys/bus/acpi/drivers/dptf_power",
-        "/sys/bus/platform/drivers/dptf_power",
-    ] {
-        let Ok(entries) = fs::read_dir(drv_dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let rating_path = entry.path().join("adapter_rating_mw");
-            if let Some(mw) = read_sysfs_milli(&rating_path, "mW")
-                && (MIN_PLAUSIBLE_CHARGER_MW..=MAX_PLAUSIBLE_CHARGER_MW).contains(&mw)
-            {
-                best_mw = Some(best_mw.map_or(mw, |prev| prev.max(mw)));
+    // Source 3: Intel DPTF platform power driver adapter_rating_mw (only when on AC so stale values are ignored).
+    if on_ac {
+        for drv_dir in [
+            "/sys/bus/acpi/drivers/dptf_power",
+            "/sys/bus/platform/drivers/dptf_power",
+        ] {
+            let Ok(entries) = fs::read_dir(drv_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let rating_path = entry.path().join("adapter_rating_mw");
+                if let Some(mw) = read_sysfs_milli(&rating_path, "mW")
+                    && (MIN_PLAUSIBLE_CHARGER_MW..=MAX_PLAUSIBLE_CHARGER_MW).contains(&mw)
+                {
+                    best_mw = Some(best_mw.map_or(mw, |prev| prev.max(mw)));
+                }
             }
         }
     }
@@ -3662,7 +3701,57 @@ B: SW=140
             None
         );
 
+        // Case 4: [source] sink partner is ignored even when PDOs exist.
+        let src_port = root.join("case4/port1");
+        let src_caps = root.join("case4/port1-partner/usb_power_delivery/source-capabilities");
+        fs::create_dir_all(&src_port).expect("mkdir");
+        fs::create_dir_all(src_caps.join("1:fixed_supply")).expect("mkdir");
+        fs::write(src_port.join("power_role"), "[source] sink\n").expect("write");
+        fs::write(src_caps.join("1:fixed_supply/voltage"), "20000mV\n").expect("write");
+        fs::write(
+            src_caps.join("1:fixed_supply/maximum_current"),
+            "3250mA\n",
+        )
+        .expect("write");
+        assert_eq!(
+            read_typec_partner_charger_max_mw(&root.join("case4")),
+            None
+        );
+
+        // Case 5: source [sink] partner with power_operation_mode fallback.
+        let sink_port = root.join("case5/port2");
+        fs::create_dir_all(&sink_port).expect("mkdir");
+        fs::create_dir_all(root.join("case5/port2-partner")).expect("mkdir");
+        fs::write(sink_port.join("power_role"), "source [sink]\n").expect("write");
+        fs::write(sink_port.join("power_operation_mode"), "1.5A\n").expect("write");
+        assert_eq!(
+            read_typec_partner_charger_max_mw(&root.join("case5")),
+            Some(7_500)
+        );
+        fs::write(sink_port.join("power_operation_mode"), "3.0A\n").expect("write");
+        assert_eq!(
+            read_typec_partner_charger_max_mw(&root.join("case5")),
+            Some(15_000)
+        );
+        fs::write(sink_port.join("power_operation_mode"), "default\n").expect("write");
+        assert_eq!(
+            read_typec_partner_charger_max_mw(&root.join("case5")),
+            None
+        );
+
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_typec_power_operation_mode_mw() {
+        assert_eq!(parse_typec_power_operation_mode_mw("1.5A\n"), Some(7_500));
+        assert_eq!(parse_typec_power_operation_mode_mw(" 3.0A "), Some(15_000));
+        assert_eq!(parse_typec_power_operation_mode_mw("default"), None);
+        assert_eq!(
+            parse_typec_power_operation_mode_mw("usb_power_delivery"),
+            None
+        );
+        assert_eq!(parse_typec_power_operation_mode_mw(""), None);
     }
 
     #[test]

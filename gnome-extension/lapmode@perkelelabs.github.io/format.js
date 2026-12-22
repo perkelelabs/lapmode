@@ -77,6 +77,15 @@ export function makeCpuBar(pct, width = 6) {
     return '█'.repeat(filled) + '░'.repeat(width - filled);
 }
 
+export function formatChargerWatts(chargerMw) {
+    const w = Number(chargerMw || 0) / 1000.0;
+    if (!(w >= 1.0))
+        return '';
+    if (w < 10.0 && Math.abs(w - Math.round(w)) >= 0.05)
+        return `${w.toFixed(1)}W`;
+    return `${Math.round(w)}W`;
+}
+
 /**
  * Compute top-bar icon name, always-non-empty label text, CSS tint, live graph wattage,
  * and popover battery summary from a daemon `STATUS` JSON object.
@@ -89,8 +98,7 @@ export function computePanelDisplay(st) {
     const nowW = Number(st.bat_now_mw || 0) / 1000.0;
     const avg5W = Number(st.avg5_mw || 0) / 1000.0;
     const pkgW = Number(st.pkg_now_mw || st.pkg_mw || 0) / 1000.0;
-    const chargerW = Number(st.charger_max_mw || 0) / 1000.0;
-    const chargerStr = chargerW >= 5.0 ? `${Math.round(chargerW)}W` : '';
+    const chargerStr = formatChargerWatts(st.charger_max_mw);
     const etaSecs = Number(st.bat_eta_secs || 0);
     const etaStr = formatDurationShort(etaSecs);
     const turboSecs = Number(st.turbo_remaining_secs || 0);
@@ -118,8 +126,13 @@ export function computePanelDisplay(st) {
         tint = 'lapmode-label-charging';
     } else if (batPresent && isDischarging) {
         const dispW = nowW > 0.2 ? nowW : avg5W;
-        const wPart = dispW > 0.2 ? `${dispW.toFixed(1)}W` : '';
-        barText = (etaStr && wPart) ? `${etaStr} · ${wPart}` : (etaStr || wPart || `${batPct}%`);
+        if (chargerStr) {
+            const wPart = dispW > 0.2 ? `-${dispW.toFixed(1)}/${chargerStr}` : `AC ${chargerStr}`;
+            barText = etaStr ? `${wPart} · ${etaStr}` : wPart;
+        } else {
+            const wPart = dispW > 0.2 ? `${dispW.toFixed(1)}W` : '';
+            barText = (etaStr && wPart) ? `${etaStr} · ${wPart}` : (etaStr || wPart || `${batPct}%`);
+        }
         if (prof === 'performance' || dispW >= 18.0)
             tint = 'lapmode-label-hot';
         else if (dispW >= 11.0)
@@ -129,7 +142,8 @@ export function computePanelDisplay(st) {
     } else {
         // AC (Not charging / ThinkPad 80% threshold / Full / Desktop)
         const wDisp = nowW > 0.3 ? nowW : pkgW;
-        barText = wDisp > 0.1 ? `AC · ${wDisp.toFixed(1)}W` : 'AC';
+        const acPart = chargerStr ? `AC ${chargerStr}` : 'AC';
+        barText = wDisp > 0.1 ? `${acPart} · ${wDisp.toFixed(1)}W` : acPart;
         tint = prof === 'performance' ? 'lapmode-label-hot' : 'lapmode-label-charging';
     }
 
@@ -143,14 +157,16 @@ export function computePanelDisplay(st) {
         batLine = `Charging ${batPct}% · +${nowW.toFixed(1)}${chgTxt}${etaTxt}`;
     } else if (batPresent && isDischarging) {
         const avgTxt = avg5W > 0.2 ? ` (${avg5W.toFixed(1)}W avg)` : '';
+        const chgTxt = chargerStr ? ` · ${chargerStr} charger` : '';
         const etaTxt = etaStr ? ` · ~${etaStr} left` : '';
-        batLine = `Battery ${batPct}% · ${nowW.toFixed(1)}W${avgTxt}${etaTxt}`;
+        batLine = `Battery ${batPct}% · ${nowW.toFixed(1)}W${avgTxt}${chgTxt}${etaTxt}`;
     } else if (batPresent) {
         const chgTxt = chargerStr ? ` · ${chargerStr}` : '';
         const pkgTxt = pkgW > 0.1 ? ` · CPU Pkg ${pkgW.toFixed(1)}W` : '';
         batLine = `${batStatus} ${batPct}%${chgTxt}${pkgTxt}`;
     } else {
-        batLine = `AC Power · CPU Pkg ${pkgW.toFixed(1)}W`;
+        const chgTxt = chargerStr ? ` ${chargerStr}` : '';
+        batLine = `AC Power${chgTxt} · CPU Pkg ${pkgW.toFixed(1)}W`;
     }
 
     return {iconName, barText, tint, graphW, graphLabel, batLine};

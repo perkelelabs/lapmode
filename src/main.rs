@@ -1629,11 +1629,7 @@ fn handle_client(
                 .collect();
 
             let on_ac = linux::is_on_ac_power();
-            let charger_max_mw = if on_ac {
-                linux::read_charger_max_mw().unwrap_or(0)
-            } else {
-                0
-            };
+            let charger_max_mw = linux::read_charger_max_mw(on_ac).unwrap_or(0);
             let bat_graph_w = (now_w > 0.1).then_some(now_w);
             let pkg_graph_w = (pkg_now_mw > 50).then_some(pkg_now_mw as f64 / 1000.0);
             ctx.telemetry.push(
