@@ -113,7 +113,7 @@ pub struct Config {
     /// Cold-start P-core boost (seconds) for newly launched desktop apps (`app-*.scope` and
     /// `dbus-*.service`), excluding containers, background services, and children of already-running apps.
     pub startup_boost_secs: u64,
-    /// Action when ACPI `/sys/firmware/acpi/platform_profile` changes via hardware hotkey (e.g. ThinkPad Fn+F8 Mode).
+    /// Action when the hardware Mode hotkey (e.g. ThinkPad F8) is pressed.
     pub platform_profile_hotkey: PlatformProfileHotkeyMode,
     pub always_vip: Vec<String>,
     pub fallback_vip: Vec<String>,

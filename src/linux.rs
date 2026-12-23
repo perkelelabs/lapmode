@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::acpi_event::ModeKeySocket;
 use crate::config::{PowerProfile, normalize_vt_name};
 use crate::energy::{BatterySample, BatteryStatus, RaplSample};
 use crate::policy::{
@@ -2758,6 +2759,7 @@ pub struct EventWatcher {
     socket_fd: RawFd,
     vt_active_fd: RawFd,
     platform_profile_fd: RawFd,
+    mode_key: Option<ModeKeySocket>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2765,6 +2767,7 @@ pub enum WakeEvent {
     Timeout,
     ProfileFileChanged,
     PlatformProfileChanged,
+    ModeKeyPressed,
     AppLaunch,
     InputDevicesChanged,
     InputActivity,
@@ -2889,9 +2892,15 @@ impl EventWatcher {
             socket_fd,
             vt_active_fd,
             platform_profile_fd,
+            mode_key: ModeKeySocket::open(),
         };
         watcher.refresh_app_slice_watches();
         Ok(watcher)
+    }
+
+    /// True when Mode key presses are reported directly instead of inferred from sysfs.
+    pub fn has_mode_key_events(&self) -> bool {
+        self.mode_key.is_some()
     }
 
     pub fn drain_platform_profile(&self) {
@@ -2975,6 +2984,14 @@ impl EventWatcher {
         } else {
             None
         };
+        let mode_key_idx = self.mode_key.as_ref().map(|socket| {
+            fds.push(libc::pollfd {
+                fd: socket.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            fds.len() - 1
+        });
         let input_start = fds.len();
         for &ifd in input_fds {
             fds.push(libc::pollfd {
@@ -3016,6 +3033,13 @@ impl EventWatcher {
         {
             drain_sysfs_poll_fd(self.vt_active_fd);
             return WakeEvent::VtChanged;
+        }
+
+        if let (Some(idx), Some(socket)) = (mode_key_idx, &self.mode_key)
+            && fds[idx].revents != 0
+            && socket.take_mode_key()
+        {
+            return WakeEvent::ModeKeyPressed;
         }
 
         if fds[input_start..]
@@ -3094,7 +3118,7 @@ impl EventWatcher {
             return WakeEvent::PlatformProfileChanged;
         }
 
-        if saw_ignored_inotify {
+        if saw_ignored_inotify || mode_key_idx.is_some_and(|idx| fds[idx].revents != 0) {
             return WakeEvent::Ignored;
         }
 

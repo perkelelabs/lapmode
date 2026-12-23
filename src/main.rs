@@ -1,3 +1,4 @@
+mod acpi_event;
 mod cgroup;
 mod config;
 mod energy;
@@ -1097,7 +1098,7 @@ fn run_daemon(config_path: &str) {
     };
 
     eprintln!(
-        "lapmode: starting (hybrid={}, P={}, E={}, input_devs={}, app_slices={}, idle={}s, perf_vts={}, pp_hotkey={}, config={}, sock={})",
+        "lapmode: starting (hybrid={}, P={}, E={}, input_devs={}, app_slices={}, idle={}s, perf_vts={}, pp_hotkey={}, mode_key_events={}, config={}, sock={})",
         topo.is_hybrid,
         format_cpu_list(&topo.perf_cpus),
         format_cpu_list(&topo.eff_cpus),
@@ -1106,6 +1107,7 @@ fn run_daemon(config_path: &str) {
         cfg.input_idle_secs,
         perf_vts_label,
         cfg.platform_profile_hotkey.as_str(),
+        watcher.has_mode_key_events(),
         config_path,
         linux::SOCKET_PATH
     );
@@ -1312,7 +1314,8 @@ fn run_daemon(config_path: &str) {
                 let cur_pp = linux::read_platform_profile();
                 let on_ac = linux::is_on_ac_power();
                 let lid_closed = linux::is_lid_closed();
-                if overlays.vt_performance_active || lid_closed {
+                // With real key events available, a sysfs change is never treated as a key press.
+                if watcher.has_mode_key_events() || overlays.vt_performance_active || lid_closed {
                     ctx.pp_hotkey
                         .note_ignored_observation(cur_pp.as_deref(), on_ac, now);
                 } else {
@@ -1326,6 +1329,30 @@ fn run_daemon(config_path: &str) {
                         ctx.last_base_profile,
                         overlays.turbo_remaining_secs(now) > 0,
                         now,
+                    );
+                }
+            }
+            WakeEvent::ModeKeyPressed => {
+                let now = Instant::now();
+                let cur_pp = linux::read_platform_profile();
+                let (cur_base, _) = linux::read_active_profile();
+                if !overlays.vt_performance_active
+                    && let Some(target) = ctx.pp_hotkey.on_mode_key(
+                        cfg.platform_profile_hotkey,
+                        cur_pp.as_deref(),
+                        cur_base,
+                        overlays.turbo_remaining_secs(now) > 0,
+                        now,
+                    )
+                {
+                    eprintln!("lapmode: mode key pressed -> {}", target.as_str());
+                    apply_hotkey_target(
+                        target,
+                        &cfg,
+                        &mut overlays,
+                        &topo,
+                        &mut ctx,
+                        &mut settle_deadline,
                     );
                 }
             }
@@ -1426,6 +1453,19 @@ fn commit_pending_hotkey(
         "lapmode: hardware mode hotkey (platform_profile={pp_str}) -> {}",
         target.as_str()
     );
+    apply_hotkey_target(target, cfg, overlays, topo, ctx, settle_deadline)
+}
+
+fn apply_hotkey_target(
+    target: PowerProfile,
+    cfg: &Config,
+    overlays: &mut RuntimeOverlays,
+    topo: &CpuTopology,
+    ctx: &mut DaemonCtx,
+    settle_deadline: &mut Option<Instant>,
+) -> bool {
+    let now = Instant::now();
+    let on_ac = linux::is_on_ac_power();
     if target != PowerProfile::Performance {
         overlays.set_turbo_seconds(now, 0);
     }

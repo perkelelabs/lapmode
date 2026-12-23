@@ -1555,6 +1555,7 @@ pub struct PlatformProfileHotkeyTracker {
     ppd_switch_until: Option<Instant>,
     expected_profile: Option<String>,
     pending: Option<PendingHotkey>,
+    last_key_press: Option<Instant>,
 }
 
 impl PlatformProfileHotkeyTracker {
@@ -1567,6 +1568,7 @@ impl PlatformProfileHotkeyTracker {
             ppd_switch_until: None,
             expected_profile: None,
             pending: None,
+            last_key_press: None,
         }
     }
 
@@ -1633,6 +1635,33 @@ impl PlatformProfileHotkeyTracker {
             self.last_profile = Some(pp.to_string());
         }
         self.pending = None;
+    }
+
+    /// Resolve a Mode key press reported by the kernel itself. Unlike sysfs changes it needs no
+    /// confirmation window, only debouncing. The kernel has already cycled `platform_profile`.
+    pub fn on_mode_key(
+        &mut self,
+        mode: PlatformProfileHotkeyMode,
+        current_profile: Option<&str>,
+        current_base: PowerProfile,
+        turbo_active: bool,
+        now: Instant,
+    ) -> Option<PowerProfile> {
+        self.pending = None;
+        let debounce = Duration::from_millis(PLATFORM_PROFILE_HOTKEY_DEBOUNCE_MS);
+        if self
+            .last_key_press
+            .is_some_and(|prev| now.duration_since(prev) < debounce)
+        {
+            return None;
+        }
+        self.last_key_press = Some(now);
+        resolve_hotkey_target_profile(
+            mode,
+            current_base,
+            turbo_active,
+            current_profile.unwrap_or_default(),
+        )
     }
 
     /// Observe a kernel `platform_profile` sysfs change and stage a confirmation deadline
@@ -5431,6 +5460,36 @@ mod tests {
             false,
             d2 + confirm + Duration::from_millis(100),
         ));
+    }
+
+    #[test]
+    fn mode_key_press_switches_immediately_and_debounces() {
+        use PlatformProfileHotkeyMode::{Off, Sync, Toggle};
+        use PowerProfile::{Balanced, Performance, PowerSaver};
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut tr = PlatformProfileHotkeyTracker::new(Some("performance".into()), false);
+
+        // Works even right after an AC change, when sysfs changes are not trusted.
+        tr.note_ac_change(true, t0);
+        let pp = Some("low-power");
+        assert_eq!(
+            tr.on_mode_key(Toggle, pp, Balanced, false, t0),
+            Some(Performance)
+        );
+        assert_eq!(
+            tr.on_mode_key(Toggle, pp, Performance, false, ms(100)),
+            None
+        );
+        assert_eq!(
+            tr.on_mode_key(Toggle, pp, Performance, false, ms(500)),
+            Some(Balanced)
+        );
+        assert_eq!(
+            tr.on_mode_key(Sync, pp, Balanced, false, ms(1000)),
+            Some(PowerSaver)
+        );
+        assert_eq!(tr.on_mode_key(Off, pp, Balanced, false, ms(2000)), None);
     }
 
     #[test]
