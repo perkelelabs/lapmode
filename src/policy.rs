@@ -958,12 +958,40 @@ fn is_terminal_multiplexer(p: &ProcessSnapshot) -> bool {
         "zellij",
         "dtach",
         "abduco",
+        "tyttyy",
     ];
     let comm = p.comm.to_ascii_lowercase();
     let exe = p.exe_name.as_deref().map(|s| s.to_ascii_lowercase());
     MUXES
         .iter()
         .any(|m| comm == *m || exe.as_deref() == Some(*m))
+}
+
+fn is_tyttyy(p: &ProcessSnapshot) -> bool {
+    p.comm.eq_ignore_ascii_case("tyttyy")
+        || p.exe_name
+            .as_deref()
+            .is_some_and(|e| e.eq_ignore_ascii_case("tyttyy"))
+}
+
+fn is_tyttyy_holder(p: &ProcessSnapshot) -> bool {
+    is_tyttyy(p) && leaf_cgroup_unit(&p.cgroup).starts_with("tyttyy-holder-")
+}
+
+/// PyTTY tabs live in `tyttyy __holder` processes that own the PTY and relay its I/O.
+/// Returns the holder that `p` is or runs under, if any.
+fn tyttyy_holder<'a>(
+    p: &'a ProcessSnapshot,
+    by_pid: &HashMap<i32, &'a ProcessSnapshot>,
+) -> Option<&'a ProcessSnapshot> {
+    let mut cur = p;
+    for _ in 0..16 {
+        if is_tyttyy_holder(cur) {
+            return Some(cur);
+        }
+        cur = by_pid.get(&cur.ppid).copied()?;
+    }
+    None
 }
 
 /// Returns true only if `p` is attached directly to a terminal emulator / multiplexer PTY
@@ -1126,6 +1154,17 @@ pub fn classify_processes(
 
     let terminal_focused = is_focused_terminal(overlays) && overlays.is_focus_boost_active();
     let vt_focus_boost = overlays.is_vt_focus_active() && overlays.is_focus_boost_active();
+    // Holders relaying I/O for the PTY the user is typing in.
+    let active_holders: HashSet<i32> = procs
+        .iter()
+        .filter(|p| {
+            terminal_focused
+                && tty_pts_minor(p.tty_nr).is_some_and(|m| overlays.active_pty_minors.contains(&m))
+        })
+        .filter_map(|p| by_pid.get(&p.ppid))
+        .filter(|parent| is_tyttyy_holder(parent))
+        .map(|parent| parent.pid)
+        .collect();
 
     for p in procs {
         if p.pid <= 2 || p.ppid == 2 || p.is_kernel_thread {
@@ -1179,6 +1218,27 @@ pub fn classify_processes(
         {
             no_inherit_vip.insert(p.pid);
             continue;
+        }
+
+        // `tyttyy serve` creates every new PyTTY tab, and children inherit its CPU affinity, so
+        // boosting it starts new shells on P-cores. Holders are boosted only for the active PTY,
+        // and a newly opened tab as a whole for `startup_boost_secs`.
+        if terminal_focused && !is_container_cgroup(&p.cgroup) {
+            let fresh_tab = || {
+                tyttyy_holder(p, &by_pid)
+                    .zip(overlays.uptime_ticks)
+                    .is_some_and(|(holder, now)| {
+                        now.saturating_sub(holder.starttime)
+                            < cfg.startup_boost_secs.saturating_mul(100)
+                    })
+            };
+            if (is_tyttyy(p) && !is_tyttyy_holder(p))
+                || active_holders.contains(&p.pid)
+                || fresh_tab()
+            {
+                no_inherit_vip.insert(p.pid);
+                continue;
+            }
         }
 
         // Explicit `always_vip` overrides match even inside terminal-spawned scopes
@@ -2484,6 +2544,70 @@ mod tests {
         assert_eq!(map[&1294291], ProcessClass::Other); // podman -> LP-E
         assert_eq!(map[&1300271], ProcessClass::Other); // container rustc -> LP-E
         assert_eq!(map[&1267999], ProcessClass::Other); // idle child zsh -> LP-E
+    }
+
+    #[test]
+    fn focused_pytty_boosts_tyttyy_server_active_tab_and_fresh_tabs_only() {
+        let cfg = Config::default();
+        let pts = |minor: i32| (136 << 8) | minor;
+        let app = "0::/user.slice/user-1000.slice/user@1000.service/app.slice";
+        let mk = |pid: i32, ppid: i32, name: &str, unit: &str, tty: i32, start: u64| {
+            let mut p = mk_proc(pid, ppid, name, Some(name), &format!("{app}/{unit}"));
+            p.tty_nr = tty;
+            p.pgrp = pid;
+            p.tpgid = if tty > 0 { pid } else { -1 };
+            p.starttime = start;
+            p
+        };
+        let holder =
+            |id: &str| format!("app-com.perkelelabs.Tyttyy.slice/tyttyy-holder-{id}.scope");
+        let procs = vec![
+            mk(100, 1, "tyttyy", "flatpak-session-helper.service", 0, 10),
+            // Active tab.
+            mk(200, 1, "tyttyy", &holder("a"), 0, 20),
+            mk(201, 200, "zsh", &holder("a"), pts(1), 20),
+            // Old inactive tab.
+            mk(300, 1, "tyttyy", &holder("b"), 0, 20),
+            mk(301, 300, "claude", &holder("b"), pts(2), 20),
+            // Tab opened two seconds ago, nothing typed yet.
+            mk(400, 100, "tyttyy", &holder("c"), 0, 99_800),
+            mk(401, 400, "zsh", &holder("c"), pts(3), 99_801),
+            // New process in an old inactive tab is not a new tab.
+            mk(302, 301, "rg", &holder("b"), 0, 99_900),
+        ];
+        assert_eq!(eligible_terminal_pty_minors(&procs), HashSet::from([1, 2, 3]));
+
+        let mut ov = RuntimeOverlays {
+            uptime_ticks: Some(100_000),
+            ..Default::default()
+        };
+        ov.active_pty_minors.insert(1);
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(50),
+                tokens: vec!["com.perkelelabs.pytty".into(), "pytty".into()],
+            },
+            Instant::now(),
+            Duration::ZERO,
+        );
+        let map = classify_processes(&procs, &cfg, &ov);
+        for pid in [100, 200, 201, 400, 401] {
+            assert_eq!(map[&pid], ProcessClass::Vip, "pid {pid}");
+        }
+        for pid in [300, 301, 302] {
+            assert_eq!(map[&pid], ProcessClass::Other, "pid {pid}");
+        }
+
+        ov.set_focus(
+            FocusTarget {
+                pid: Some(9000),
+                tokens: vec!["firefox".into()],
+            },
+            Instant::now(),
+            Duration::ZERO,
+        );
+        let map = classify_processes(&procs, &cfg, &ov);
+        assert!(map.values().all(|c| *c == ProcessClass::Other));
     }
 
     #[test]
