@@ -1055,7 +1055,7 @@ struct DaemonCtx {
     last_base_profile: PowerProfile,
     drain_platform_profile: bool,
     last_drift_fix: Option<Instant>,
-    cgroup_idle: cgroup::CgroupIdleSteering,
+    cgroup_steering: cgroup::CgroupSteering,
     kbd_eco: policy::KbdBacklightEcoTracker,
 }
 
@@ -1151,7 +1151,7 @@ fn run_daemon(config_path: &str) {
         last_base_profile: init_base,
         drain_platform_profile: false,
         last_drift_fix: None,
-        cgroup_idle: cgroup::CgroupIdleSteering::load(),
+        cgroup_steering: cgroup::CgroupSteering::load(),
         kbd_eco: policy::KbdBacklightEcoTracker::default(),
     };
     let mut settle_deadline: Option<Instant> = None;
@@ -1242,7 +1242,7 @@ fn run_daemon(config_path: &str) {
                         let _ = linux::write_platform_profile(&restore_pp);
                     }
                 }
-                ctx.cgroup_idle.restore_all();
+                ctx.cgroup_steering.restore_all();
                 restore_all(&mut ctx.state, &topo);
                 let _ = fs::remove_file(linux::SOCKET_PATH);
             }
@@ -2300,8 +2300,12 @@ fn reconcile_once(
     let classes = classify_processes(&procs, cfg, overlays);
     // Release the foreground from background cgroups before the slower per-thread pass.
     let cgroup_writes = ctx
-        .cgroup_idle
-        .apply(&cgroup::desired_idle_cgroups(&procs, &classes));
+        .cgroup_steering
+        .apply(
+            &cgroup::background_cgroups(&procs, &classes),
+            cfg.profile_settings_for(effective, on_ac)
+                .background_budget_millicpus(topo.all_cpus.len()),
+        );
     let idle_quiet = policy::is_idle_quiet(overlays, effective, &procs, &classes, cfg);
     ctx.last_idle_quiet = idle_quiet;
 

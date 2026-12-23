@@ -85,12 +85,20 @@ pub struct ProfileSettings {
     pub vip_uclamp_max: u32,
     pub vip_nice: i32,
     pub other_cpus: CpuPool,
+    /// CPU budget of each background cgroup as a percentage of the whole machine (`0` = none).
+    pub other_cpu_budget_pct: u32,
     pub other_uclamp_min: u32,
     pub other_uclamp_max: u32,
     pub other_nice: i32,
 }
 
 impl ProfileSettings {
+    /// Background budget in thousandths of a CPU, at least one full CPU.
+    pub fn background_budget_millicpus(&self, cpu_count: usize) -> Option<u64> {
+        (self.other_cpu_budget_pct > 0)
+            .then(|| (u64::from(self.other_cpu_budget_pct) * cpu_count as u64 * 10).max(1000))
+    }
+
     /// Returns true when this profile applies no per-thread CPU pinning,
     /// uclamp bounds, or nice adjustments (flat kernel default passthrough).
     pub fn is_passthrough(&self) -> bool {
@@ -486,7 +494,8 @@ impl Default for Config {
                 vip_uclamp_min: 256,
                 vip_uclamp_max: 1024,
                 vip_nice: -5,
-                other_cpus: CpuPool::EffHalf,
+                other_cpus: CpuPool::All,
+                other_cpu_budget_pct: 25,
                 other_uclamp_min: 0,
                 other_uclamp_max: 256,
                 other_nice: 19,
@@ -503,7 +512,8 @@ impl Default for Config {
                 vip_uclamp_min: 768,
                 vip_uclamp_max: 1024,
                 vip_nice: -5,
-                other_cpus: CpuPool::EffHalf,
+                other_cpus: CpuPool::All,
+                other_cpu_budget_pct: 25,
                 other_uclamp_min: 0,
                 other_uclamp_max: 256,
                 other_nice: 15,
@@ -520,7 +530,8 @@ impl Default for Config {
                 vip_uclamp_min: 768,
                 vip_uclamp_max: 1024,
                 vip_nice: -5,
-                other_cpus: CpuPool::Eff,
+                other_cpus: CpuPool::All,
+                other_cpu_budget_pct: 50,
                 other_uclamp_min: 0,
                 other_uclamp_max: 1024,
                 other_nice: 5,
@@ -538,6 +549,7 @@ impl Default for Config {
                 vip_uclamp_max: 1024,
                 vip_nice: -5,
                 other_cpus: CpuPool::All,
+                other_cpu_budget_pct: 75,
                 other_uclamp_min: 0,
                 other_uclamp_max: 1024,
                 other_nice: 19,
@@ -737,6 +749,9 @@ fn apply_scalar(cfg: &mut Config, section: &str, key: &str, val: &str) -> Result
         }
         "vip_nice" => profile.vip_nice = val.parse().map_err(|_| format!("invalid i32 '{val}'"))?,
         "other_cpus" => profile.other_cpus = CpuPool::parse(&parse_string(val)?)?,
+        "other_cpu_budget_pct" => {
+            profile.other_cpu_budget_pct = val.parse().map_err(|_| format!("invalid u32 '{val}'"))?
+        }
         "other_uclamp_min" => {
             profile.other_uclamp_min = val.parse().map_err(|_| format!("invalid u32 '{val}'"))?
         }
@@ -773,19 +788,22 @@ mod tests {
         assert!(!cfg.power_saver.turbo);
         assert_eq!(cfg.power_saver.p_core_epp, "power");
         assert_eq!(cfg.power_saver.p_core_max_freq_mhz, 0);
-        assert_eq!(cfg.power_saver.other_cpus, CpuPool::EffHalf);
+        assert_eq!(cfg.power_saver.other_cpus, CpuPool::All);
+        assert_eq!(cfg.power_saver.background_budget_millicpus(8), Some(2000));
         assert_eq!(cfg.power_saver.e_core_max_freq_mhz, 1400);
         assert_eq!(cfg.power_saver.other_uclamp_max, 256);
         assert_eq!(cfg.power_saver.display_refresh_hz, 60);
         assert!(cfg.power_saver.kbd_backlight_off);
         assert_eq!(cfg.power_saver.vip_uclamp_min, 256);
         assert!(cfg.balanced.turbo);
-        assert_eq!(cfg.balanced.other_cpus, CpuPool::EffHalf);
+        assert_eq!(cfg.balanced.other_cpus, CpuPool::All);
+        assert_eq!(cfg.balanced.background_budget_millicpus(8), Some(2000));
         assert_eq!(cfg.balanced.e_core_max_freq_mhz, 1600);
         assert_eq!(cfg.balanced.display_refresh_hz, 0);
         assert!(!cfg.balanced.kbd_backlight_off);
         assert_eq!(cfg.balanced.vip_uclamp_min, 768);
-        assert_eq!(cfg.balanced_ac.other_cpus, CpuPool::Eff);
+        assert_eq!(cfg.balanced_ac.other_cpus, CpuPool::All);
+        assert_eq!(cfg.balanced_ac.background_budget_millicpus(8), Some(4000));
         assert_eq!(cfg.balanced_ac.e_core_epp, "balance_performance");
         assert_eq!(cfg.balanced_ac.e_core_max_freq_mhz, 0);
         assert_eq!(cfg.balanced_ac.other_uclamp_max, 1024);

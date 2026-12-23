@@ -163,8 +163,13 @@ pub fn resolve_other_cpus(
         cfg.profile_settings_for(profile, on_ac).other_cpus
     } else if let Some(ov) = bg_pool_override {
         ov
-    } else if idle_quiet && !on_ac {
-        CpuPool::EffSingle
+    } else if idle_quiet {
+        // Nobody is waiting on the foreground, so let P-cores sleep.
+        if on_ac {
+            CpuPool::Eff
+        } else {
+            CpuPool::EffSingle
+        }
     } else {
         cfg.profile_settings_for(profile, on_ac).other_cpus
     }
@@ -2955,11 +2960,11 @@ mod tests {
                 &cfg,
             )
             .unwrap();
-        assert_eq!(t_other.cpu_pool, CpuPool::EffHalf);
+        assert_eq!(t_other.cpu_pool, CpuPool::All);
         assert_eq!(t_other.uclamp_max, 256);
         assert_eq!(t_other.nice, Some(15));
 
-        // On AC power in Balanced, background unlocks all LP-E cores (`Eff`) at higher uclamp
+        // On AC power in Balanced, background runs at higher uclamp
         let t_other_ac = st
             .plan_thread(
                 other,
@@ -2972,7 +2977,7 @@ mod tests {
                 &cfg,
             )
             .unwrap();
-        assert_eq!(t_other_ac.cpu_pool, CpuPool::Eff);
+        assert_eq!(t_other_ac.cpu_pool, CpuPool::All);
         assert_eq!(t_other_ac.uclamp_max, 1024);
         assert_eq!(t_other_ac.nice, Some(5));
 
@@ -3046,7 +3051,7 @@ mod tests {
             starttime: 20,
         };
 
-        // A child thread spawned while its parent had vip_nice = -5 must still demote to LP-E!
+        // A child thread spawned while its parent had vip_nice = -5 must still be demoted!
         let t_tab = st
             .plan_thread(
                 leaked_tab,
@@ -3059,7 +3064,7 @@ mod tests {
                 &cfg,
             )
             .expect("previously VIP -5 thread must be demoted when backgrounded");
-        assert_eq!(t_tab.cpu_pool, CpuPool::EffHalf);
+        assert_eq!(t_tab.cpu_pool, CpuPool::All);
         assert_eq!(t_tab.uclamp_min, 0);
         assert_eq!(t_tab.uclamp_max, 256);
         assert_eq!(t_tab.nice, Some(15));
@@ -3275,7 +3280,7 @@ mod tests {
                 &cfg,
             )
             .unwrap();
-        assert_eq!(bg_active.cpu_pool, CpuPool::EffHalf);
+        assert_eq!(bg_active.cpu_pool, CpuPool::All);
 
         let t_idle = st
             .plan_thread(
@@ -3293,7 +3298,7 @@ mod tests {
         assert_eq!(t_idle.uclamp_min, 0);
         assert_eq!(t_idle.nice, Some(0));
 
-        // Background drops automatically from e-half -> e-1 on battery during idle_quiet
+        // Background drops automatically to e-1 on battery during idle_quiet
         let bg_idle = st
             .plan_thread(
                 bg,
@@ -3338,7 +3343,7 @@ mod tests {
             .unwrap();
         assert_eq!(bg_idle_override.cpu_pool, CpuPool::Eff);
 
-        // Wakeup restores compositor to P-cores and background to e-half on battery
+        // Wakeup restores compositor to P-cores and background to all cores on battery
         let t_wake = st
             .plan_thread(
                 comp,
@@ -3366,7 +3371,7 @@ mod tests {
                 &cfg,
             )
             .unwrap();
-        assert_eq!(bg_wake.cpu_pool, CpuPool::EffHalf);
+        assert_eq!(bg_wake.cpu_pool, CpuPool::All);
 
         let sys_eco = PolicyState::desired_sysfs(
             PowerProfile::PowerSaver,
@@ -4589,7 +4594,7 @@ mod tests {
             starttime: 55,
         };
 
-        // Backgrounded browser is pinned to LP-E (`e-half`) on battery
+        // Backgrounded browser may use any core so it cannot starve while holding kernel locks
         let bg = st
             .plan_thread(
                 browser,
@@ -4602,7 +4607,7 @@ mod tests {
                 &cfg,
             )
             .unwrap();
-        assert_eq!(bg.cpu_pool, CpuPool::EffHalf);
+        assert_eq!(bg.cpu_pool, CpuPool::All);
 
         // Focusing browser in Balanced (battery) must target `CpuPool::Perf` (P-cores only),
         // forcing immediate kernel migration off throttled LP-E cores instead of widening to All.
@@ -6235,7 +6240,7 @@ mod tests {
         let cfg = Config::default();
         let mut policy = PolicyState::default();
 
-        // In power-saver, BackgroundDrm uses all LP-E cores with normal nice 0 and full uclamp,
+        // In power-saver, BackgroundDrm uses all cores with normal nice 0 and full uclamp,
         // normalizing previously applied lapmode batch nice (19) back to 0.
         let key_eco = ThreadKey {
             tid: 200,
@@ -6253,14 +6258,14 @@ mod tests {
                 &cfg,
             ),
             Some(ThreadTarget {
-                cpu_pool: CpuPool::Eff,
+                cpu_pool: CpuPool::All,
                 uclamp_min: 0,
                 uclamp_max: 1024,
                 nice: Some(0),
             })
         );
 
-        // In balanced on battery, BackgroundDrm also gets CpuPool::Eff and nice 0 (not e-half/15).
+        // In balanced on battery, BackgroundDrm also gets CpuPool::All and nice 0 (not 15).
         let key_bal = ThreadKey {
             tid: 201,
             starttime: 11,
@@ -6277,7 +6282,7 @@ mod tests {
                 &cfg,
             ),
             Some(ThreadTarget {
-                cpu_pool: CpuPool::Eff,
+                cpu_pool: CpuPool::All,
                 uclamp_min: 0,
                 uclamp_max: 1024,
                 nice: Some(0),

@@ -1,9 +1,14 @@
 //! Cgroup-level CPU steering.
 //!
-//! `nice` only orders tasks inside one cgroup. systemd puts every app, terminal pane, and
-//! container in its own cgroup, so a `nice 19` build still competes on equal terms with the
-//! focused app. Marking background-only cgroups `cpu.idle=1` lets any foreground wakeup
-//! preempt them immediately, while they still use all otherwise idle CPU time.
+//! `nice` only orders tasks inside one cgroup, and systemd puts every app, terminal pane, and
+//! container in its own. Background-only cgroups therefore get a low `cpu.weight` and a
+//! `cpu.max` budget.
+//!
+//! They are deliberately neither `cpu.idle` nor pinned to a few cores: background tasks share
+//! kernel locks (btrfs trees, DRM reservations) with the focused app, and a starved lock holder
+//! stalls the foreground for as long as it waits for a CPU. `cpu.max` throttles tasks only on
+//! return to user space, where they hold no kernel locks, so the budget keeps cores free
+//! without causing that priority inversion.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -14,6 +19,10 @@ use crate::policy::{ProcessClass, ProcessSnapshot, is_container_cgroup};
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const STATE_PATH: &str = "/run/lapmode/cgroup-idle.tsv";
 const DEFAULT_WEIGHT: u32 = 100;
+const BACKGROUND_WEIGHT: u32 = 20;
+const DEFAULT_MAX: &str = "max 100000";
+/// Short enough that a spent budget delays background work by milliseconds, not a full 100 ms.
+const QUOTA_PERIOD_US: u64 = 10_000;
 
 /// Steerable cgroups of a process: every node below `user@<uid>.service` down to and including
 /// its systemd unit. Shared top-level slices and cgroups nested inside a unit are left out.
@@ -44,10 +53,10 @@ fn steerable_nodes(cgroup: &str) -> Vec<String> {
     nodes
 }
 
-/// Cgroups whose processes are all background work. Units holding a VIP, exempt, or DRM client
+/// Topmost cgroups whose processes are all background work. Units holding a VIP, exempt, or DRM client
 /// process keep their normal weight (DRM clients share locks with the compositor). Containers
 /// are always background unless explicitly boosted, whatever their processes are called.
-pub fn desired_idle_cgroups(
+pub fn background_cgroups(
     procs: &[ProcessSnapshot],
     classes: &HashMap<i32, ProcessClass>,
 ) -> BTreeSet<String> {
@@ -64,19 +73,50 @@ pub fn desired_idle_cgroups(
         };
         set.extend(steerable_nodes(&p.cgroup));
     }
-    &background - &foreground
+    let only_background = &background - &foreground;
+    only_background
+        .iter()
+        .filter(|cg| {
+            cg.rsplit_once('/')
+                .is_none_or(|(parent, _)| !only_background.contains(parent))
+        })
+        .cloned()
+        .collect()
 }
 
-/// Applies `cpu.idle` and remembers the original `cpu.weight`, which the kernel resets to the
-/// default when `cpu.idle` is cleared. The state is mirrored to `/run` to survive a crash.
+/// CPU bandwidth of a `cpu.max` value in thousandths of a CPU (`None` = unlimited).
+fn max_millicpus(max: &str) -> Option<u64> {
+    let mut fields = max.split_whitespace();
+    let quota: u64 = fields.next()?.parse().ok()?;
+    let period: u64 = fields.next().and_then(|v| v.parse().ok()).unwrap_or(100_000);
+    Some(quota.saturating_mul(1000) / period.max(1))
+}
+
+/// `cpu.max` for a background cgroup, never looser than the limit it already had.
+fn background_max(original: &str, budget_millicpus: Option<u64>) -> String {
+    match (budget_millicpus, max_millicpus(original)) {
+        (None, _) => original.to_string(),
+        (Some(budget), Some(own)) if own <= budget => original.to_string(),
+        (Some(budget), _) => format!("{} {QUOTA_PERIOD_US}", budget * QUOTA_PERIOD_US / 1000),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Original {
+    weight: u32,
+    max: String,
+}
+
+/// Applies the background weight and budget and remembers the original values. The state is
+/// mirrored to `/run` to survive a crash.
 #[derive(Debug)]
-pub struct CgroupIdleSteering {
+pub struct CgroupSteering {
     root: PathBuf,
     state_path: PathBuf,
-    managed: BTreeMap<String, u32>,
+    managed: BTreeMap<String, Original>,
 }
 
-impl CgroupIdleSteering {
+impl CgroupSteering {
     pub fn load() -> Self {
         Self::with_paths(CGROUP_ROOT.into(), STATE_PATH.into())
     }
@@ -86,8 +126,12 @@ impl CgroupIdleSteering {
             .unwrap_or_default()
             .lines()
             .filter_map(|line| {
-                let (weight, path) = line.split_once('\t')?;
-                Some((path.to_string(), weight.parse().ok()?))
+                let mut fields = line.split('\t');
+                let weight = fields.next()?.parse().ok()?;
+                let path = fields.next()?.to_string();
+                // Older versions stored no `cpu.max` because they never changed it.
+                let max = fields.next().unwrap_or(DEFAULT_MAX).to_string();
+                Some((path, Original { weight, max }))
             })
             .collect();
         Self {
@@ -102,7 +146,8 @@ impl CgroupIdleSteering {
     }
 
     /// Returns the number of cgroups changed. Foreground cgroups are released first.
-    pub fn apply(&mut self, desired: &BTreeSet<String>) -> usize {
+    /// `budget_millicpus` limits each background cgroup (`None` = weight only).
+    pub fn apply(&mut self, desired: &BTreeSet<String>, budget_millicpus: Option<u64>) -> usize {
         let before = self.managed.clone();
         let release: Vec<String> = self
             .managed
@@ -113,23 +158,35 @@ impl CgroupIdleSteering {
         let mut changed = 0;
         for cg in release {
             let dir = self.dir(&cg);
-            let weight = self.managed[&cg];
-            if !dir.join("cpu.idle").exists() || release_idle(&dir, weight) {
+            let original = &self.managed[&cg];
+            if !dir.join("cpu.weight").exists() || set_cpu(&dir, original.weight, &original.max) {
                 self.managed.remove(&cg);
                 changed += 1;
             }
         }
         for cg in desired {
             let dir = self.dir(cg);
-            // Already idle: either managed by us or set by someone else. Leave it alone.
-            if read_u32(&dir.join("cpu.idle")) != Some(0) {
+            let (Some(weight), Some(max)) = (
+                read_u32(&dir.join("cpu.weight")),
+                read_trimmed(&dir.join("cpu.max")),
+            ) else {
                 continue;
-            }
-            let weight = read_u32(&dir.join("cpu.weight")).unwrap_or(DEFAULT_WEIGHT);
-            if fs::write(dir.join("cpu.idle"), "1").is_ok() {
-                self.managed.insert(cg.clone(), weight);
+            };
+            let original = self.managed.get(cg).cloned().unwrap_or_else(|| Original {
+                // `cpu.idle` cgroups report weight 0, which cannot be written back.
+                weight: if weight == 0 { DEFAULT_WEIGHT } else { weight },
+                max: max.clone(),
+            });
+            let want_weight = original.weight.min(BACKGROUND_WEIGHT);
+            let want_max = background_max(&original.max, budget_millicpus);
+            // Compare live values so limits rewritten by systemd are applied again.
+            if weight != want_weight || max != want_max {
+                if !set_cpu(&dir, want_weight, &want_max) {
+                    continue;
+                }
                 changed += 1;
             }
+            self.managed.insert(cg.clone(), original);
         }
         if self.managed != before {
             self.save();
@@ -138,28 +195,36 @@ impl CgroupIdleSteering {
     }
 
     pub fn restore_all(&mut self) {
-        self.apply(&BTreeSet::new());
+        self.apply(&BTreeSet::new(), None);
     }
 
     fn save(&self) {
         let body: String = self
             .managed
             .iter()
-            .map(|(path, weight)| format!("{weight}\t{path}\n"))
+            .map(|(path, o)| format!("{}\t{path}\t{}\n", o.weight, o.max))
             .collect();
         if let Err(e) = fs::write(&self.state_path, body) {
-            eprintln!("lapmode: failed to save cgroup idle state: {e}");
+            eprintln!("lapmode: failed to save cgroup state: {e}");
         }
     }
 }
 
-fn read_u32(path: &Path) -> Option<u32> {
-    fs::read_to_string(path).ok()?.trim().parse().ok()
+fn read_trimmed(path: &Path) -> Option<String> {
+    Some(fs::read_to_string(path).ok()?.trim().to_string())
 }
 
-fn release_idle(dir: &Path, weight: u32) -> bool {
-    fs::write(dir.join("cpu.idle"), "0").is_ok()
-        && fs::write(dir.join("cpu.weight"), weight.to_string()).is_ok()
+fn read_u32(path: &Path) -> Option<u32> {
+    read_trimmed(path)?.parse().ok()
+}
+
+fn set_cpu(dir: &Path, weight: u32, max: &str) -> bool {
+    // A cgroup left `cpu.idle` by an older version rejects weight writes.
+    if read_u32(&dir.join("cpu.idle")) == Some(1) && fs::write(dir.join("cpu.idle"), "0").is_err() {
+        return false;
+    }
+    fs::write(dir.join("cpu.weight"), weight.to_string()).is_ok()
+        && fs::write(dir.join("cpu.max"), max).is_ok()
 }
 
 #[cfg(test)]
@@ -185,7 +250,7 @@ mod tests {
         }
     }
 
-    fn idle(items: &[(&str, ProcessClass)]) -> Vec<String> {
+    fn background(items: &[(&str, ProcessClass)]) -> Vec<String> {
         let procs: Vec<_> = items
             .iter()
             .enumerate()
@@ -196,26 +261,22 @@ mod tests {
             .enumerate()
             .map(|(i, (_, class))| (i as i32 + 10, *class))
             .collect();
-        desired_idle_cgroups(&procs, &classes)
+        background_cgroups(&procs, &classes)
             .into_iter()
             .map(|p| p.strip_prefix(&format!("{UM}/")).unwrap().to_string())
             .collect()
     }
 
     #[test]
-    fn background_slice_is_idle_as_a_whole() {
+    fn background_slice_is_limited_as_a_whole() {
         use ProcessClass::*;
         assert_eq!(
-            idle(&[
+            background(&[
                 ("app.slice/app-term.slice/a.scope", Other),
                 ("app.slice/app-term.slice/b.scope", Other),
                 ("app.slice/app-focused.scope", Vip),
             ]),
-            [
-                "app.slice/app-term.slice",
-                "app.slice/app-term.slice/a.scope",
-                "app.slice/app-term.slice/b.scope"
-            ]
+            ["app.slice/app-term.slice"]
         );
     }
 
@@ -223,7 +284,7 @@ mod tests {
     fn foreground_unit_keeps_its_ancestors_runnable() {
         use ProcessClass::*;
         assert_eq!(
-            idle(&[
+            background(&[
                 ("app.slice/app-term.slice/a.scope", Vip),
                 ("app.slice/app-term.slice/a.scope", Other),
                 ("app.slice/app-term.slice/b.scope", Other),
@@ -233,10 +294,10 @@ mod tests {
     }
 
     #[test]
-    fn drm_clients_exempt_and_session_units_are_never_idle() {
+    fn drm_clients_exempt_and_session_units_are_never_limited() {
         use ProcessClass::*;
         assert!(
-            idle(&[
+            background(&[
                 ("app.slice/app-chat.scope", BackgroundDrm),
                 ("app.slice/dbus.service", Exempt),
                 ("session.slice/helper.service", Other),
@@ -250,10 +311,10 @@ mod tests {
     fn containers_are_background_unless_boosted_and_stop_at_the_unit() {
         use ProcessClass::*;
         assert_eq!(
-            idle(&[("user.slice/libpod-1.scope/container", Exempt)]),
-            ["user.slice", "user.slice/libpod-1.scope"]
+            background(&[("user.slice/libpod-1.scope/container", Exempt)]),
+            ["user.slice"]
         );
-        assert!(idle(&[("user.slice/libpod-1.scope/container", Vip)]).is_empty());
+        assert!(background(&[("user.slice/libpod-1.scope/container", Vip)]).is_empty());
     }
 
     #[test]
@@ -263,28 +324,50 @@ mod tests {
     }
 
     #[test]
-    fn steering_restores_weight_across_restart_and_skips_foreign_idle() {
+    fn budget_never_loosens_an_existing_limit() {
+        assert_eq!(background_max("max 100000", Some(2000)), "20000 10000");
+        assert_eq!(background_max("400000 100000", Some(2000)), "20000 10000");
+        assert_eq!(background_max("100000 100000", Some(2000)), "100000 100000");
+        assert_eq!(background_max("max 100000", None), "max 100000");
+    }
+
+    #[test]
+    fn steering_limits_reapplies_and_restores_across_restart() {
         let base = std::env::temp_dir().join(format!("lapmode-cgroup-{}", std::process::id()));
         let state = base.join("state.tsv");
-        for (name, idle, weight) in [("mine", "0", "20"), ("foreign", "1", "0")] {
+        for (name, idle, weight, max) in [
+            ("build", "0", "100", "max 100000"),
+            ("light", "0", "5", "100000 100000"),
+            ("old", "1", "0", "max 100000"),
+        ] {
             let dir = base.join(name);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("cpu.idle"), idle).unwrap();
             fs::write(dir.join("cpu.weight"), weight).unwrap();
+            fs::write(dir.join("cpu.max"), max).unwrap();
         }
-        let desired: BTreeSet<String> = ["/mine", "/foreign", "/gone"].map(String::from).into();
-        let mut first = CgroupIdleSteering::with_paths(base.clone(), state.clone());
-        assert_eq!(first.apply(&desired), 1);
-        assert_eq!(first.apply(&desired), 0);
-        assert_eq!(read_u32(&base.join("mine/cpu.idle")), Some(1));
+        // State written by a version that used `cpu.idle`.
+        fs::write(&state, "300\t/old\n").unwrap();
+        let get = |f: &str| read_trimmed(&base.join(f)).unwrap();
+        let desired: BTreeSet<String> = ["/build", "/light", "/gone"].map(String::from).into();
 
-        // The kernel drops the weight while a cgroup is idle; a restarted daemon restores it.
-        fs::write(base.join("mine/cpu.weight"), "0").unwrap();
-        let mut second = CgroupIdleSteering::with_paths(base.clone(), state);
+        let mut first = CgroupSteering::with_paths(base.clone(), state.clone());
+        assert_eq!(first.apply(&desired, Some(2000)), 2);
+        assert_eq!((get("old/cpu.idle"), get("old/cpu.weight")), ("0".into(), "300".into()));
+        assert_eq!((get("build/cpu.weight"), get("build/cpu.max")), ("20".into(), "20000 10000".into()));
+        assert_eq!((get("light/cpu.weight"), get("light/cpu.max")), ("5".into(), "100000 100000".into()));
+        assert_eq!(first.apply(&desired, Some(2000)), 0);
+
+        // systemd rewrites limits on daemon-reload.
+        fs::write(base.join("build/cpu.max"), "max 100000").unwrap();
+        assert_eq!(first.apply(&desired, Some(2000)), 1);
+        // A profile switch only changes the budget.
+        assert_eq!(first.apply(&desired, Some(6000)), 1);
+        assert_eq!(get("build/cpu.max"), "60000 10000");
+
+        let mut second = CgroupSteering::with_paths(base.clone(), state);
         second.restore_all();
-        assert_eq!(read_u32(&base.join("mine/cpu.idle")), Some(0));
-        assert_eq!(read_u32(&base.join("mine/cpu.weight")), Some(20));
-        assert_eq!(read_u32(&base.join("foreign/cpu.idle")), Some(1));
+        assert_eq!((get("build/cpu.weight"), get("build/cpu.max")), ("100".into(), "max 100000".into()));
         fs::remove_dir_all(base).unwrap();
     }
 }
