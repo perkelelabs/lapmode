@@ -1447,6 +1447,8 @@ pub const PLATFORM_PROFILE_INTERNAL_GRACE_MS: u64 = 500;
 pub const PLATFORM_PROFILE_AC_GRACE_MS: u64 = 3000;
 pub const PLATFORM_PROFILE_HOTKEY_DEBOUNCE_MS: u64 = 400;
 pub const PLATFORM_PROFILE_CONFIRM_MS: u64 = 350;
+/// Minimum spacing between drift corrections, in case the firmware keeps refusing the value.
+pub const PLATFORM_PROFILE_DRIFT_RETRY_SECS: u64 = 30;
 
 /// Expected ACPI `platform_profile` value written by TuneD for `base` on the given AC state.
 pub fn expected_platform_profile_for(
@@ -1466,6 +1468,32 @@ pub fn expected_platform_profile_for(
         }
     }
     None
+}
+
+/// Value to rewrite when the firmware has dropped `platform_profile` below what the active
+/// profile expects. Such a drop can cap the CPU package at a fraction of its normal power, and
+/// TuneD only writes the value on profile switches, so nothing else would ever correct it.
+pub fn platform_profile_drift_fix(
+    base: PowerProfile,
+    effective: PowerProfile,
+    on_ac: bool,
+    current: &str,
+    available_choices: &[String],
+) -> Option<String> {
+    fn rank(p: PowerProfile) -> u8 {
+        match p {
+            PowerProfile::PowerSaver => 0,
+            PowerProfile::Balanced => 1,
+            PowerProfile::Performance => 2,
+        }
+    }
+    if base != effective {
+        return None;
+    }
+    let expected = expected_platform_profile_for(base, on_ac, available_choices)?;
+    let cur_rank = rank(power_profile_from_platform_profile(current)?);
+    let expected_rank = rank(power_profile_from_platform_profile(&expected)?);
+    (cur_rank < expected_rank).then_some(expected)
 }
 
 /// Map a kernel ACPI `platform_profile` string to the corresponding `PowerProfile`.
@@ -1548,6 +1576,19 @@ impl PlatformProfileHotkeyTracker {
 
     pub fn next_deadline(&self) -> Option<Instant> {
         self.pending.as_ref().map(|p| p.confirm_at)
+    }
+
+    /// True while a hotkey press, AC change, or profile switch may still be settling.
+    pub fn is_settling(&self, now: Instant) -> bool {
+        self.pending.is_some()
+            || [
+                self.ac_grace_until,
+                self.internal_grace_until,
+                self.ppd_switch_until,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|until| now < until)
     }
 
     pub fn note_ac_change(&mut self, on_ac: bool, now: Instant) {
@@ -4036,6 +4077,39 @@ mod tests {
         let m2_back = classify_processes(&procs, &cfg, &ov);
         assert_eq!(m2_back[&100], ProcessClass::Vip);
         assert_eq!(m2_back[&115046], ProcessClass::Other);
+    }
+
+    #[test]
+    fn platform_profile_drift_is_only_corrected_upwards() {
+        use PowerProfile::*;
+        let choices = ["low-power", "balanced", "performance"].map(String::from);
+        let fix = |base, effective, on_ac, cur| {
+            platform_profile_drift_fix(base, effective, on_ac, cur, &choices)
+        };
+        assert_eq!(
+            fix(Performance, Performance, true, "low-power").as_deref(),
+            Some("performance")
+        );
+        assert_eq!(
+            fix(Balanced, Balanced, true, "low-power").as_deref(),
+            Some("balanced")
+        );
+        assert_eq!(fix(Performance, Performance, true, "performance"), None);
+        assert_eq!(fix(Balanced, Balanced, false, "low-power"), None);
+        assert_eq!(fix(PowerSaver, PowerSaver, true, "balanced"), None);
+        // Temporary overrides have their own save/restore path.
+        assert_eq!(fix(Balanced, Performance, true, "low-power"), None);
+        assert_eq!(fix(Performance, Performance, true, "custom"), None);
+    }
+
+    #[test]
+    fn platform_profile_tracker_reports_settling_window() {
+        let now = Instant::now();
+        let mut t = PlatformProfileHotkeyTracker::new(Some("performance".into()), true);
+        assert!(!t.is_settling(now));
+        t.note_ac_change(true, now);
+        assert!(t.is_settling(now + Duration::from_millis(100)));
+        assert!(!t.is_settling(now + Duration::from_millis(PLATFORM_PROFILE_AC_GRACE_MS)));
     }
 
     #[test]

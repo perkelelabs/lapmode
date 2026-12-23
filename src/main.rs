@@ -1,3 +1,4 @@
+mod cgroup;
 mod config;
 mod energy;
 mod linux;
@@ -1052,6 +1053,8 @@ struct DaemonCtx {
     pp_hotkey: policy::PlatformProfileHotkeyTracker,
     last_base_profile: PowerProfile,
     drain_platform_profile: bool,
+    last_drift_fix: Option<Instant>,
+    cgroup_idle: cgroup::CgroupIdleSteering,
     kbd_eco: policy::KbdBacklightEcoTracker,
 }
 
@@ -1145,6 +1148,8 @@ fn run_daemon(config_path: &str) {
         pp_hotkey: policy::PlatformProfileHotkeyTracker::new(init_pp, init_on_ac),
         last_base_profile: init_base,
         drain_platform_profile: false,
+        last_drift_fix: None,
+        cgroup_idle: cgroup::CgroupIdleSteering::load(),
         kbd_eco: policy::KbdBacklightEcoTracker::default(),
     };
     let mut settle_deadline: Option<Instant> = None;
@@ -1235,6 +1240,7 @@ fn run_daemon(config_path: &str) {
                         let _ = linux::write_platform_profile(&restore_pp);
                     }
                 }
+                ctx.cgroup_idle.restore_all();
                 restore_all(&mut ctx.state, &topo);
                 let _ = fs::remove_file(linux::SOCKET_PATH);
             }
@@ -2252,6 +2258,10 @@ fn reconcile_once(
     }
 
     let classes = classify_processes(&procs, cfg, overlays);
+    // Release the foreground from background cgroups before the slower per-thread pass.
+    let cgroup_writes = ctx
+        .cgroup_idle
+        .apply(&cgroup::desired_idle_cgroups(&procs, &classes));
     let idle_quiet = policy::is_idle_quiet(overlays, effective, &procs, &classes, cfg);
     ctx.last_idle_quiet = idle_quiet;
 
@@ -2302,6 +2312,26 @@ fn reconcile_once(
         ) && linux::write_platform_profile(&restore_pp)
         {
             ctx.pp_hotkey.note_internal_write(&restore_pp, now);
+            ctx.drain_platform_profile = true;
+            sysfs_writes += 1;
+        }
+    } else if !ctx.pp_hotkey.is_settling(now)
+        && ctx.last_drift_fix.is_none_or(|t| {
+            now.duration_since(t) >= Duration::from_secs(policy::PLATFORM_PROFILE_DRIFT_RETRY_SECS)
+        })
+        && let Some(cur_pp) = linux::read_platform_profile()
+        && let Some(target_pp) = policy::platform_profile_drift_fix(
+            base_profile,
+            effective,
+            on_ac,
+            &cur_pp,
+            &linux::read_platform_profile_choices(),
+        )
+    {
+        ctx.last_drift_fix = Some(now);
+        eprintln!("lapmode: platform_profile drifted to {cur_pp}, restoring {target_pp}");
+        if linux::write_platform_profile(&target_pp) {
+            ctx.pp_hotkey.note_internal_write(&target_pp, now);
             ctx.drain_platform_profile = true;
             sysfs_writes += 1;
         }
@@ -2478,7 +2508,7 @@ fn reconcile_once(
         ctx.last_full_sweep = now;
     }
 
-    if profile_changed || sysfs_writes > 0 || updated_threads > 0 {
+    if profile_changed || sysfs_writes > 0 || cgroup_writes > 0 || updated_threads > 0 {
         let idle_tag = if idle_quiet {
             " idle=quiet(p-sleep)"
         } else if overlays.user_input_idle {
@@ -2491,10 +2521,11 @@ fn reconcile_once(
             ""
         };
         eprintln!(
-            "lapmode: reconciled effective={} focus={}{idle_tag} sysfs_writes={} updated_threads={} tracked={}",
+            "lapmode: reconciled effective={} focus={}{idle_tag} sysfs_writes={} cgroup_writes={} updated_threads={} tracked={}",
             effective.as_str(),
             overlays.focus_label().as_deref().unwrap_or("fallback"),
             sysfs_writes,
+            cgroup_writes,
             updated_threads,
             ctx.state.tracked_count()
         );
