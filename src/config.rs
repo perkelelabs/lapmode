@@ -120,6 +120,8 @@ pub struct Config {
     pub poll_interval_ms: u64,
     pub focus_grace_ms: u64,
     pub input_idle_secs: u64,
+    /// Free memory (MiB) to maintain by reclaiming from background cgroups (`0` = off).
+    pub background_reclaim_free_mb: u64,
     /// Cold-start P-core boost (seconds) for newly launched desktop apps (`app-*.scope` and
     /// `dbus-*.service`), excluding containers, background services, and children of already-running apps.
     pub startup_boost_secs: u64,
@@ -404,6 +406,7 @@ impl Default for Config {
             poll_interval_ms: 5000,
             focus_grace_ms: 3000,
             input_idle_secs: 10,
+            background_reclaim_free_mb: 1536,
             startup_boost_secs: 10,
             platform_profile_hotkey: PlatformProfileHotkeyMode::Toggle,
             always_vip: Vec::new(),
@@ -688,6 +691,12 @@ fn apply_scalar(cfg: &mut Config, section: &str, key: &str, val: &str) -> Result
                     .map_err(|_| format!("invalid integer '{val}'"))?;
                 return Ok(());
             }
+            "background_reclaim_free_mb" => {
+                cfg.background_reclaim_free_mb = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid integer '{val}'"))?;
+                return Ok(());
+            }
             "input_idle_secs" => {
                 cfg.input_idle_secs = val
                     .parse::<u64>()
@@ -787,6 +796,7 @@ mod tests {
         assert_eq!(cfg.poll_interval_ms, 5000);
         assert_eq!(cfg.focus_grace_ms, 3000);
         assert_eq!(cfg.input_idle_secs, 10);
+        assert_eq!(cfg.background_reclaim_free_mb, 1536);
         assert_eq!(cfg.startup_boost_secs, 10);
         assert_eq!(
             cfg.platform_profile_hotkey,

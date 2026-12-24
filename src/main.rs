@@ -5,6 +5,7 @@ mod energy;
 mod linux;
 mod policy;
 mod power_limit;
+mod reclaim;
 mod topology;
 mod tui;
 
@@ -1058,6 +1059,7 @@ struct DaemonCtx {
     drain_platform_profile: bool,
     last_drift_fix: Option<Instant>,
     cgroup_steering: cgroup::CgroupSteering,
+    background_reclaim: reclaim::BackgroundReclaim,
     kbd_eco: policy::KbdBacklightEcoTracker,
 }
 
@@ -1155,6 +1157,7 @@ fn run_daemon(config_path: &str) {
         drain_platform_profile: false,
         last_drift_fix: None,
         cgroup_steering: cgroup::CgroupSteering::load(),
+        background_reclaim: reclaim::BackgroundReclaim::start(),
         kbd_eco: policy::KbdBacklightEcoTracker::default(),
     };
     let mut settle_deadline: Option<Instant> = None;
@@ -2303,10 +2306,13 @@ fn reconcile_once(
 
     let classes = classify_processes(&procs, cfg, overlays);
     // Release the foreground from background cgroups before the slower per-thread pass.
+    let background = cgroup::background_cgroups(&procs, &classes);
+    ctx.background_reclaim
+        .update(background.iter(), cfg.background_reclaim_free_mb);
     let cgroup_writes = ctx
         .cgroup_steering
         .apply(
-            &cgroup::background_cgroups(&procs, &classes),
+            &background,
             cfg.profile_settings_for(effective, on_ac)
                 .background_budget_millicpus(topo.all_cpus.len()),
         );
