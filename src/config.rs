@@ -76,6 +76,8 @@ pub struct ProfileSettings {
     pub p_core_max_freq_mhz: u64,
     /// Optional per-CPU frequency ceiling (MHz) on E/LP-E cores (`0` = uncapped hardware max).
     pub e_core_max_freq_mhz: u64,
+    /// Sustained CPU package power limit in watts (`0` = leave the firmware limit).
+    pub package_power_limit_w: u32,
     /// Optional built-in display refresh rate cap (Hz) in GNOME Wayland (`0` = leave unchanged).
     pub display_refresh_hz: u32,
     /// Automatically turn off keyboard backlight while this profile is active, restoring on exit.
@@ -488,6 +490,7 @@ impl Default for Config {
                 e_core_epp: "power".into(),
                 p_core_max_freq_mhz: 0,
                 e_core_max_freq_mhz: 1400,
+                package_power_limit_w: 0,
                 display_refresh_hz: 60,
                 kbd_backlight_off: true,
                 vip_cpus: CpuPool::Perf,
@@ -506,6 +509,7 @@ impl Default for Config {
                 e_core_epp: "power".into(),
                 p_core_max_freq_mhz: 0,
                 e_core_max_freq_mhz: 1600,
+                package_power_limit_w: 0,
                 display_refresh_hz: 0,
                 kbd_backlight_off: false,
                 vip_cpus: CpuPool::Perf,
@@ -524,6 +528,7 @@ impl Default for Config {
                 e_core_epp: "balance_performance".into(),
                 p_core_max_freq_mhz: 0,
                 e_core_max_freq_mhz: 0,
+                package_power_limit_w: 15,
                 display_refresh_hz: 0,
                 kbd_backlight_off: false,
                 vip_cpus: CpuPool::Perf,
@@ -542,6 +547,7 @@ impl Default for Config {
                 e_core_epp: "performance".into(),
                 p_core_max_freq_mhz: 0,
                 e_core_max_freq_mhz: 0,
+                package_power_limit_w: 0,
                 display_refresh_hz: 0,
                 kbd_backlight_off: false,
                 vip_cpus: CpuPool::Perf,
@@ -729,6 +735,10 @@ fn apply_scalar(cfg: &mut Config, section: &str, key: &str, val: &str) -> Result
             profile.e_core_max_freq_mhz =
                 val.parse().map_err(|_| format!("invalid u64 '{val}'"))?;
         }
+        "package_power_limit_w" => {
+            profile.package_power_limit_w =
+                val.parse().map_err(|_| format!("invalid u32 '{val}'"))?;
+        }
         "display_refresh_hz" => {
             profile.display_refresh_hz =
                 val.parse().map_err(|_| format!("invalid u32 '{val}'"))?;
@@ -806,6 +816,8 @@ mod tests {
         assert_eq!(cfg.balanced_ac.background_budget_millicpus(8), Some(4000));
         assert_eq!(cfg.balanced_ac.e_core_epp, "balance_performance");
         assert_eq!(cfg.balanced_ac.e_core_max_freq_mhz, 0);
+        assert_eq!(cfg.balanced_ac.package_power_limit_w, 15);
+        assert_eq!(cfg.performance.package_power_limit_w, 0);
         assert_eq!(cfg.balanced_ac.other_uclamp_max, 1024);
         assert_eq!(cfg.balanced_ac.other_nice, 5);
         assert_eq!(cfg.performance.e_core_max_freq_mhz, 0);
@@ -953,6 +965,7 @@ performance_vts = ["*"]
         let toml = r#"
 [profiles.power-saver]
 p_core_max_freq_mhz = 1600
+package_power_limit_w = 9
 display_refresh_hz = 60
 kbd_backlight_off = true
 
@@ -962,6 +975,7 @@ kbd_backlight_off = false
 "#;
         let cfg = Config::parse_toml(toml).expect("valid eco display and freq caps must parse");
         assert_eq!(cfg.power_saver.p_core_max_freq_mhz, 1600);
+        assert_eq!(cfg.power_saver.package_power_limit_w, 9);
         assert_eq!(cfg.power_saver.display_refresh_hz, 60);
         assert!(cfg.power_saver.kbd_backlight_off);
         assert_eq!(cfg.balanced.display_refresh_hz, 0);

@@ -4,6 +4,7 @@ mod config;
 mod energy;
 mod linux;
 mod policy;
+mod power_limit;
 mod topology;
 mod tui;
 
@@ -1040,6 +1041,7 @@ struct DaemonCtx {
     last_history_save: Instant,
     manual_fan_override: bool,
     platform_profile_restore: Option<(String, PowerProfile, bool)>,
+    power_limit: power_limit::PackagePowerLimit,
     last_cpu_stat: HashMap<usize, (u64, u64)>,
     last_cpu_stat_ts: Option<Instant>,
     last_cpu_busy: HashMap<usize, u8>,
@@ -1136,6 +1138,7 @@ fn run_daemon(config_path: &str) {
         last_history_save: Instant::now(),
         manual_fan_override: false,
         platform_profile_restore: None,
+        power_limit: power_limit::PackagePowerLimit::new(),
         last_cpu_stat: linux::read_per_cpu_stat(),
         last_cpu_stat_ts: Some(Instant::now()),
         last_cpu_busy: HashMap::new(),
@@ -1242,6 +1245,7 @@ fn run_daemon(config_path: &str) {
                         let _ = linux::write_platform_profile(&restore_pp);
                     }
                 }
+                ctx.power_limit.apply(0);
                 ctx.cgroup_steering.restore_all();
                 restore_all(&mut ctx.state, &topo);
                 let _ = fs::remove_file(linux::SOCKET_PATH);
@@ -2381,6 +2385,13 @@ fn reconcile_once(
         }
     }
     sysfs_writes += linux::apply_sysfs(&desired_sysfs);
+    let power_limit_w = cfg
+        .profile_settings_for(effective, on_ac)
+        .package_power_limit_w;
+    if ctx.power_limit.apply(power_limit_w) {
+        eprintln!("lapmode: package power limit -> {power_limit_w} W (0 = firmware default)");
+        sysfs_writes += 1;
+    }
     let want_kbd_off = cfg
         .profile_settings_for(base_profile, on_ac)
         .kbd_backlight_off;

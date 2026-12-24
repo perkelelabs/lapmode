@@ -166,13 +166,14 @@ other_nice = 15
 
 [profiles.balanced-ac]
 # Balanced++ when plugged into AC power:
-# Background work gets half of the CPU time at full hardware speed (no MHz cap, uclamp_max=1024)
-# while focused apps keep P-core priority and platform_profile stays balanced
-# so fans stay calmer than full Performance.
+# Background work gets half of the CPU time per cgroup without a MHz cap, and focused apps keep
+# P-core priority. The sustained package power limit (RAPL PL1, about a 28 s average) keeps the
+# laptop cool under long builds while short bursts still get full turbo.
 turbo = true
 p_core_epp = "balance_performance"
 e_core_epp = "balance_performance"
 e_core_max_freq_mhz = 0
+package_power_limit_w = 15
 vip_cpus = "p"
 vip_uclamp_min = 768
 vip_uclamp_max = 1024
