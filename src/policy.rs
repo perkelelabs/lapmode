@@ -1490,7 +1490,11 @@ pub fn resolve_platform_profile_restore(
     if base == PowerProfile::Performance {
         return None;
     }
-    if base == saved_base && on_ac == saved_on_ac {
+    // A saved "performance" is itself a leftover (e.g. from rapid mode key presses): restoring it
+    // would keep the firmware in Performance after every temporary override.
+    let saved_is_stale =
+        power_profile_from_platform_profile(saved_profile) == Some(PowerProfile::Performance);
+    if base == saved_base && on_ac == saved_on_ac && !saved_is_stale {
         return Some(saved_profile.to_string());
     }
     let candidates: &[&str] = match base {
@@ -1535,8 +1539,9 @@ pub fn expected_platform_profile_for(
     None
 }
 
-/// Value to rewrite when the firmware has dropped `platform_profile` below what the active
-/// profile expects. Such a drop can cap the CPU package at a fraction of its normal power, and
+/// Value to rewrite when `platform_profile` has dropped below what the active profile expects, or
+/// is stuck at `performance` while the active profile is not Performance. A drop can cap the CPU
+/// package at a fraction of its normal power, and a stuck `performance` keeps the machine hot.
 /// TuneD only writes the value on profile switches, so nothing else would ever correct it.
 pub fn platform_profile_drift_fix(
     base: PowerProfile,
@@ -1558,7 +1563,9 @@ pub fn platform_profile_drift_fix(
     let expected = expected_platform_profile_for(base, on_ac, available_choices)?;
     let cur_rank = rank(power_profile_from_platform_profile(current)?);
     let expected_rank = rank(power_profile_from_platform_profile(&expected)?);
-    (cur_rank < expected_rank).then_some(expected)
+    let stuck_at_performance = cur_rank == rank(PowerProfile::Performance);
+    (cur_rank < expected_rank || (stuck_at_performance && expected_rank < cur_rank))
+        .then_some(expected)
 }
 
 /// Map a kernel ACPI `platform_profile` string to the corresponding `PowerProfile`.
@@ -4238,7 +4245,7 @@ mod tests {
     }
 
     #[test]
-    fn platform_profile_drift_is_only_corrected_upwards() {
+    fn platform_profile_drift_corrects_drops_and_stuck_performance() {
         use PowerProfile::*;
         let choices = ["low-power", "balanced", "performance"].map(String::from);
         let fix = |base, effective, on_ac, cur| {
@@ -4255,6 +4262,19 @@ mod tests {
         assert_eq!(fix(Performance, Performance, true, "performance"), None);
         assert_eq!(fix(Balanced, Balanced, false, "low-power"), None);
         assert_eq!(fix(PowerSaver, PowerSaver, true, "balanced"), None);
+        assert_eq!(
+            fix(Balanced, Balanced, true, "performance").as_deref(),
+            Some("balanced")
+        );
+        assert_eq!(
+            fix(Balanced, Balanced, false, "performance").as_deref(),
+            Some("low-power")
+        );
+        assert_eq!(
+            fix(PowerSaver, PowerSaver, true, "performance").as_deref(),
+            Some("low-power")
+        );
+        assert_eq!(fix(Balanced, Performance, true, "performance"), None);
         // Temporary overrides have their own save/restore path.
         assert_eq!(fix(Balanced, Performance, true, "low-power"), None);
         assert_eq!(fix(Performance, Performance, true, "custom"), None);
@@ -4331,6 +4351,20 @@ mod tests {
             )
             .as_deref(),
             Some("low-power")
+        );
+
+        // Saved value was already stuck at "performance" -> restores what the base expects
+        assert_eq!(
+            resolve_platform_profile_restore(
+                PowerProfile::Balanced,
+                true,
+                "performance",
+                PowerProfile::Balanced,
+                true,
+                &choices
+            )
+            .as_deref(),
+            Some("balanced")
         );
 
         // Base profile itself switched to Performance -> do not revert

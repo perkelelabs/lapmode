@@ -23,7 +23,7 @@ Standard Linux power modes are blunt global switches:
 
    - **Background cgroups get a CPU budget:** `nice` only orders tasks inside one cgroup, and systemd gives every app, terminal pane, and container its own. `lapmode` therefore gives cgroups that contain only background work a low `cpu.weight` and a `cpu.max` budget (`other_cpu_budget_pct`: 25% of the machine on battery, 50% on AC, 75% in Performance). The budget applies to each topmost background cgroup separately. Cgroups with a focused, exempt, or GPU-using process are not limited, and original values are restored on exit.
    - **No priority inversion:** background work is not packed onto a few cores or run as `cpu.idle`. It shares kernel locks (btrfs, DRM) with the focused app, and a starved lock holder stalls whatever you are typing in. `cpu.max` pauses tasks only outside the kernel, where they hold no such locks.
-   - **Firmware power drops are corrected:** if the firmware lowers ACPI `platform_profile` below what the active mode expects (which can cap the package at 13 W in Performance), `lapmode` restores it.
+   - **Firmware power drops are corrected:** if the firmware lowers ACPI `platform_profile` below what the active mode expects (which can cap the package at 13 W in Performance), `lapmode` restores it. A profile left stuck at `performance` outside Performance mode is corrected the same way.
 
 2. **Three native GNOME Power Modes that finally make sense:**
    - **Balanced *(default, clean top bar with no icon)* = Daily Driver:** Focused window gets full P-core turbo; background shares 25% of the CPU time with full `powersave` battery tweaks on battery.
