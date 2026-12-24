@@ -1249,6 +1249,7 @@ fn run_daemon(config_path: &str) {
                     }
                 }
                 ctx.power_limit.apply(0);
+                ctx.background_reclaim.stop();
                 ctx.cgroup_steering.restore_all();
                 restore_all(&mut ctx.state, &topo);
                 let _ = fs::remove_file(linux::SOCKET_PATH);
