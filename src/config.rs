@@ -244,7 +244,13 @@ pub fn normalize_vt_name(raw: &str) -> Option<String> {
     }
 }
 
+/// Like `parse_duration_uncapped`, limited to one hour.
 pub fn parse_duration_secs(raw: &str) -> Result<u64, String> {
+    parse_duration_uncapped(raw).map(|secs| secs.min(3600))
+}
+
+/// Parse `90`, `90s`, `5m`, `2h`, or `off` into seconds.
+pub fn parse_duration_uncapped(raw: &str) -> Result<u64, String> {
     let s = raw.trim().to_ascii_lowercase();
     if s == "off" || s == "0" || s == "cancel" {
         return Ok(0);
@@ -253,22 +259,22 @@ pub fn parse_duration_secs(raw: &str) -> Result<u64, String> {
         let v: u64 = num
             .parse()
             .map_err(|_| format!("invalid duration '{raw}'"))?;
-        return Ok(v.min(3600));
+        return Ok(v);
     }
     if let Some(num) = s.strip_suffix('m') {
         let v: u64 = num
             .parse()
             .map_err(|_| format!("invalid duration '{raw}'"))?;
-        return Ok((v.saturating_mul(60)).min(3600));
+        return Ok(v.saturating_mul(60));
     }
     if let Some(num) = s.strip_suffix('h') {
         let v: u64 = num
             .parse()
             .map_err(|_| format!("invalid duration '{raw}'"))?;
-        return Ok((v.saturating_mul(3600)).min(3600));
+        return Ok(v.saturating_mul(3600));
     }
     let v: u64 = s.parse().map_err(|_| format!("invalid duration '{raw}'"))?;
-    Ok(v.min(3600))
+    Ok(v)
 }
 
 impl Config {
@@ -873,6 +879,7 @@ mod tests {
         assert_eq!(parse_duration_secs("off").unwrap(), 0);
         assert_eq!(parse_duration_secs("2h").unwrap(), 3600);
         assert!(parse_duration_secs("nope").is_err());
+        assert_eq!(parse_duration_uncapped("2h").unwrap(), 7200);
     }
 
     #[test]

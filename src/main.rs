@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use config::{
     Config, PlatformProfileHotkeyMode, PowerProfile, VipOverrides, normalize_vip_pattern,
-    parse_duration_secs,
+    parse_duration_secs, parse_duration_uncapped,
 };
 use energy::{
     BatteryStatus, EnergyTracker, TelemetryHistory, app_group_name, format_duration, rapl_delta_uj,
@@ -73,6 +73,7 @@ fn main() {
         "turbo" => run_turbo(&args[2..]),
         "toggle" => run_toggle(),
         "profile" => run_profile(&args[2..]),
+        "boost" => run_boost(&args[2..]),
         "vip" => run_vip(&args[2..]),
         "focus" => run_focus_cmd(&args[2..]),
         other => {
@@ -111,6 +112,11 @@ fn print_usage() {
     println!(
         "  lapmode --full -- <CMD...>               Run a command with all-core Full Send lease"
     );
+    println!(
+        "  lapmode boost <PID|NAME>... [--for 30m]  Prioritize running processes and their children"
+    );
+    println!("  lapmode boost [list]                     Show prioritized processes");
+    println!("  lapmode boost off [PID|NAME]...          Stop prioritizing (all when no target)");
     println!(
         "  lapmode turbo <DURATION|off>             Temporary Full Send across all cores (e.g. 5m, off)"
     );
@@ -261,6 +267,150 @@ fn run_boosted(args: &[String]) {
             eprintln!("lapmode: failed to exec '{program}': {e}");
             process::exit(127);
         }
+    }
+}
+
+/// Live boosts as `(pid, remaining secs)`, where `0` means until the process exits.
+pub(crate) fn parse_boosts(status_json: &str) -> Vec<(i32, u64)> {
+    extract_json_string_array(status_json, "boosts")
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|entry| {
+            let (pid, secs) = entry.split_once(':')?;
+            Some((pid.parse().ok()?, secs.parse().ok()?))
+        })
+        .collect()
+}
+
+fn boost_lifetime(secs: u64) -> String {
+    if secs == 0 {
+        "until it exits".into()
+    } else {
+        format!("for {secs}s")
+    }
+}
+
+/// `lapmode boost`: prioritize processes that are already running.
+fn run_boost(args: &[String]) {
+    let fail = |msg: String| -> ! {
+        eprintln!("lapmode: {msg}");
+        process::exit(1);
+    };
+    let usage = |msg: &str| -> ! {
+        eprintln!("lapmode: {msg}");
+        eprintln!("Usage: lapmode boost <pid|name>... [--for <duration>]");
+        eprintln!("       lapmode boost [list]");
+        eprintln!("       lapmode boost off [pid|name]...");
+        process::exit(2);
+    };
+
+    let mut targets: Vec<&str> = Vec::new();
+    let mut secs = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--for" => match it.next().map(|d| parse_duration_uncapped(d)) {
+                Some(Ok(s)) if s > 0 => secs = Some(s),
+                Some(Err(e)) => usage(&e),
+                _ => usage("--for requires a duration such as 30m"),
+            },
+            a if a.starts_with('-') => usage(&format!("unknown option '{a}'")),
+            a => targets.push(a),
+        }
+    }
+    let sub = targets.first().copied().unwrap_or("list");
+    if secs.is_some() && matches!(sub, "list" | "off") {
+        usage("--for needs a process to boost");
+    }
+
+    let procs = linux::scan_processes();
+    let mut failed = false;
+    if matches!(sub, "list" | "off") {
+        let live = linux::send_control_command("STATUS").unwrap_or_else(|e| fail(e));
+        let boosts = parse_boosts(&live);
+        let name_of = |pid: i32| {
+            procs
+                .iter()
+                .find(|p| p.pid == pid)
+                .map_or("?", |p| p.comm.as_str())
+        };
+        if sub == "list" {
+            if boosts.is_empty() {
+                println!("lapmode: no boosted processes");
+            }
+            for (pid, secs) in boosts {
+                println!("{pid:<8} {:<18} {}", name_of(pid), boost_lifetime(secs));
+            }
+            return;
+        }
+        let boosted: Vec<policy::ProcessSnapshot> = procs
+            .iter()
+            .filter(|p| boosts.iter().any(|(pid, _)| *pid == p.pid))
+            .cloned()
+            .collect();
+        let mut pids: Vec<i32> = Vec::new();
+        if targets.len() == 1 {
+            pids.extend(boosts.iter().map(|(pid, _)| *pid));
+        }
+        for target in &targets[1..] {
+            let found = policy::resolve_boost_target(&boosted, target);
+            if found.is_empty() {
+                eprintln!("lapmode: '{target}' is not boosted");
+                failed = true;
+            }
+            pids.extend(found.iter().map(|p| p.pid));
+        }
+        for pid in pids {
+            match linux::send_control_command(&format!("UNBOOST_PID {pid}")) {
+                Ok(resp) if resp.starts_with("OK") => {
+                    println!("lapmode: {} ({pid}) is no longer boosted", name_of(pid));
+                }
+                Ok(e) | Err(e) => {
+                    eprintln!("lapmode: cannot unboost {pid}: {e}");
+                    failed = true;
+                }
+            }
+        }
+    } else {
+        let uid = unsafe { libc::getuid() };
+        let secs = secs.unwrap_or(0);
+        let mut found: Vec<&policy::ProcessSnapshot> = Vec::new();
+        for target in targets {
+            let all = policy::resolve_boost_target(&procs, target);
+            let own: Vec<_> = all
+                .iter()
+                .copied()
+                .filter(|p| p.pid != process::id() as i32 && linux::peer_owns_pid(uid, p.pid))
+                .collect();
+            if own.is_empty() {
+                if all.is_empty() {
+                    eprintln!("lapmode: no process matches '{target}'");
+                } else {
+                    eprintln!("lapmode: '{target}' belongs to another user");
+                }
+                failed = true;
+            }
+            found.extend(own);
+        }
+        for p in found {
+            match linux::send_control_command(&format!("BOOST_PID {} {secs}", p.pid)) {
+                Ok(resp) if resp.starts_with("OK") => {
+                    println!(
+                        "lapmode: boosting {} ({}) {}",
+                        p.comm,
+                        p.pid,
+                        boost_lifetime(secs)
+                    );
+                }
+                Ok(e) | Err(e) => {
+                    eprintln!("lapmode: cannot boost {}: {e}", p.pid);
+                    failed = true;
+                }
+            }
+        }
+    }
+    if failed {
+        process::exit(1);
     }
 }
 
@@ -445,6 +595,7 @@ fn run_vip(args: &[String]) {
             }
             println!();
             println!("Boost a command : lapmode -- <cmd>");
+            println!("Boost a process : lapmode boost <pid|name>");
             println!("Pin background  : lapmode vip add <app> [--save]");
         }
         "add" | "remove" => {
@@ -614,6 +765,9 @@ fn run_status(config_path: &str) {
         }
     }
     ov.drm_client_pids = linux::scan_drm_client_pids(&procs);
+    if let Some(live) = live_info.as_deref() {
+        ov.boosted_pids = parse_boosts(live).into_iter().map(|(pid, _)| pid).collect();
+    }
 
     let on_ac = linux::is_on_ac_power();
     let effective_profile = live_info
@@ -944,6 +1098,10 @@ fn run_check(config_path: &str) {
     };
     let procs = linux::scan_processes();
     if let Ok(live_info) = linux::send_control_command("STATUS") {
+        ov.boosted_pids = parse_boosts(&live_info)
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect();
         let active_vt = extract_json_string(&live_info, "active_vt").or_else(linux::read_active_vt);
         let vt_focus = live_info.contains("\"vt_focus\":true");
         let focus_active = live_info.contains("\"focus_active\":true");
@@ -1724,8 +1882,13 @@ fn handle_client(
             let has_override = overlays.bg_pool_override.is_some()
                 || overlays.lpe_max_mhz_override.is_some()
                 || overlays.turbo_override.is_some();
+            let boosts_json: Vec<String> = overlays
+                .boost_entries(now)
+                .iter()
+                .map(|s| format!("\"{s}\""))
+                .collect();
             let resp = format!(
-                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"target_refresh_hz\":{},\"kbd_backlight_off\":{},\"active_vt\":{},\"vt_focus\":{},\"vt_performance\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"idle_quiet\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"pkg_now_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"charger_max_mw\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"hist_step_secs\":{},\"hist_power_dw\":[{}],\"hist_bat_dw\":[{}],\"hist_pkg_dw\":[{}],\"hist_pkg_c\":[{}],\"hist_skin_c\":[{}],\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
+                "{{\"base_profile\":\"{}\",\"effective_profile\":\"{}\",\"on_ac\":{},\"no_turbo\":{},\"target_refresh_hz\":{},\"kbd_backlight_off\":{},\"active_vt\":{},\"vt_focus\":{},\"vt_performance\":{},\"focus_active\":{},\"input_idle\":{},\"idle_media_keep\":{},\"idle_quiet\":{},\"focused\":{},\"avg5_mw\":{},\"pkg_mw\":{},\"pkg_now_mw\":{},\"bat_present\":{},\"bat_pct\":{},\"bat_status\":\"{}\",\"bat_now_mw\":{},\"bat_eta_secs\":{},\"charger_max_mw\":{},\"pkg_temp_c\":{},\"skin_temp_c\":{},\"wifi_temp_c\":{},\"fan_rpm\":{},\"fan_rpms\":[{}],\"fan_level\":{},\"fan1_level\":{},\"fan2_level\":{},\"dual_fan\":{},\"fan_ctrl\":{},\"bg_pool\":\"{}\",\"bg_cpus\":\"{}\",\"lpe_max_mhz\":{},\"has_override\":{},\"turbo_remaining_secs\":{},\"full_leases\":{},\"boosted_pids\":{},\"boosts\":[{}],\"hist_step_secs\":{},\"hist_power_dw\":[{}],\"hist_bat_dw\":[{}],\"hist_pkg_dw\":[{}],\"hist_pkg_c\":[{}],\"hist_skin_c\":[{}],\"cpus\":[{}],\"p_apps\":[{}],\"e_apps\":[{}],\"always_vip\":[{}],\"vip_patterns\":[{}]}}",
                 base.as_str(),
                 eff.as_str(),
                 on_ac,
@@ -1766,6 +1929,7 @@ fn handle_client(
                 overlays.turbo_remaining_secs(now),
                 overlays.full_lease_pids.len(),
                 overlays.boosted_pids.len(),
+                boosts_json.join(","),
                 ctx.telemetry.bucket_secs(),
                 join_u16(compat_power_hist),
                 join_u16(&hist.bat_power_dw),
@@ -1888,7 +2052,15 @@ fn handle_client(
                 let _ = writeln!(stream, "ERR permission_denied");
                 return;
             }
-            overlays.boosted_pids.insert(pid);
+            let secs = match parts.get(2).map(|s| s.parse::<u64>()) {
+                None => 0,
+                Some(Ok(secs)) => secs,
+                Some(Err(_)) => {
+                    let _ = writeln!(stream, "ERR bad_seconds");
+                    return;
+                }
+            };
+            overlays.boost_pid(pid, now, secs);
             reconcile_once(cfg, overlays, topo, ctx, false);
             let _ = writeln!(stream, "OK");
         }
@@ -1901,7 +2073,7 @@ fn handle_client(
                 let _ = writeln!(stream, "ERR permission_denied");
                 return;
             }
-            overlays.boosted_pids.remove(&pid);
+            overlays.unboost_pid(pid);
             reconcile_once(cfg, overlays, topo, ctx, false);
             let _ = writeln!(stream, "OK");
         }

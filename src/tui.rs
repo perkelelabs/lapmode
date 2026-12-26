@@ -663,6 +663,13 @@ pub fn run_monitor(cfg: &Config, base_ov: &RuntimeOverlays, topo: &CpuTopology) 
         let mut ov = RuntimeOverlays {
             persisted: base_ov.persisted.clone(),
             uptime_ticks: linux::read_uptime_ticks(),
+            boosted_pids: live_json
+                .as_deref()
+                .map(crate::parse_boosts)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(pid, _)| pid)
+                .collect(),
             ..Default::default()
         };
         if focus_active {

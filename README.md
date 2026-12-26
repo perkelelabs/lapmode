@@ -41,6 +41,12 @@ Standard Linux power modes are blunt global switches:
    lapmode -- podman build -t myapp .       # auto-uses all-core lease for containers
    lapmode --full -- ./heavy-job.sh         # explicit scoped all-core Full Send
 
+   # Prioritize something that is already running, with its children
+   lapmode boost 12345                      # by PID, until it exits
+   lapmode boost cargo --for 30m            # by exact process name, for a limited time
+   lapmode boost                            # list
+   lapmode boost off cargo                  # stop (without a name: stop all)
+
    # Temporary timed Full Send (auto-reverts when timer expires)
    lapmode turbo 5m
    lapmode turbo off
@@ -56,6 +62,8 @@ Standard Linux power modes are blunt global switches:
    lapmode status
    lapmode check
    ```
+
+   A boosted process is treated like the focused app: P-cores, higher priority, and no background CPU budget or memory cap on its cgroup. It also keeps the laptop out of Balanced Idle, so use `--for` with processes that never exit. A name matches only processes that are running now; use `lapmode vip add <app>` to cover future ones. In a container, boost the process inside it, not `podman`.
 
 4. **Built-in Energy Monitor (`lapmode energy`):**
    - Reads battery sysfs + root-only Intel/AMD **RAPL** counters (`core`, `uncore`/iGPU, `dram`) plus `/proc/<pid>/stat` CPU time with zero extra `/proc` reads.

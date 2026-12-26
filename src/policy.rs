@@ -122,8 +122,10 @@ pub struct RuntimeOverlays {
     pub active_pty_minors: HashSet<u32>,
     /// Current system uptime in kernel ticks (100 ticks/s) used for desktop app cold-start boost.
     pub uptime_ticks: Option<u64>,
-    /// PIDs registered by `lapmode -- <cmd>` / `lapmode run` (PID + descendants become VIP).
+    /// PIDs registered by `lapmode -- <cmd>` / `lapmode boost` (PID + descendants become VIP).
     pub boosted_pids: HashSet<i32>,
+    /// Expiry of timed boosts; PIDs in `boosted_pids` without an entry stay until they exit.
+    pub boost_until: HashMap<i32, Instant>,
     /// PIDs holding a scoped `lapmode --full` / container lease (forces Performance while alive).
     pub full_lease_pids: HashSet<i32>,
     /// Timed Full Send override (`lapmode turbo 5m`).
@@ -547,6 +549,35 @@ impl RuntimeOverlays {
         self.session_vip_removed.insert(pattern);
     }
 
+    /// Boost a PID and its descendants for `secs` (`0` = until it exits).
+    pub fn boost_pid(&mut self, pid: i32, now: Instant, secs: u64) {
+        self.boosted_pids.insert(pid);
+        // A duration too long to represent is as good as no limit.
+        match now.checked_add(Duration::from_secs(secs)) {
+            Some(until) if secs > 0 => self.boost_until.insert(pid, until),
+            _ => self.boost_until.remove(&pid),
+        };
+    }
+
+    pub fn unboost_pid(&mut self, pid: i32) {
+        self.boosted_pids.remove(&pid);
+        self.boost_until.remove(&pid);
+    }
+
+    /// Boosts as sorted `<pid>:<remaining secs>` strings (`0` = until the process exits).
+    pub fn boost_entries(&self, now: Instant) -> Vec<String> {
+        let mut pids: Vec<i32> = self.boosted_pids.iter().copied().collect();
+        pids.sort_unstable();
+        pids.into_iter()
+            .map(|pid| {
+                let secs = self.boost_until.get(&pid).map_or(0, |until| {
+                    until.saturating_duration_since(now).as_secs().max(1)
+                });
+                format!("{pid}:{secs}")
+            })
+            .collect()
+    }
+
     pub fn set_turbo_seconds(&mut self, now: Instant, secs: u64) {
         if secs == 0 {
             self.turbo_until = None;
@@ -621,6 +652,7 @@ impl RuntimeOverlays {
     pub fn next_deadline(&self) -> Option<Instant> {
         [
             self.turbo_until,
+            self.boost_until.values().min().copied(),
             self.previous_focus.as_ref().map(|(_, t)| *t),
             self.activation_boost.as_ref().map(|(_, t)| *t),
         ]
@@ -646,7 +678,12 @@ impl RuntimeOverlays {
         {
             self.activation_boost = None;
         }
-        self.boosted_pids.retain(|pid| live_pids.contains(pid));
+        let boost_until = &self.boost_until;
+        self.boosted_pids.retain(|pid| {
+            live_pids.contains(pid) && boost_until.get(pid).is_none_or(|until| now < *until)
+        });
+        let boosted_pids = &self.boosted_pids;
+        self.boost_until.retain(|pid, _| boosted_pids.contains(pid));
         self.full_lease_pids.retain(|pid| live_pids.contains(pid));
         self.drm_client_pids.retain(|pid| live_pids.contains(pid));
     }
@@ -1312,8 +1349,8 @@ pub fn classify_processes(
             result.insert(p.pid, ProcessClass::Vip);
             continue;
         }
-        // 1. Explicit `lapmode -- <cmd>` boosts inherit across any child executable (not containers),
-        //    even if an intermediate shell/TUI is also matched by active-PTY `no_inherit_vip`.
+        // 1. Explicit `lapmode -- <cmd>` / `lapmode boost` boosts inherit across any child executable
+        //    (containers only when the boosted process itself runs in one), even if an intermediate shell/TUI is also matched by active-PTY `no_inherit_vip`.
         // 2. Focus/app VIP inherits ONLY to descendants sharing the SAME executable (e.g. browser
         //    tabs / renderers), NEVER to external helper binaries or native messaging hosts
         //    (e.g. password-manager browser bridges, speech-dispatcher, crash helpers).
@@ -1328,10 +1365,12 @@ pub fn classify_processes(
                     || app_vip.contains(&host.pid)
                     || no_inherit_vip.contains(&host.pid)
             });
-        if allow_inherit
-            && (glycin_vip
-                || has_explicit_boost_ancestor(p.ppid, &by_pid, &explicit_boost_vip, &exempt)
-                || has_same_exe_vip_ancestor(p, &by_pid, &app_vip, &no_inherit_vip, &exempt))
+        let explicit_vip = explicit_boost_ancestor(p.ppid, &by_pid, &explicit_boost_vip, &exempt)
+            .is_some_and(|boosted| allow_inherit || is_container_cgroup(&boosted.cgroup));
+        if explicit_vip
+            || (allow_inherit
+                && (glycin_vip
+                    || has_same_exe_vip_ancestor(p, &by_pid, &app_vip, &no_inherit_vip, &exempt)))
         {
             result.insert(p.pid, ProcessClass::Vip);
             continue;
@@ -1422,30 +1461,50 @@ fn has_same_exe_vip_ancestor(
     false
 }
 
-fn has_explicit_boost_ancestor(
+fn explicit_boost_ancestor<'a>(
     mut ppid: i32,
-    by_pid: &HashMap<i32, &ProcessSnapshot>,
+    by_pid: &HashMap<i32, &'a ProcessSnapshot>,
     explicit_boost_vip: &HashSet<i32>,
     exempt: &HashSet<i32>,
-) -> bool {
+) -> Option<&'a ProcessSnapshot> {
     let mut depth = 0;
     while ppid > 1 && depth < 16 {
+        let parent = *by_pid.get(&ppid)?;
         if explicit_boost_vip.contains(&ppid) {
-            return true;
+            return Some(parent);
         }
-        if exempt.contains(&ppid) {
-            return false;
-        }
-        let Some(parent) = by_pid.get(&ppid) else {
-            return false;
-        };
-        if parent.ppid == ppid {
-            return false;
+        if exempt.contains(&ppid) || parent.ppid == ppid {
+            return None;
         }
         ppid = parent.ppid;
         depth += 1;
     }
-    false
+    None
+}
+
+/// Processes selected by a `lapmode boost` target: a PID, or an exact process or executable name.
+/// Descendants of another match are left out because they inherit its boost.
+pub fn resolve_boost_target<'a>(
+    procs: &'a [ProcessSnapshot],
+    target: &str,
+) -> Vec<&'a ProcessSnapshot> {
+    if let Ok(pid) = target.parse::<i32>() {
+        return procs
+            .iter()
+            .filter(|p| p.pid == pid && !p.is_kernel_thread)
+            .collect();
+    }
+    let pattern = [target.to_ascii_lowercase()];
+    let matches: Vec<&ProcessSnapshot> = procs
+        .iter()
+        .filter(|p| !p.is_kernel_thread && matches_name(p, &pattern))
+        .collect();
+    let pids: HashSet<i32> = matches.iter().map(|p| p.pid).collect();
+    let by_pid: HashMap<i32, &ProcessSnapshot> = procs.iter().map(|p| (p.pid, p)).collect();
+    matches
+        .into_iter()
+        .filter(|p| explicit_boost_ancestor(p.ppid, &by_pid, &pids, &HashSet::new()).is_none())
+        .collect()
 }
 
 fn is_managed_other(p: &ProcessSnapshot, sys_bg_patterns: &[String]) -> bool {
@@ -2398,6 +2457,72 @@ mod tests {
         assert_eq!(map[&800], ProcessClass::Exempt);
         assert_eq!(map[&900], ProcessClass::Vip);
         assert_eq!(map[&901], ProcessClass::Vip);
+    }
+
+    #[test]
+    fn timed_boost_expires_and_untimed_boost_lasts_until_exit() {
+        let mut ov = RuntimeOverlays::default();
+        let t0 = Instant::now();
+        let live: HashSet<i32> = [10, 20].into();
+        ov.boost_pid(20, t0, 0);
+        ov.boost_pid(10, t0, 60);
+        assert_eq!(ov.boost_entries(t0), ["10:60", "20:0"]);
+        assert_eq!(ov.next_deadline(), Some(t0 + Duration::from_secs(60)));
+
+        ov.prune(t0 + Duration::from_secs(59), &live);
+        assert_eq!(ov.boosted_pids.len(), 2);
+        ov.prune(t0 + Duration::from_secs(60), &live);
+        assert_eq!(ov.boost_entries(t0), ["20:0"]);
+        assert_eq!(ov.next_deadline(), None);
+        ov.prune(t0, &[10].into());
+        assert!(ov.boosted_pids.is_empty());
+
+        // Boosting again without a duration removes the limit.
+        ov.boost_pid(10, t0, 60);
+        ov.boost_pid(10, t0, 0);
+        assert_eq!(ov.boost_entries(t0), ["10:0"]);
+        ov.boost_pid(10, t0, u64::MAX);
+        assert_eq!(ov.boost_entries(t0), ["10:0"]);
+        ov.unboost_pid(10);
+        assert!(ov.boost_entries(t0).is_empty());
+    }
+
+    #[test]
+    fn boost_target_matches_pid_or_topmost_processes_by_name() {
+        let cg = "0::/user.slice/user-1000.slice/term.scope";
+        let procs = vec![
+            mk_proc(100, 1, "make", Some("make"), cg),
+            mk_proc(101, 100, "sh", Some("bash"), cg),
+            mk_proc(102, 101, "make", Some("make"), cg),
+            mk_proc(200, 1, "make", Some("make"), cg),
+        ];
+        let pids = |t: &str| -> Vec<i32> {
+            resolve_boost_target(&procs, t).iter().map(|p| p.pid).collect()
+        };
+        assert_eq!(pids("Make"), [100, 200]);
+        assert_eq!(pids("bash"), [101]);
+        assert_eq!(pids("102"), [102]);
+        assert!(pids("mak").is_empty());
+        assert!(pids("999").is_empty());
+    }
+
+    #[test]
+    fn boost_reaches_container_children_only_from_inside_the_container() {
+        let cfg = Config::default();
+        let term = "0::/user.slice/user-1000.slice/term.scope";
+        let ctr = "0::/user.slice/user-1000.slice/libpod-abc.scope/container";
+        let procs = vec![
+            mk_proc(100, 1, "podman", Some("podman"), term),
+            mk_proc(200, 100, "cargo", Some("cargo"), ctr),
+            mk_proc(201, 200, "rustc", Some("rustc"), ctr),
+        ];
+        let classify = |pid| {
+            let mut ov = RuntimeOverlays::default();
+            ov.boosted_pids.insert(pid);
+            classify_processes(&procs, &cfg, &ov)
+        };
+        assert_ne!(classify(100)[&201], ProcessClass::Vip);
+        assert_eq!(classify(200)[&201], ProcessClass::Vip);
     }
 
     #[test]
