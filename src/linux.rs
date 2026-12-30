@@ -1858,6 +1858,15 @@ pub fn resolve_active_pty_minors(
     )
 }
 
+/// Cheap check for terminal changes: stats `/dev/pts` and reads one `stat` file per active PTY.
+pub fn terminal_changed(watch: &crate::policy::TerminalWatch) -> bool {
+    let now_sec = i64::try_from(unix_now_secs()).unwrap_or(i64::MAX);
+    watch.changed(&scan_pty_atimes(None), now_sec, |pid| {
+        let stat = parse_proc_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
+        Some((stat.tty_nr, stat.tpgid))
+    })
+}
+
 /// Return `/dev/pts/<minor>` numbers that received keyboard input (`atime`) within `max_age_secs`.
 /// Only returns the most recently typed-in PTY (plus any tied within 2 seconds) so background tabs
 /// that only emit output (`mtime`) are excluded.

@@ -37,6 +37,9 @@ const DEFAULT_CONFIG_PATH: &str = "/etc/lapmode/config.toml";
 const OVERRIDE_FILENAME: &str = "vip-override.toml";
 const ENERGY_HISTORY_PATH: &str = "/var/lib/lapmode/history.tsv";
 
+/// How often a focused terminal is checked for a switched tab or a new foreground command.
+const TERMINAL_CHECK_MS: u64 = 1500;
+
 fn main() {
     // Allow piping CLI output (e.g. `lapmode status | head`) without Rust SIGPIPE panics.
     unsafe {
@@ -1196,6 +1199,9 @@ struct DaemonCtx {
     last_effective: Option<PowerProfile>,
     last_idle_quiet: bool,
     last_full_sweep: Instant,
+    last_reconcile: Instant,
+    /// Set while a terminal is focused and active.
+    terminal_watch: Option<policy::TerminalWatch>,
     last_energy_ts: u64,
     last_history_save: Instant,
     manual_fan_override: bool,
@@ -1294,6 +1300,8 @@ fn run_daemon(config_path: &str) {
         last_effective: None,
         last_idle_quiet: false,
         last_full_sweep: Instant::now(),
+        last_reconcile: Instant::now(),
+        terminal_watch: None,
         last_energy_ts: 0,
         last_history_save: Instant::now(),
         manual_fan_override: false,
@@ -1343,14 +1351,15 @@ fn run_daemon(config_path: &str) {
         .flatten()
         .min();
 
-        // When a terminal is focused (and active), poll every 1.5s to keep active-PTY detection
-        // snappy while still staying <0.05% CPU thanks to ProcScanCache + AppliedPidStamp.
-        let base_poll_ms =
-            if policy::is_focused_terminal(&overlays) && overlays.is_focus_boost_active() {
-                cfg.poll_interval_ms.min(1500)
-            } else {
-                cfg.poll_interval_ms
-            };
+        // While a terminal is focused, look every 1.5s whether the active tab or its command
+        // changed. Only a change or the regular poll interval costs a full /proc scan.
+        let base_poll_ms = if ctx.terminal_watch.is_some() {
+            let until_poll = Duration::from_millis(cfg.poll_interval_ms)
+                .saturating_sub(now.duration_since(ctx.last_reconcile));
+            (until_poll.as_micros().div_ceil(1000) as u64).min(TERMINAL_CHECK_MS)
+        } else {
+            cfg.poll_interval_ms
+        };
         let timeout_ms = if let Some(deadline) = next_due {
             if now >= deadline {
                 0
@@ -1545,6 +1554,17 @@ fn run_daemon(config_path: &str) {
                     now.duration_since(ctx.last_full_sweep) >= Duration::from_secs(60);
                 if periodic_full || watcher.app_slice_watch_count() == 0 {
                     watcher.refresh_app_slice_watches();
+                }
+                let poll_due = now.duration_since(ctx.last_reconcile)
+                    >= Duration::from_millis(cfg.poll_interval_ms);
+                let timer_due = next_due.is_some_and(|d| now >= d);
+                if !periodic_full
+                    && !poll_due
+                    && !timer_due
+                    && let Some(watch) = &ctx.terminal_watch
+                    && !linux::terminal_changed(watch)
+                {
+                    continue;
                 }
                 if !hotkey_committed || periodic_full {
                     reconcile_once(&cfg, &mut overlays, &topo, &mut ctx, periodic_full);
@@ -2322,6 +2342,7 @@ fn reconcile_once(
     full_sweep: bool,
 ) {
     let now = Instant::now();
+    ctx.last_reconcile = now;
     // Refresh uptime_ticks before scanning so recent_floor and cold-start checks agree.
     overlays.uptime_ticks = linux::read_uptime_ticks();
     let recent_floor = (cfg.startup_boost_secs > 0)
@@ -2387,8 +2408,16 @@ fn reconcile_once(
         let eligible = policy::eligible_terminal_pty_minors(&procs);
         overlays.active_pty_minors =
             linux::resolve_active_pty_minors(&overlays.active_pty_minors, &eligible);
-    } else if !overlays.active_pty_minors.is_empty() {
+        let ptys = linux::scan_pty_atimes(None).into_iter().map(|(m, _)| m).collect();
+        ctx.terminal_watch = Some(policy::TerminalWatch::new(
+            &procs,
+            ptys,
+            eligible,
+            overlays.active_pty_minors.clone(),
+        ));
+    } else {
         overlays.active_pty_minors.clear();
+        ctx.terminal_watch = None;
     }
 
     if let Some(debugfs_pids) = linux::scan_drm_client_pids_debugfs() {

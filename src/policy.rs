@@ -1128,6 +1128,70 @@ pub fn eligible_terminal_pty_minors(procs: &[ProcessSnapshot]) -> HashSet<u32> {
     minors
 }
 
+/// What the last reconcile knew about terminals. While it still holds, a focused terminal needs
+/// no `/proc` scan between regular polls.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TerminalWatch {
+    /// All PTYs in `/dev/pts`, so that a new or closed tab is noticed.
+    pub ptys: HashSet<u32>,
+    pub eligible: HashSet<u32>,
+    pub active: HashSet<u32>,
+    /// One `(pid, tty_nr, tpgid)` per active PTY. The kernel reports the same foreground process
+    /// group for every process on a PTY.
+    pub foreground: Vec<(i32, i32, i32)>,
+}
+
+impl TerminalWatch {
+    pub fn new(
+        procs: &[ProcessSnapshot],
+        ptys: HashSet<u32>,
+        eligible: HashSet<u32>,
+        active: HashSet<u32>,
+    ) -> Self {
+        let mut by_minor: HashMap<u32, (i32, i32, i32)> = HashMap::new();
+        for p in procs {
+            if let Some(minor) = tty_pts_minor(p.tty_nr)
+                && active.contains(&minor)
+            {
+                let entry = by_minor.entry(minor).or_insert((p.pid, p.tty_nr, p.tpgid));
+                // The oldest process is usually the shell, which outlives its commands.
+                if p.pid < entry.0 {
+                    *entry = (p.pid, p.tty_nr, p.tpgid);
+                }
+            }
+        }
+        Self {
+            ptys,
+            eligible,
+            active,
+            foreground: by_minor.into_values().collect(),
+        }
+    }
+
+    /// True if a tab was opened, closed, or switched, or another command runs in an active one.
+    /// `tty_state` returns the current `(tty_nr, tpgid)` of a process.
+    pub fn changed(
+        &self,
+        pty_atimes: &[(u32, i64)],
+        now_sec: i64,
+        tty_state: impl Fn(i32) -> Option<(i32, i32)>,
+    ) -> bool {
+        pty_atimes.len() != self.ptys.len()
+            || pty_atimes.iter().any(|(m, _)| !self.ptys.contains(m))
+            || select_active_pty_minors(
+                pty_atimes,
+                now_sec,
+                ACTIVE_PTY_RECENT_SECS,
+                &self.active,
+                &self.eligible,
+            ) != self.active
+            || self
+                .foreground
+                .iter()
+                .any(|&(pid, tty_nr, tpgid)| tty_state(pid) != Some((tty_nr, tpgid)))
+    }
+}
+
 fn is_focused_terminal_helper(p: &ProcessSnapshot, patterns: &[String]) -> bool {
     // Match helper daemons like `pytty-host-agent` when `pytty` is focused.
     let exe = p.exe_name.as_deref().map(|s| s.to_ascii_lowercase());
@@ -6546,6 +6610,40 @@ mod tests {
         let live: HashSet<i32> = [10, 30].into_iter().collect();
         ov.prune(Instant::now(), &live);
         assert_eq!(ov.drm_client_pids, [10, 30].into_iter().collect());
+    }
+
+    #[test]
+    fn terminal_watch_notices_tab_and_command_changes_only() {
+        let now = 10_000;
+        let pts = |minor: i32| (136 << 8) | minor;
+        let on_pty = |pid, minor, tpgid| {
+            let mut p = mk_proc(pid, 1, "zsh", Some("zsh"), "/user.slice/x");
+            p.tty_nr = pts(minor);
+            p.tpgid = tpgid;
+            p
+        };
+        let procs = [on_pty(300, 1, 300), on_pty(100, 1, 300), on_pty(200, 2, 200)];
+        let set = |m: &[u32]| m.iter().copied().collect::<HashSet<u32>>();
+        let watch = TerminalWatch::new(&procs, set(&[1, 2, 9]), set(&[1, 2]), set(&[1]));
+        assert_eq!(watch.foreground, vec![(100, pts(1), 300)]);
+
+        let same = |pid: i32| (pid == 100).then_some((pts(1), 300));
+        let atimes = [(1, now - 5), (2, now - 60), (9, now)];
+        assert!(!watch.changed(&atimes, now, same));
+        // More typing in the same tab, or none for a long time, changes nothing.
+        assert!(!watch.changed(&[(1, now), (2, now - 60), (9, now)], now, same));
+        assert!(!watch.changed(&atimes, now + 100_000, same));
+
+        // Typing moved to the other tab.
+        assert!(watch.changed(&[(1, now - 60), (2, now), (9, now)], now, same));
+        // A tab was opened, closed, or replaced.
+        assert!(watch.changed(&[atimes[0], atimes[1], atimes[2], (10, now)], now, same));
+        assert!(watch.changed(&atimes[..2], now, same));
+        assert!(watch.changed(&[atimes[0], atimes[1], (10, now)], now, same));
+        // Another command came to the foreground, the shell exited, or its PID was reused.
+        assert!(watch.changed(&atimes, now, |_| Some((pts(1), 100))));
+        assert!(watch.changed(&atimes, now, |_| None));
+        assert!(watch.changed(&atimes, now, |_| Some((0, -1))));
     }
 
     #[test]
